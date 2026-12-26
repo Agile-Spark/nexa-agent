@@ -1,0 +1,89 @@
+# ruff: noqa: E501
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+
+from .contracts import CheckpointBatch, ExactCheckpointRequiredError, _CheckpointWrite, _Writes
+
+
+class DeferredPostgresSaver(BaseCheckpointSaver):
+    def __init__(
+        self, backing: AsyncPostgresSaver, *, require_exact_checkpoint_id: bool = True
+    ) -> None:
+        super().__init__(serde=backing.serde)
+        self.backing = backing
+        self.require_exact_checkpoint_id = require_exact_checkpoint_id
+        self._operations: list[Any] = []
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        cfg = deepcopy(config)
+        self._operations.append(
+            _CheckpointWrite(cfg, deepcopy(checkpoint), deepcopy(metadata), deepcopy(new_versions))
+        )
+        return cfg
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: list[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        self._operations.append(
+            _Writes(deepcopy(config), tuple(deepcopy(writes)), task_id, task_path)
+        )
+
+    def take_batch(
+        self, *, thread_id: str | None = None, checkpoint_ns: str = ""
+    ) -> CheckpointBatch:
+        configurable = (
+            self._operations[0].config.get("configurable", {}) if self._operations else {}
+        )
+        return CheckpointBatch(
+            thread_id=thread_id or configurable.get("thread_id", ""),
+            checkpoint_ns=checkpoint_ns or configurable.get("checkpoint_ns", ""),
+            operations=tuple(self._operations),
+        )
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        if self.require_exact_checkpoint_id and not config.get("configurable", {}).get(
+            "checkpoint_id"
+        ):
+            raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
+        return await self.backing.aget_tuple(config)
+
+    async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
+        saver = AsyncPostgresSaver(conn, serde=self.serde)
+        latest = None
+        for operation in batch.operations:
+            if isinstance(operation, _CheckpointWrite):
+                await saver.aput(
+                    operation.config,
+                    operation.checkpoint,
+                    operation.metadata,
+                    operation.new_versions,
+                )
+                latest = operation.config.get("configurable", {}).get("checkpoint_id")
+            else:
+                await saver.aput_writes(
+                    operation.config, list(operation.writes), operation.task_id, operation.task_path
+                )
+        return latest
