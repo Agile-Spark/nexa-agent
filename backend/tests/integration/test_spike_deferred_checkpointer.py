@@ -8,6 +8,7 @@ from tests.integration.spike_helpers import require_spike_database_url, spike_sc
 from rag_agent.runtime_spike import (
     DeferredPostgresSaver,
     ExactCheckpointRequiredError,
+    commit_run_transition,
 )
 
 pytestmark = pytest.mark.integration
@@ -64,52 +65,60 @@ async def test_deferred_flush_atomic_commit_and_rollback(spike_database_url):
     async with spike_schema(spike_database_url) as (_schema, pool):
         async with pool.connection() as conn:
             saver = DeferredPostgresSaver(AsyncPostgresSaver(conn))
+            await conn.execute(
+                "INSERT INTO runs (tenant_id, run_id, status, state_version, lease_owner, fencing_token, lease_until) VALUES ('tenant','commit','RUNNING',0,'worker',1,clock_timestamp()+interval '1 hour'), ('tenant','rollback','RUNNING',0,'worker',1,clock_timestamp()+interval '1 hour')"
+            )
+            await conn.commit()
+
             config = checkpoint_config("cp-atomic")
             await saver.aput(config, checkpoint("cp-atomic", 1), {}, {"value": 1})
             await saver.aput_writes(config, [("value", 1)], "task-atomic")
             batch = saver.take_batch()
-            async with conn.transaction():
-                await saver.flush(conn, batch)
+            await commit_run_transition(
+                conn,
+                saver=saver,
+                batch=batch,
+                tenant_id="tenant",
+                run_id="commit",
+                state_version=0,
+                lease_owner="worker",
+                fencing_token=1,
+                status="SUCCEEDED",
+                checkpoint_id="cp-atomic",
+            )
+            committed = await (
                 await conn.execute(
-                    "INSERT INTO run_checkpoint_refs (tenant_id, run_id, state_version, checkpoint_id, thread_id) VALUES ('tenant','run',1,'cp-atomic','tenant:run')"
-                )
-            row = await (
-                await conn.execute(
-                    "SELECT count(*) AS count FROM checkpoints WHERE checkpoint_id='cp-atomic'"
+                    "SELECT (SELECT count(*) FROM checkpoints WHERE checkpoint_id='cp-atomic') AS checkpoints, (SELECT count(*) FROM checkpoint_writes WHERE checkpoint_id='cp-atomic') AS writes, (SELECT count(*) FROM run_checkpoint_refs WHERE run_id='commit' AND checkpoint_id='cp-atomic') AS refs, (SELECT status FROM runs WHERE run_id='commit') AS status"
                 )
             ).fetchone()
-            assert row["count"] == 1
-            writes = await (
-                await conn.execute("SELECT count(*) AS count FROM checkpoint_writes")
-            ).fetchone()
-            assert writes["count"] == 1
+            assert committed == {"checkpoints": 1, "writes": 1, "refs": 1, "status": "SUCCEEDED"}
+
             config2 = checkpoint_config("cp-rollback")
             await saver.aput(config2, checkpoint("cp-rollback", 2), {}, {"value": 2})
             await saver.aput_writes(config2, [("value", 2)], "task-rollback")
-            with pytest.raises(RuntimeError):
+            rollback_batch = saver.take_batch()
+            with pytest.raises(RuntimeError, match="rollback"):
                 async with conn.transaction():
-                    await saver.flush(conn, saver.take_batch())
+                    await saver.flush(conn, rollback_batch)
                     await conn.execute(
-                        "INSERT INTO run_checkpoint_refs (tenant_id, run_id, state_version, checkpoint_id, thread_id) VALUES ('tenant','run',2,'cp-rollback','tenant:run')"
+                        "INSERT INTO run_checkpoint_refs (tenant_id, run_id, state_version, checkpoint_id, thread_id) VALUES ('tenant','rollback',0,'cp-rollback','tenant:rollback')"
+                    )
+                    await conn.execute(
+                        "UPDATE runs SET status='SUCCEEDED', checkpoint_id='cp-rollback', state_version=1 WHERE tenant_id='tenant' AND run_id='rollback' AND state_version=0"
                     )
                     raise RuntimeError("rollback")
-            row = await (
+            rolled_back = await (
                 await conn.execute(
-                    "SELECT count(*) AS count FROM checkpoints WHERE checkpoint_id='cp-rollback'"
+                    "SELECT (SELECT count(*) FROM checkpoints WHERE checkpoint_id='cp-rollback') AS checkpoints, (SELECT count(*) FROM checkpoint_writes WHERE checkpoint_id='cp-rollback') AS writes, (SELECT count(*) FROM run_checkpoint_refs WHERE run_id='rollback' AND checkpoint_id='cp-rollback') AS refs, (SELECT status FROM runs WHERE run_id='rollback') AS status, (SELECT state_version FROM runs WHERE run_id='rollback') AS state_version"
                 )
             ).fetchone()
-            assert row["count"] == 0
-            writes = await (
-                await conn.execute(
-                    "SELECT count(*) AS count FROM checkpoint_writes WHERE checkpoint_id='cp-rollback'"
-                )
-            ).fetchone()
-            refs = await (
-                await conn.execute(
-                    "SELECT count(*) AS count FROM run_checkpoint_refs WHERE checkpoint_id='cp-rollback'"
-                )
-            ).fetchone()
-            assert writes["count"] == refs["count"] == 0
+            assert rolled_back == {
+                "checkpoints": 0,
+                "writes": 0,
+                "refs": 0,
+                "status": "RUNNING",
+                "state_version": 0,
+            }
 
 
 @pytest.mark.asyncio

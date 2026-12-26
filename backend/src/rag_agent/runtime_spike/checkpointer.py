@@ -28,6 +28,9 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         self.require_exact_checkpoint_id = require_exact_checkpoint_id
         self._operations: list[Any] = []
 
+    def get_next_version(self, current: str | None, channel: None) -> str:
+        return self.backing.get_next_version(current, channel)
+
     async def aput(
         self,
         config: RunnableConfig,

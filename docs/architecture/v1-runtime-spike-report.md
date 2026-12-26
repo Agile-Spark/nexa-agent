@@ -2,7 +2,7 @@
 
 ## 验证结论总览
 
-Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 批次、外部连接入队和租约条件提交接口。集成测试使用专用 `spike_database_url` fixture，仅检查 `DATABASE_URL` 与 PostgreSQL 连通性，不依赖 `vector` 扩展，并在 `ingest_test_spike_*` schema 中建表后级联清理。2026-12-26 在本机 PostgreSQL 18.6 上执行 AC-1、AC-2、AC-3 对应的 11 个集成测试，11 passed。移除 `DATABASE_URL` 后同一组 11 项均按 fixture 约定 skip。最终后端全量 pytest 为 645 passed、149 skipped、6 deselected，跳过项属于现有 RAG/模型集成条件；ruff check 与 format check 通过。前端 lint、typecheck、build 均退出码 0。
+Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 批次、外部连接入队和租约条件提交接口。集成测试使用专用 `spike_database_url` fixture，仅检查 `DATABASE_URL` 与 PostgreSQL 连通性，不依赖 `vector` 扩展，并在 `ingest_test_spike_*` schema 中建表后级联清理。2026-12-27 在本机 PostgreSQL 18.6 上执行 AC-1、AC-2、AC-3 对应的 11 个集成测试，11 passed。移除 `DATABASE_URL` 后同一组 11 项均按 fixture 约定 skip。最终后端全量 pytest 为 645 passed、149 skipped、6 deselected，跳过项属于现有 RAG/模型集成条件；ruff check 与 format check 通过。前端 lint、typecheck、build 均退出码 0。
 
 ## 实测环境与依赖版本矩阵
 
@@ -22,26 +22,107 @@ Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 
 ## 冻结的 L6 接口签名与行为约束
 
 ```python
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+
+
+@dataclass(frozen=True)
+class EnqueueResult:
+    job_id: int | None
+    deduplicated: bool = False
+
+
 class CheckpointBatch:
-    thread_id: str
-    checkpoint_ns: str
-    latest_checkpoint_id: str | None
-    operation_count: int
+    def __init__(self, *, thread_id: str, checkpoint_ns: str, operations: Sequence[Any]) -> None:
+        pass
+
+    @property
+    def thread_id(self) -> str:
+        pass
+
+    @property
+    def checkpoint_ns(self) -> str:
+        pass
+
+    @property
+    def latest_checkpoint_id(self) -> str | None:
+        pass
+
+    @property
+    def operation_count(self) -> int:
+        pass
+
+    @property
+    def is_empty(self) -> bool:
+        pass
+
 
 class DeferredPostgresSaver(BaseCheckpointSaver):
-    async def aput(...) -> RunnableConfig: ...       # 只缓冲
-    async def aput_writes(...) -> None: ...           # 只缓冲
-    def take_batch(...) -> CheckpointBatch: ...
-    async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None: ...
+    def __init__(
+        self, backing: AsyncPostgresSaver, *, require_exact_checkpoint_id: bool = True
+    ) -> None:
+        pass
+
+    def get_next_version(self, current: str | None, channel: None) -> str:
+        pass
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        pass
+
+    async def aput_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        pass
+
+    def take_batch(
+        self, *, thread_id: str | None = None, checkpoint_ns: str = ""
+    ) -> CheckpointBatch:
+        pass
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        pass
+
+    async def flush(
+        self, conn: AsyncConnection[Any], batch: CheckpointBatch
+    ) -> str | None:
+        pass
+
 
 class JobQueuePort(Protocol):
     async def defer_in_tx(
-        self, conn: AsyncConnection[Any], *, task_name: str,
-        payload: dict[str, Any], queueing_lock: str | None = None,
-    ) -> EnqueueResult: ...
+        self,
+        conn: AsyncConnection[Any],
+        *,
+        task_name: str,
+        payload: dict[str, Any],
+        queueing_lock: str | None = None,
+    ) -> EnqueueResult:
+        pass
 ```
 
-`flush` 不提交也不回滚外部事务。恢复必须提供精确 `configurable.checkpoint_id`，缺失时抛出 `ExactCheckpointRequiredError`。队列适配器使用 SAVEPOINT 保护 `queueing_lock` 重复入队冲突。
+`aput` 与 `aput_writes` 只把有序操作缓冲到批次。`get_next_version` 委托给底层 saver。`take_batch` 移交并清空当前批次。`aget_tuple` 在严格模式下要求精确 `configurable.checkpoint_id`，缺失时抛出 `ExactCheckpointRequiredError`。`flush` 按顺序重放操作，不提交也不回滚外部事务。队列适配器通过外部连接在调用方事务内入队，并使用 SAVEPOINT 保护 `queueing_lock` 重复入队冲突。
 
 ## Procrastinate 实测行为、踩坑清单与 stalled job 调研
 
