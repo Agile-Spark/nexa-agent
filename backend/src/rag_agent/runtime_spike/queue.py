@@ -18,12 +18,8 @@ class ProcrastinateJobQueue(JobQueuePort):
     def with_connection(
         cls, database_url: str, tasks: dict[str, Any], *, schema: str | None = None
     ) -> ProcrastinateJobQueue:
-        options = f'-c search_path="{schema}"' if schema else None
-        connector = (
-            PsycopgConnector(conninfo=database_url, options=options)
-            if options
-            else PsycopgConnector(conninfo=database_url)
-        )
+        kwargs = {"options": f'-c search_path="{schema}"'} if schema else {}
+        connector = PsycopgConnector(conninfo=database_url, kwargs=kwargs)
         return cls(App(connector=connector), tasks)
 
     async def defer_in_tx(

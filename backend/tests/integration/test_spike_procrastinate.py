@@ -4,22 +4,17 @@ import asyncio
 import pytest
 from procrastinate.retry import RetryStrategy
 from procrastinate.worker import Worker
-from tests.integration.spike_helpers import queue_app, require_spike_database_url, spike_schema
+from tests.integration.spike_helpers import queue_app, spike_schema
 
 from rag_agent.runtime_spike import ProcrastinateJobQueue
 
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture
-def spike_database_url():
-    return require_spike_database_url()
-
-
 @pytest.mark.asyncio
-async def test_defer_in_tx_rollback_hides_job(spike_database_url):
-    async with spike_schema(spike_database_url) as (schema, pool):
-        async with queue_app(spike_database_url, schema) as app:
+async def test_defer_in_tx_rollback_hides_job(database_url):
+    async with spike_schema(database_url) as (schema, pool):
+        async with queue_app(database_url, schema) as app:
 
             @app.task(name="spike.rollback")
             async def task(run_id: str):
@@ -46,10 +41,10 @@ async def test_defer_in_tx_rollback_hides_job(spike_database_url):
 
 
 @pytest.mark.asyncio
-async def test_defer_in_tx_commit_and_worker_consumes(spike_database_url):
-    async with spike_schema(spike_database_url) as (schema, pool):
+async def test_defer_in_tx_commit_and_worker_consumes(database_url):
+    async with spike_schema(database_url) as (schema, pool):
         processed = asyncio.Event()
-        async with queue_app(spike_database_url, schema) as app:
+        async with queue_app(database_url, schema) as app:
 
             @app.task(name="spike.consume")
             async def task(run_id: str):
@@ -81,11 +76,11 @@ async def test_defer_in_tx_commit_and_worker_consumes(spike_database_url):
 
 
 @pytest.mark.asyncio
-async def test_task_exception_retries_and_succeeds(spike_database_url):
-    async with spike_schema(spike_database_url) as (schema, pool):
+async def test_task_exception_retries_and_succeeds(database_url):
+    async with spike_schema(database_url) as (schema, pool):
         calls = 0
         processed = asyncio.Event()
-        async with queue_app(spike_database_url, schema) as app:
+        async with queue_app(database_url, schema) as app:
 
             @app.task(name="spike.retry", retry=RetryStrategy(max_attempts=2, wait=0))
             async def task():
@@ -114,9 +109,9 @@ async def test_task_exception_retries_and_succeeds(spike_database_url):
 
 
 @pytest.mark.asyncio
-async def test_duplicate_defer_with_queueing_lock_is_idempotent(spike_database_url):
-    async with spike_schema(spike_database_url) as (schema, pool):
-        async with queue_app(spike_database_url, schema) as app:
+async def test_duplicate_defer_with_queueing_lock_is_idempotent(database_url):
+    async with spike_schema(database_url) as (schema, pool):
+        async with queue_app(database_url, schema) as app:
 
             @app.task(name="spike.deduplicate")
             async def task(run_id: str):
@@ -148,9 +143,9 @@ async def test_duplicate_defer_with_queueing_lock_is_idempotent(spike_database_u
 
 
 @pytest.mark.asyncio
-async def test_stalled_job_behavior_observation(spike_database_url):
-    async with spike_schema(spike_database_url) as (schema, pool):
-        async with queue_app(spike_database_url, schema) as app:
+async def test_stalled_job_behavior_observation(database_url):
+    async with spike_schema(database_url) as (schema, pool):
+        async with queue_app(database_url, schema) as app:
             worker = Worker(app, stalled_worker_timeout=0.01, update_heartbeat_interval=0.005)
             assert worker.stalled_worker_timeout == 0.01
             assert worker.update_heartbeat_interval == 0.005

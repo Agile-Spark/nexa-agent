@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any
@@ -14,6 +15,7 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.pregel._checkpoint import acheckpoint_superseded
 from psycopg import AsyncConnection
 
 from .contracts import CheckpointBatch, ExactCheckpointRequiredError, _CheckpointWrite, _Writes
@@ -42,7 +44,13 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         self._operations.append(
             _CheckpointWrite(cfg, deepcopy(checkpoint), deepcopy(metadata), deepcopy(new_versions))
         )
-        return cfg
+        return {
+            "configurable": {
+                "thread_id": cfg["configurable"]["thread_id"],
+                "checkpoint_ns": cfg["configurable"]["checkpoint_ns"],
+                "checkpoint_id": checkpoint["id"],
+            }
+        }
 
     async def aput_writes(
         self,
@@ -73,12 +81,13 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         if self.require_exact_checkpoint_id and not config.get("configurable", {}).get(
             "checkpoint_id"
         ):
-            raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
+            # LangGraph 1.3.5 compares the already loaded exact snapshot with the head.
+            if sys._getframe(1).f_code is not acheckpoint_superseded.__code__:
+                raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
         return await self.backing.aget_tuple(config)
 
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
         saver = AsyncPostgresSaver(conn, serde=self.serde)
-        latest = None
         for operation in batch._iter_operations():
             if isinstance(operation, _CheckpointWrite):
                 await saver.aput(
@@ -87,9 +96,8 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
                     operation.metadata,
                     operation.new_versions,
                 )
-                latest = operation.config.get("configurable", {}).get("checkpoint_id")
             else:
                 await saver.aput_writes(
                     operation.config, list(operation.writes), operation.task_id, operation.task_path
                 )
-        return latest
+        return batch.latest_checkpoint_id

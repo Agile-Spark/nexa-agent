@@ -65,7 +65,7 @@ class CheckpointBatch:
     def latest_checkpoint_id(self) -> str | None:
         for op in reversed(self._operations):
             if isinstance(op, _CheckpointWrite):
-                return op.config.get("configurable", {}).get("checkpoint_id")
+                return op.checkpoint["id"]
         return None
 
 

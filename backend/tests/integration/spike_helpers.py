@@ -1,18 +1,16 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
-import os
-import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import psycopg
-import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from procrastinate import App, PsycopgConnector
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+
+from rag_agent.runtime_spike import ProcrastinateJobQueue
 
 DDL = """
 CREATE TABLE runs (tenant_id text NOT NULL, run_id text NOT NULL, status text NOT NULL, checkpoint_id text, state_version integer NOT NULL DEFAULT 0, lease_owner text, fencing_token integer NOT NULL DEFAULT 0, lease_until timestamptz, result_payload jsonb, updated_at timestamptz DEFAULT clock_timestamp(), PRIMARY KEY (tenant_id, run_id));
@@ -23,32 +21,15 @@ CREATE TABLE run_events (tenant_id text NOT NULL, run_id text NOT NULL, event_id
 """
 
 
-def procrastinate_url(database_url: str, schema: str) -> str:
-    queue_url = database_url + ("&" if "?" in database_url else "?")
-    return queue_url + "options=" + urllib.parse.quote(f'-c search_path="{schema}"', safe="")
-
-
 @asynccontextmanager
 async def queue_app(database_url: str, schema: str):
-    app = App(connector=PsycopgConnector(conninfo=procrastinate_url(database_url, schema)))
-    async with app.open_async():
-        yield app
+    queue = ProcrastinateJobQueue.with_connection(database_url, {}, schema=schema)
+    async with queue.app.open_async():
+        yield queue.app
 
 
 def schema_name() -> str:
     return f"ingest_test_spike_{uuid.uuid4().hex[:12]}"
-
-
-def require_spike_database_url() -> str:
-    value = os.environ.get("DATABASE_URL", "").strip()
-    if not value:
-        pytest.skip("未设置 DATABASE_URL，跳过 Spike 集成测试")
-    try:
-        conn = psycopg.connect(value)
-        conn.close()
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"无法连接 PostgreSQL：{exc}")
-    return value
 
 
 @asynccontextmanager
