@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from procrastinate import App, PsycopgConnector
-from psycopg import AsyncConnection, errors
+from procrastinate import App, PsycopgConnector, exceptions
+from psycopg import AsyncConnection
 
 from .contracts import EnqueueResult, JobQueuePort
 
@@ -41,5 +41,5 @@ class ProcrastinateJobQueue(JobQueuePort):
                     connection=conn, queueing_lock=queueing_lock
                 ).defer_async(**payload)
             return EnqueueResult(job_id=job_id)
-        except (errors.UniqueViolation, errors.RaiseException):
+        except exceptions.AlreadyEnqueued:
             return EnqueueResult(job_id=None, deduplicated=True)

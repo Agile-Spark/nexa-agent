@@ -2,7 +2,7 @@
 
 ## 验证结论总览
 
-Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 批次、外部连接入队和租约条件提交接口。AC-1、AC-2、AC-3 的集成入口已长期保留，运行时由 `DATABASE_URL` fixture 控制并在无法连接或缺少 `vector` 扩展时自动跳过。当前工作区的 PostgreSQL 18.6 可连接，但未安装 `vector` 扩展，因此本机集成测试无法取得真实通过结果，不能把 skip 记作通过。
+Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 批次、外部连接入队和租约条件提交接口。集成测试使用专用 `spike_database_url` fixture，仅检查 `DATABASE_URL` 与 PostgreSQL 连通性，不依赖 `vector` 扩展，并在 `ingest_test_spike_*` schema 中建表后级联清理。2026-12-26 在本机 PostgreSQL 18.6 上执行 AC-1、AC-2、AC-3 对应的 11 个集成测试，11 passed。移除 `DATABASE_URL` 后同一组 11 项均按 fixture 约定 skip。最终后端全量 pytest 为 645 passed、149 skipped、6 deselected，跳过项属于现有 RAG/模型集成条件；ruff check 与 format check 通过。前端 lint、typecheck、build 均退出码 0。
 
 ## 实测环境与依赖版本矩阵
 
@@ -17,7 +17,7 @@ Spike 模块已隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 
 | langgraph-checkpoint-postgres | 3.3.0（锁文件） |
 | procrastinate | 3.12.0（本次 `uv lock`） |
 
-上述版本在同一 uv lock 中解析。Procrastinate 通过 `task.configure(connection=conn).defer_async(...)` 接受调用方连接，连接事务边界仍由调用方负责。
+上述版本在同一 uv lock 中解析。此次测试实测 Procrastinate 3.12.0 的外部连接入队、SAVEPOINT 重复锁冲突处理、Worker 重试、LangGraph PostgreSQL Checkpointer flush 与精确 checkpoint 恢复。Procrastinate schema 与 Checkpointer schema 初始化都需要临时 schema 的 `search_path`。`AsyncPostgresSaver.setup()` 会执行 `CREATE INDEX CONCURRENTLY`，初始化连接必须启用 autocommit，正式 `flush` 则使用调用方事务中的连接并保持事务控制权。
 
 ## 冻结的 L6 接口签名与行为约束
 
@@ -46,10 +46,11 @@ class JobQueuePort(Protocol):
 ## Procrastinate 实测行为、踩坑清单与 stalled job 调研
 
 - 外部连接入队必须使用 `task.configure(connection=conn).defer_async(...)`。
-- Procrastinate 表必须与业务表使用同一 `search_path`，临时 schema 不能只设置在另一个连接池上。
-- `defer_async` 放在外部事务内时，提交和回滚都服从外层事务。重复唯一键冲突会使事务失败，因此适配器用嵌套事务建立 SAVEPOINT。
-- Worker 的 `stalled_worker_timeout` 默认值为 30 秒，`update_heartbeat_interval` 默认值为 10 秒。该机制用于判断失联 worker，不能替代带 fencing token 的业务 Lease Sweeper。
-- 本 Spike 不把 Procrastinate stalled worker 机制扩展成完整租约扫描，I-3 仍需实现业务层扫描、重入队和旧写拒绝。
+- Procrastinate 表必须与业务表使用同一 `search_path`。Procrastinate 3.12.0 的 `PsycopgConnector` 接受 `conninfo`，把 libpq `options` 作为独立关键字传入会导致连接池失败。将编码后的 `options` 放入 DSN 可让 Connector 与测试外部连接进入同一临时 schema。
+- `defer_async` 放在外部事务内时，提交和回滚服从外层事务。`queueing_lock` 唯一冲突被 Procrastinate 转换为 `procrastinate.exceptions.AlreadyEnqueued`，而不是原生 psycopg 异常。异常会中止当前事务，因此端口实现用嵌套事务建立 SAVEPOINT，捕获 `AlreadyEnqueued` 后外层事务仍可提交，且 pending job 保持一条。
+- 带 `RetryStrategy(max_attempts=2, wait=0)` 的任务第一次异常后由 Worker 立即再次领取，第二次成功，数据库记录 `attempts=2`、`status='succeeded'`。
+- Worker 构造参数默认 `stalled_worker_timeout=30` 秒、`update_heartbeat_interval=10` 秒。实测将正在执行的 job 对应 worker 心跳改为过期后，`get_stalled_jobs(seconds_since_heartbeat=...)` 返回该 job；`prune_stalled_workers` 移除失联 worker 并清空 job 的 `worker_id`，job 状态仍为 `doing`。这条机制识别和清理失联 worker 记录，没有将该业务任务重排为 `todo`。I-3 仍需负责业务租约扫描、幂等重入队与 fencing token 旧写拒绝。
+- PostgreSQL 18.6、psycopg 3.3.10 与 LangGraph checkpoint-postgres 3.3.0 的组合通过了同连接 checkpoint 与 writes 持久化、外层事务回滚以及多个精确 checkpoint_id 的历史恢复测试。
 
 ## 供 I-2 采用的最小运行态表 DDL 草案
 

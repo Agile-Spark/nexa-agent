@@ -1,11 +1,16 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import os
+import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import psycopg
+import pytest
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from procrastinate import App, PsycopgConnector
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -18,8 +23,32 @@ CREATE TABLE run_events (tenant_id text NOT NULL, run_id text NOT NULL, event_id
 """
 
 
+def procrastinate_url(database_url: str, schema: str) -> str:
+    queue_url = database_url + ("&" if "?" in database_url else "?")
+    return queue_url + "options=" + urllib.parse.quote(f'-c search_path="{schema}"', safe="")
+
+
+@asynccontextmanager
+async def queue_app(database_url: str, schema: str):
+    app = App(connector=PsycopgConnector(conninfo=procrastinate_url(database_url, schema)))
+    async with app.open_async():
+        yield app
+
+
 def schema_name() -> str:
     return f"ingest_test_spike_{uuid.uuid4().hex[:12]}"
+
+
+def require_spike_database_url() -> str:
+    value = os.environ.get("DATABASE_URL", "").strip()
+    if not value:
+        pytest.skip("未设置 DATABASE_URL，跳过 Spike 集成测试")
+    try:
+        conn = psycopg.connect(value)
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"无法连接 PostgreSQL：{exc}")
+    return value
 
 
 @asynccontextmanager
@@ -36,6 +65,14 @@ async def spike_schema(database_url: str) -> AsyncIterator[tuple[str, AsyncConne
     )
     await pool.open()
     try:
+        setup_conn = await psycopg.AsyncConnection.connect(
+            database_url, options=f'-c search_path="{schema}"'
+        )
+        await setup_conn.set_autocommit(True)
+        await AsyncPostgresSaver(setup_conn).setup()
+        await setup_conn.close()
+        async with queue_app(database_url, schema) as app:
+            await app.schema_manager.apply_schema_async()
         async with pool.connection() as conn:
             await conn.execute(DDL)
             await conn.commit()

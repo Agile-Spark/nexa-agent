@@ -55,4 +55,4 @@ async def acquire_run_lease(
     row = await cur.fetchone()
     if row is None:
         raise StaleLeaseError("run not found")
-    return row[0]
+    return row["fencing_token"] if isinstance(row, dict) else row[0]

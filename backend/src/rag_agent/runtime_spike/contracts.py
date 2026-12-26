@@ -50,8 +50,7 @@ class CheckpointBatch:
     def checkpoint_ns(self) -> str:
         return self._checkpoint_ns
 
-    @property
-    def operations(self) -> tuple[Any, ...]:
+    def _iter_operations(self) -> tuple[Any, ...]:
         return self._operations
 
     @property

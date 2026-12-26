@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any
 
@@ -43,7 +44,7 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
     async def aput_writes(
         self,
         config: RunnableConfig,
-        writes: list[tuple[str, Any]],
+        writes: Sequence[tuple[str, Any]],
         task_id: str,
         task_path: str = "",
     ) -> None:
@@ -57,11 +58,13 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         configurable = (
             self._operations[0].config.get("configurable", {}) if self._operations else {}
         )
-        return CheckpointBatch(
+        batch = CheckpointBatch(
             thread_id=thread_id or configurable.get("thread_id", ""),
             checkpoint_ns=checkpoint_ns or configurable.get("checkpoint_ns", ""),
             operations=tuple(self._operations),
         )
+        self._operations.clear()
+        return batch
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         if self.require_exact_checkpoint_id and not config.get("configurable", {}).get(
@@ -73,7 +76,7 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
         saver = AsyncPostgresSaver(conn, serde=self.serde)
         latest = None
-        for operation in batch.operations:
+        for operation in batch._iter_operations():
             if isinstance(operation, _CheckpointWrite):
                 await saver.aput(
                     operation.config,
