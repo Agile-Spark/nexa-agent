@@ -46,16 +46,24 @@ def validate_persistable_string(value: str) -> None:
 
 
 def validate_json_input(value: Any, *, max_depth: int | None = None) -> None:
-    stack = [(value, 0)]
+    stack: list[tuple[Any, int | None]] = [(value, 0)]
+    active: set[int] = set()
     while stack:
         value, depth = stack.pop()
-        if isinstance(value, str):
+        if depth is None:
+            active.remove(id(value))
+        elif isinstance(value, str):
             validate_persistable_string(value)
         elif isinstance(value, float) and not math.isfinite(value):
             raise ValueError("JSON numbers must be finite")
         elif isinstance(value, (Mapping, list, tuple)):
+            if id(value) in active:
+                raise ValueError("JSON input must not contain circular references")
             if max_depth is not None and depth >= max_depth:
                 raise ValueError(f"JSON input nesting must not exceed {max_depth} levels")
+            active.add(id(value))
+            # Remove the container from the active path after visiting its children.
+            stack.append((value, None))
             if isinstance(value, Mapping):
                 stack.extend((key, depth + 1) for key in value)
                 stack.extend((item, depth + 1) for item in value.values())

@@ -333,20 +333,25 @@ async def test_run_request_rejects_values_postgres_cannot_store(kb_settings):
 
 
 async def test_run_request_bounds_json_input_depth(kb_settings):
-    async with _browsers(kb_settings) as (app, employee, _):
+    async with _browsers(kb_settings, live=True) as (app, employee, _):
         before = _table_counts(kb_settings.database_url)
-        rejected = await employee.post(
-            "/runs",
-            content='{"scene_id":"runtime_check","input":{"nested":'
-            + "[" * 550
-            + "0"
-            + "]" * 550
-            + "}}",
-            headers={"Content-Type": "application/json"},
-        )
-        assert rejected.status_code == 422, rejected.text
-        assert rejected.json()["detail"][0]["loc"] == ["body", "input"]
-        assert _table_counts(kb_settings.database_url) == before
+        headers = {"Content-Type": "application/json"}
+        for path in ("/runs", "/api/runs"):
+            for depth in (550, 10_000):
+                nested_json = "[" * depth + "0" + "]" * depth
+                rejected = await employee.post(
+                    path,
+                    content='{"scene_id":"runtime_check","input":{"nested":' + nested_json + "}}",
+                    headers=headers,
+                )
+                assert rejected.status_code == 422, rejected.text
+                assert rejected.json()["detail"][0]["loc"] == ["body", "input"]
+                assert _table_counts(kb_settings.database_url) == before
+
+            malformed = await employee.post(path, content="not JSON", headers=headers)
+            assert malformed.status_code == 422, malformed.text
+            assert malformed.json()["detail"][0]["type"] == "json_invalid"
+            assert _table_counts(kb_settings.database_url) == before
 
         nested = 0
         for _ in range(16):

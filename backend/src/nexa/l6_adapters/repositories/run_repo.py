@@ -433,6 +433,13 @@ class PostgresRunRepository:
                 if not isinstance(batch, CheckpointBatch):
                     raise checkpoint_error("invalid checkpoint batch")
                 batch.validate_scope(thread_id, "")
+                if batch.is_empty:
+                    if cmd.checkpoint_id is not None:
+                        raise checkpoint_error(
+                            "an empty checkpoint batch cannot set a checkpoint ID"
+                        )
+                    batch = None
+            if batch is not None:
                 new_checkpoint_id = batch.latest_checkpoint_id
                 batch_checkpoint_id = new_checkpoint_id or batch.writes_checkpoint_id
                 if not batch_checkpoint_id or (

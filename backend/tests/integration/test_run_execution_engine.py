@@ -662,6 +662,7 @@ async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migr
             {
                 "next_status": RunStatus.WAITING_APPROVAL,
                 "checkpoint_batch": repo.saver.take_batch(thread_id=f"{TN}:{run_id}"),
+                "approval_draft": _draft(),
             },
         ):
             with pytest.raises(ExactCheckpointRequiredError):
@@ -700,7 +701,9 @@ async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migr
             )
         assert _runtime_counts(url) == before
         assert await repo.get_run(TN, run_id) == lease
-        paused = await repo.commit_transition(command)
+        paused = await repo.commit_transition(
+            replace(command, checkpoint_batch=repo.saver.take_batch(thread_id=thread))
+        )
         assert paused.checkpoint_id == staged.checkpoint_id
         assert paused.approval_id
 
@@ -857,7 +860,7 @@ async def test_checkpoint_scope_and_missing_queue_fail_closed(migrated_temp_db):
         forged = CheckpointBatch(
             thread_id=thread, checkpoint_ns="", operations=first._iter_operations()
         )
-        for invalid in (nested, forged, saver.take_batch(thread_id=thread)):
+        for invalid in (nested, forged):
             with pytest.raises(ValueError, match="checkpoint"):
                 await repo.commit_transition(
                     _command(lease, next_status=RunStatus.SUCCEEDED, checkpoint_batch=invalid)
@@ -881,6 +884,50 @@ async def test_checkpoint_scope_and_missing_queue_fail_closed(migrated_temp_db):
             _command(lease, next_status=RunStatus.SUCCEEDED, checkpoint_batch=batch)
         )
         assert await saver.aget_tuple(_config(thread, done.checkpoint_id))
+
+
+@pytest.mark.parametrize("existing_checkpoint", [False, True])
+async def test_empty_checkpoint_batch_commits_terminal_transition(
+    migrated_temp_db, existing_checkpoint
+):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    worker = _worker(url)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        run_id = (await _create(worker, ctx)).run.run_id
+        thread = f"{TN}:{run_id}"
+        lease = await repo.acquire_lease(TN, run_id, "first", 30, 0)
+        if existing_checkpoint:
+            batch = await _batch(repo.saver, thread)
+            await repo.commit_transition(
+                _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=batch)
+            )
+            lease = await repo.acquire_lease(TN, run_id, "second", 30, 1)
+
+        empty = repo.saver.take_batch(thread_id=thread)
+        command = _command(
+            lease,
+            next_status=RunStatus.SUCCEEDED,
+            checkpoint_batch=empty,
+            candidate_events=(CandidateEvent("run.succeeded"),),
+        )
+        before = _runtime_counts(url)
+        with pytest.raises(ValueError, match="checkpoint"):
+            await repo.commit_transition(replace(command, checkpoint_id="replacement"))
+        assert _runtime_counts(url) == before
+        assert await repo.get_run(TN, run_id) == lease
+
+        done = await repo.commit_transition(command)
+        saved = await repo.get_run(TN, run_id)
+        assert saved.status is RunStatus.SUCCEEDED
+        assert saved.state_version == lease.state_version + 1
+        assert saved.checkpoint_id == done.checkpoint_id == lease.checkpoint_id
+        (event,) = await repo.list_events_after(TN, run_id, lease.last_seq)
+        assert event.event_type == "run.succeeded"
+        assert event.seq == saved.last_seq == lease.last_seq + 1
+        assert event.state_version == saved.state_version
+        assert _runtime_counts(url)[:4] == before[:4]
 
 
 async def test_worker_entrypoint_registers_and_runs_periodic_tasks(migrated_temp_db):

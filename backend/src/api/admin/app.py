@@ -17,9 +17,11 @@ from dataclasses import replace
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.admin.deps import (
@@ -287,6 +289,23 @@ def create_app(
             content={"detail": jsonable_encoder(_sanitize_validation(exc.errors()))},
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException):
+        # FastAPI wraps decoder recursion in a body parsing HTTP 400.
+        if (
+            request.method == "POST"
+            and request.url.path in {"/runs", "/api/runs"}
+            and exc.status_code == 400
+            and isinstance(exc.__cause__, RecursionError)
+        ):
+            error = {
+                "type": "json_recursion",
+                "loc": ("body", "input"),
+                "msg": "JSON input nesting exceeds the decoder limit",
+            }
+            return await validation_handler(request, RequestValidationError([error]))
+        return await http_exception_handler(request, exc)
 
     @app.exception_handler(Exception)
     async def unhandled_handler(_request: Request, _exc: Exception) -> JSONResponse:

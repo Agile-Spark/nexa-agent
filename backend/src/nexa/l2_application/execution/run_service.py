@@ -81,15 +81,17 @@ class RunService:
     ) -> CreateRunResult:
         versions = self.scenario_registry.get(scene_id, {})
         version = scene_version or next(iter(versions), None)
+        payload = dict(input_payload)
         request_digest = canonical_digest(
             {
                 "principal_id": ctx.principal_id,
                 "scene_id": scene_id,
                 "scene_version": scene_version,
                 "session_id": session_id,
-                "input": dict(input_payload),
+                "input": payload,
             }
         )
+        frozen_payload = deepcopy(payload)
         if idempotency_key is not None:
             validate_persistable_string(idempotency_key)
             replay = await self.run_store.replay_run(
@@ -110,7 +112,7 @@ class RunService:
             **manifest,
             manifest_digest=canonical_digest(manifest),
             request_digest=request_digest,
-            input_payload=deepcopy(dict(input_payload)),
+            input_payload=frozen_payload,
             snapshot_refs=scenario.manifest.references(scene_id, scenario.scene_version),
         )
         result = await self.run_store.create_run_with_snapshot(
