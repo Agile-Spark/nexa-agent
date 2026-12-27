@@ -11,6 +11,7 @@ import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.types import Interrupt
 from psycopg import sql
 
 from nexa.composition import NexaSettings
@@ -116,13 +117,17 @@ def _config(thread, checkpoint_id=None, namespace=""):
     }
 
 
-async def _batch(saver, thread, parent=None, namespace=""):
+async def _batch(saver, thread, parent=None, namespace="", *, interrupt_id=None):
     config = _config(thread, parent, namespace)
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {"value": "stored"}
     checkpoint["channel_versions"] = {"value": "1"}
     written = await saver.aput(config, checkpoint, {"step": 0}, {"value": "1"})
     await saver.aput_writes(written, [("value", "pending")], "task-1")
+    if interrupt_id is not None:
+        await saver.aput_writes(
+            written, [("__interrupt__", [Interrupt("approve", id=interrupt_id)])], "task-1"
+        )
     return saver.take_batch(thread_id=thread, checkpoint_ns=namespace)
 
 
@@ -180,7 +185,7 @@ async def test_concurrent_acquisition_and_stale_fencing_leave_no_writes(migrated
             await repo.commit_transition(
                 _command(
                     winner,
-                    next_status=RunStatus.QUEUED,
+                    next_status=RunStatus.WAITING_APPROVAL,
                     checkpoint_batch=batch,
                     approval_draft=_draft(),
                     candidate_events=(CandidateEvent("run.done"),),
@@ -429,13 +434,60 @@ class ApprovalScenario:
             )
         return ScenarioOutcome(
             "wait_approval",
-            checkpoint_batch=await _batch(saver, thread, checkpoint_id),
+            checkpoint_batch=await _batch(saver, thread, checkpoint_id, interrupt_id="interrupt-1"),
             approval_draft=_draft(),
         )
 
 
 class WindowAFault(RuntimeError):
     pass
+
+
+@pytest.mark.parametrize(
+    ("status", "draft", "interrupt_id", "error"),
+    [
+        (RunStatus.WAITING_APPROVAL, _draft(), "other-interrupt", "does not match"),
+        (RunStatus.WAITING_APPROVAL, _draft(), None, "does not match"),
+        (RunStatus.WAITING_APPROVAL, None, "interrupt-1", "must agree"),
+        (RunStatus.QUEUED, _draft(), "interrupt-1", "must agree"),
+    ],
+    ids=["wrong-interrupt", "no-interrupt", "no-draft", "draft-with-queued"],
+)
+async def test_invalid_approval_pause_rolls_back_transition(
+    migrated_temp_db, status, draft, interrupt_id, error
+):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    worker = _worker(url)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        run_id = (await _create(worker, ctx)).run.run_id
+        lease = await repo.acquire_lease(TN, run_id, "approval-test", 30, 0)
+        thread = f"{TN}:{run_id}"
+        batch = await _batch(repo.saver, thread, interrupt_id=interrupt_id)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """INSERT INTO runtime.run_signals (tenant_id,run_id,signal_id,kind)
+                   VALUES (%s,%s,'test-signal','human_input')""",
+                (TN, run_id),
+            )
+        before = _runtime_counts(url)
+        with pytest.raises(ExactCheckpointRequiredError, match=error):
+            await repo.commit_transition(
+                _command(
+                    lease,
+                    next_status=status,
+                    checkpoint_batch=batch,
+                    approval_draft=draft,
+                    consumed_signal_ids=("test-signal",),
+                    candidate_events=(CandidateEvent("run.interrupted"),),
+                )
+            )
+        assert _runtime_counts(url) == before
+        assert await repo.get_run(TN, run_id) == lease
+        assert [signal.signal_id for signal in await repo.list_unconsumed_signals(TN, run_id)] == [
+            "test-signal"
+        ]
 
 
 async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migrated_temp_db):
@@ -462,7 +514,7 @@ async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migr
             assert await repo.get_run(TN, run_id) == lease
 
         thread = f"{TN}:{run_id}"
-        batch = await _batch(repo.saver, thread)
+        batch = await _batch(repo.saver, thread, interrupt_id="interrupt-1")
         staged = await repo.commit_transition(
             _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=batch)
         )
@@ -485,6 +537,13 @@ async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migr
             )
         with pytest.raises(ExactCheckpointRequiredError):
             await repo.commit_transition(replace(command, checkpoint_id="unrelated"))
+        before = _runtime_counts(url)
+        with pytest.raises(ExactCheckpointRequiredError, match="does not match"):
+            await repo.commit_transition(
+                replace(command, approval_draft=replace(_draft(), interrupt_id="unrelated"))
+            )
+        assert _runtime_counts(url) == before
+        assert await repo.get_run(TN, run_id) == lease
         paused = await repo.commit_transition(command)
         assert paused.checkpoint_id == staged.checkpoint_id
         assert paused.approval_id
@@ -512,7 +571,9 @@ async def test_window_a_rolls_back_then_exact_approval_resume(migrated_temp_db):
         with pytest.raises(StaleLease):
             await repo.acquire_lease(TN, run_id, "stale-queued-job", 30, 0)
         lease = await repo.acquire_lease(TN, run_id, "old", 30, 1)
-        second = await _batch(repo.saver, thread, first.latest_checkpoint_id)
+        second = await _batch(
+            repo.saver, thread, first.latest_checkpoint_id, interrupt_id="interrupt-1"
+        )
         before = _runtime_counts(url)
 
         async def crash(conn, affected_run):

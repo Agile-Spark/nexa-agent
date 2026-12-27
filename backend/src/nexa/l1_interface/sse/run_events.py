@@ -131,26 +131,26 @@ class RunEventResponse(Response):
                     continue
                 if terminal:
                     return
-                while True:
-                    timeout = max(0.0, min(next_poll_at, next_heartbeat_at) - loop.time())
-                    done, _ = await asyncio.wait((notify,), timeout=timeout)
-                    if done:
-                        notify.result()
-                        notify = asyncio.create_task(receive_notification())
-                    now = loop.time()
-                    if done or now >= next_poll_at:
-                        events, terminal = await self._page(sent)
-                        next_poll_at = loop.time() + self.poll_interval
-                        break
-                    if now >= next_heartbeat_at:
-                        await send(
-                            {
-                                "type": "http.response.body",
-                                "body": b": heartbeat\n\n",
-                                "more_body": True,
-                            }
-                        )
-                        next_heartbeat_at = loop.time() + self.heartbeat_interval
+                now = loop.time()
+                if now >= next_heartbeat_at:
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": b": heartbeat\n\n",
+                            "more_body": True,
+                        }
+                    )
+                    next_heartbeat_at = loop.time() + self.heartbeat_interval
+                timeout = max(0.0, min(next_poll_at, next_heartbeat_at) - loop.time())
+                done, _ = await asyncio.wait((notify,), timeout=timeout)
+                if done:
+                    notify.result()
+                    notify = asyncio.create_task(receive_notification())
+                if done or loop.time() >= next_poll_at:
+                    events, terminal = await self._page(sent)
+                    next_poll_at = loop.time() + self.poll_interval
+                else:
+                    events = ()
         finally:
             notify.cancel()
             await asyncio.gather(notify, return_exceptions=True)

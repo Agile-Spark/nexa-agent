@@ -294,13 +294,15 @@ async def test_real_store_failures_map_to_503_before_response_and_roll_back(kb_s
                 conn.execute("ALTER TABLE runtime.unavailable_events RENAME TO run_events")
 
 
-async def test_run_input_with_non_finite_number_or_nul_is_rejected(kb_settings):
+async def test_run_request_rejects_values_postgres_cannot_store(kb_settings):
     async with _browsers(kb_settings) as (_app, employee, _other):
         before = _table_counts(kb_settings.database_url)
         for payload in (
             r'{"nested":[{"x":1e400}]}',
             r'{"nested":[{"x":"\u0000"}]}',
             r'{"nested":[{"\u0000":1}]}',
+            r'{"nested":[{"x":"\ud800"}]}',
+            r'{"nested":[{"\udfff":1}]}',
         ):
             with pytest.raises(ValueError):
                 canonical_digest(json.loads(payload))
@@ -311,6 +313,22 @@ async def test_run_input_with_non_finite_number_or_nul_is_rejected(kb_settings):
             )
             assert response.status_code == 422, response.text
             assert response.json()["detail"][0]["loc"] == ["body", "input"]
+        for field, value in (
+            ("idempotency_key", "key\u0000suffix"),
+            ("idempotency_key", "\udfff"),
+            ("scene_id", "\ud800"),
+            ("scene_version", "v\u0000"),
+        ):
+            body = json.dumps(REQUEST | {field: value})
+            response = await employee.post(
+                "/runs", content=body, headers={"Content-Type": "application/json"}
+            )
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"][0]["loc"] == ["body", field]
+        response = await employee.post(
+            "/runs", json=REQUEST, headers={"Idempotency-Key": "key\x00suffix"}
+        )
+        assert response.status_code == 400, response.text
         assert _table_counts(kb_settings.database_url) == before
 
 
@@ -582,6 +600,55 @@ async def test_live_sse_heartbeat_neither_polls_nor_survives_recent_activity(
             assert await _next_frame(lines) == [": heartbeat"]
             assert loop.time() - sent_at >= 0.12
             assert calls == [1, 1]
+
+
+async def test_live_sse_heartbeat_survives_internal_event_backlog(kb_settings, monkeypatch):
+    monkeypatch.setenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "0.06")
+    async with _browsers(kb_settings, live=True) as (app, employee, _):
+        reply = await employee.post("/runs", json=REQUEST)
+        assert reply.status_code == 202
+        run_id = reply.json()["run_id"]
+        repo = app.state.nexa_container.run_store
+        list_events = repo.list_events_after
+        pages = 0
+
+        async def read_page(*args, **kwargs):
+            nonlocal pages
+            events = await list_events(*args, **kwargs)
+            assert not events
+            pages += 1
+            if pages > 1:
+                # Model query latency while the listener has a backlog of notifications.
+                await asyncio.sleep(0.005)
+            return events
+
+        monkeypatch.setattr(repo, "list_events_after", read_page)
+        async with employee.inner.stream(
+            "GET", f"/runs/{run_id}/events", headers={"Last-Event-ID": f"{run_id}:1"}
+        ) as stream:
+            assert stream.status_code == 200
+            async with await psycopg.AsyncConnection.connect(kb_settings.database_url) as conn:
+                await conn.execute(
+                    """WITH inserted AS (
+                         INSERT INTO runtime.run_events
+                             (tenant_id,run_id,seq,state_version,event_type,visibility)
+                         SELECT %s,%s,n,0,'internal.trace','internal'
+                         FROM generate_series(2,351) n
+                         RETURNING tenant_id,run_id,seq
+                       )
+                       SELECT pg_notify('nexa_run_events', row_to_json(inserted)::text)
+                       FROM inserted""",
+                    (TENANT, run_id),
+                )
+                await conn.execute(
+                    "UPDATE runtime.runs SET last_seq=351 WHERE tenant_id=%s AND run_id=%s",
+                    (TENANT, run_id),
+                )
+            lines = stream.aiter_lines()
+            async with asyncio.timeout(0.25):
+                assert await _next_frame(lines) == [": heartbeat"]
+            assert 1 < pages < 351
 
 
 async def test_event_relay_notifies_and_dead_letters_using_real_pg(kb_settings, monkeypatch):

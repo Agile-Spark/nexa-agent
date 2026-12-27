@@ -38,6 +38,8 @@ from nexa.contracts.run import (
     TransitionCommand,
     TransitionResult,
     canonical_digest,
+    validate_json_input,
+    validate_persistable_string,
 )
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
 from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
@@ -182,6 +184,7 @@ class PostgresRunRepository:
     async def replay_run(
         self, tenant_id: str, principal_id: str, key: str, request_digest: str
     ) -> CreateRunResult | None:
+        validate_persistable_string(key)
         async with self._conn() as conn:
             return await self._replay_run(conn, tenant_id, principal_id, key, request_digest)
 
@@ -206,6 +209,9 @@ class PostgresRunRepository:
     ) -> CreateRunResult:
         tenant_id, run_id, principal_id = snapshot.tenant_id, snapshot.run_id, session.principal_id
         manifest = snapshot.manifest().document(snapshot.scene_id, snapshot.scene_version)
+        validate_json_input(snapshot.input_payload)
+        if idempotency_key is not None:
+            validate_persistable_string(idempotency_key)
         if (
             tenant_id != session.tenant_id
             or not snapshot.request_digest
@@ -415,24 +421,24 @@ class PostgresRunRepository:
     async def commit_transition(self, cmd: TransitionCommand) -> TransitionResult:
         thread_id = f"{cmd.tenant_id}:{cmd.run_id}"
         batch = cmd.checkpoint_batch
-        requires_checkpoint = (
-            cmd.next_status == RunStatus.WAITING_APPROVAL or cmd.approval_draft is not None
-        )
-        checkpoint_error = ExactCheckpointRequiredError if requires_checkpoint else ValueError
-        if batch is not None:
-            if not isinstance(batch, CheckpointBatch):
-                raise checkpoint_error("invalid checkpoint batch")
-            batch.validate_scope(thread_id, "")
-            if not batch.latest_checkpoint_id or (
-                cmd.checkpoint_id and cmd.checkpoint_id != batch.latest_checkpoint_id
-            ):
-                raise checkpoint_error("checkpoint batch requires a matching checkpoint ID")
-            if self.saver is None:
-                raise ControlStoreUnavailableError("checkpoint saver unavailable")
-        elif cmd.checkpoint_id is not None and not requires_checkpoint:
-            raise ValueError("writing a checkpoint pointer requires a checkpoint batch")
-
+        waiting = cmd.next_status == RunStatus.WAITING_APPROVAL
+        draft = cmd.approval_draft
+        checkpoint_error = ExactCheckpointRequiredError if waiting else ValueError
         async with self._conn() as conn, conn.transaction():
+            if waiting != (draft is not None):
+                raise ExactCheckpointRequiredError("waiting approval and approval draft must agree")
+            if batch is not None:
+                if not isinstance(batch, CheckpointBatch):
+                    raise checkpoint_error("invalid checkpoint batch")
+                batch.validate_scope(thread_id, "")
+                if not batch.latest_checkpoint_id or (
+                    cmd.checkpoint_id and cmd.checkpoint_id != batch.latest_checkpoint_id
+                ):
+                    raise checkpoint_error("checkpoint batch requires a matching checkpoint ID")
+                if self.saver is None:
+                    raise ControlStoreUnavailableError("checkpoint saver unavailable")
+            elif cmd.checkpoint_id is not None and not waiting:
+                raise ValueError("writing a checkpoint pointer requires a checkpoint batch")
             row = await (
                 await conn.execute(
                     """WITH locked AS MATERIALIZED (
@@ -463,7 +469,7 @@ class PostgresRunRepository:
                        (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)""",
                     (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
                 )
-            elif requires_checkpoint:
+            elif waiting:
                 reference = None
                 if checkpoint_id and cmd.checkpoint_id in (None, checkpoint_id):
                     reference = await (
@@ -481,11 +487,25 @@ class PostgresRunRepository:
 
             candidates = cmd.candidate_events
             approval_id = None
-            if cmd.approval_draft:
+            if draft is not None:
+                if self.saver is None:
+                    raise ControlStoreUnavailableError("checkpoint saver unavailable")
+                interrupt_id = draft.interrupt_id
+                if (
+                    not checkpoint_id
+                    or not interrupt_id
+                    or not await self.saver.has_pending_interrupt(
+                        conn,
+                        thread_id=thread_id,
+                        checkpoint_ns="",
+                        checkpoint_id=checkpoint_id,
+                        interrupt_id=interrupt_id,
+                    )
+                ):
+                    raise ExactCheckpointRequiredError(
+                        "approval interrupt does not match checkpoint"
+                    )
                 approval_id = f"approval_{uuid4().hex}"
-                interrupt_id = cmd.approval_draft.interrupt_id
-                if not interrupt_id:
-                    raise ValueError("approval requires a platform interrupt ID")
                 candidates = (
                     *candidates,
                     CandidateEvent(
@@ -493,9 +513,9 @@ class PostgresRunRepository:
                         {
                             "approval_id": approval_id,
                             "interrupt_id": interrupt_id,
-                            "tool_name": cmd.approval_draft.tool_name,
-                            "target_resource": cmd.approval_draft.target_resource,
-                            "reason": cmd.approval_draft.reason,
+                            "tool_name": draft.tool_name,
+                            "target_resource": draft.target_resource,
+                            "reason": draft.reason,
                         },
                     ),
                 )
@@ -522,7 +542,7 @@ class PostgresRunRepository:
             )
             if cur.rowcount != 1:
                 raise StaleLease("stale lease")
-            if draft := cmd.approval_draft:
+            if draft is not None:
                 await conn.execute(
                     """INSERT INTO runtime.approvals
                        (tenant_id,approval_id,run_id,principal_id,tool_name,tool_version,target_resource,

@@ -14,7 +14,7 @@ from nexa.contracts.errors import (
     IdempotencyConflictError,
     ResourceNotFoundError,
 )
-from nexa.contracts.run import validate_json_input
+from nexa.contracts.run import validate_json_input, validate_persistable_string
 from nexa.l2_application.execution import RunService
 
 router = APIRouter()
@@ -34,18 +34,20 @@ class CreateRunRequest(BaseModel):
         validate_json_input(value)
         return value
 
-    @field_validator("scene_id")
+    @field_validator("scene_id", "idempotency_key")
     @classmethod
-    def valid_scene(cls, value: str) -> str:
-        validate_json_input(value)
+    def valid_string(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_persistable_string(value)
         return value
 
     @field_validator("scene_version")
     @classmethod
-    def valid_scene_version(cls, value):
-        validate_json_input(value)
-        if value is not None and not value.strip():
-            raise ValueError("scene_version must be non-empty")
+    def valid_scene_version(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_persistable_string(value)
+            if not value.strip():
+                raise ValueError("scene_version must be non-empty")
         return value
 
     @field_validator("session_id")
@@ -85,8 +87,13 @@ async def create_run(
     _auth=Depends(require_runs_write),
     idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    if idempotency_header is not None and not 1 <= len(idempotency_header) <= 128:
-        raise HTTPException(400, "非法幂等键")
+    if idempotency_header is not None:
+        if not 1 <= len(idempotency_header) <= 128:
+            raise HTTPException(400, "非法幂等键")
+        try:
+            validate_persistable_string(idempotency_header)
+        except ValueError as exc:
+            raise HTTPException(400, "非法幂等键") from exc
     if (
         idempotency_header is not None
         and body.idempotency_key is not None

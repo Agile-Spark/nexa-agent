@@ -23,6 +23,7 @@ from nexa.contracts.run import (
     TransitionCommand,
     TransitionResult,
     canonical_digest,
+    validate_persistable_string,
 )
 from nexa.contracts.security import SecurityContext
 
@@ -90,6 +91,7 @@ class RunService:
             }
         )
         if idempotency_key is not None:
+            validate_persistable_string(idempotency_key)
             replay = await self.run_store.replay_run(
                 ctx.tenant_id, ctx.principal_id, idempotency_key, request_digest
             )

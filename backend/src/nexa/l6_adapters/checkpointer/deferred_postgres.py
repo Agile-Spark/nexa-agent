@@ -17,6 +17,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
+from langgraph.types import Interrupt
 from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
@@ -180,6 +181,32 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
                 f"checkpoint_id was not found: {config['configurable']['checkpoint_id']}"
             )
         return result
+
+    async def has_pending_interrupt(
+        self,
+        conn: AsyncConnection[Any],
+        *,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+        interrupt_id: str,
+    ) -> bool:
+        saver = AsyncPostgresSaver(conn, serde=self.serde)
+        checkpoint = await saver.aget_tuple(
+            {
+                "configurable": {
+                    "thread_id": thread_id,
+                    "checkpoint_ns": checkpoint_ns,
+                    "checkpoint_id": checkpoint_id,
+                }
+            }
+        )
+        return checkpoint is not None and any(
+            isinstance(interrupt, Interrupt) and interrupt.id == interrupt_id
+            for _, channel, values in checkpoint.pending_writes or ()
+            if channel == "__interrupt__" and isinstance(values, (list, tuple))
+            for interrupt in values
+        )
 
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
         batch.validate_scope(batch.thread_id, batch.checkpoint_ns)

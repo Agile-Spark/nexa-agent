@@ -36,9 +36,18 @@ TERMINAL_RUN_STATUSES = frozenset(
 )
 
 
+def validate_persistable_string(value: str) -> None:
+    if "\x00" in value:
+        raise ValueError("strings must not contain NUL")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("strings must be valid UTF-8") from exc
+
+
 def validate_json_input(value: Any) -> None:
-    if isinstance(value, str) and "\x00" in value:
-        raise ValueError("JSON strings and keys must not contain NUL")
+    if isinstance(value, str):
+        validate_persistable_string(value)
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError("JSON numbers must be finite")
     if isinstance(value, Mapping):
