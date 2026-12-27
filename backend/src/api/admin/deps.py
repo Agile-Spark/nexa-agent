@@ -22,12 +22,11 @@ from api.admin.security import (
     auth_service,
     load_principal,
     require_trusted_origin,
-    should_touch,
 )
+from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, ConfigError, Settings
-from rag_agent.identity.errors import AuthStoreError
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.storage import LocalStorage, Storage
 from rag_agent.knowledge.documents import DocumentStore
@@ -47,21 +46,36 @@ def get_settings(request: Request) -> Settings:
     return settings
 
 
-def require_login(request: Request) -> None:
-    load_principal(request, touch=False, csrf=True)
+async def _authenticate_request(request: Request) -> None:
+    await load_principal(request, csrf=True)
     if request.method in WRITE_METHODS:
         require_trusted_origin(request, get_settings(request))
-    if should_touch(request):
-        try:
-            auth_service(request).touch(request.state.principal.token_digest)
-        except AuthStoreError as exc:
-            raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
+    request.state.authenticated_business_request = True
 
 
-def require_admin(request: Request) -> None:
-    require_login(request)
-    if not request.state.principal.is_admin:
+async def require_login(request: Request) -> None:
+    await _authenticate_request(request)
+
+
+async def _require_policy(request: Request, action: str, resource: str) -> None:
+    await require_login(request)
+    try:
+        allowed = await auth_service(request).authorize(
+            request.state.security_context, action, resource
+        )
+    except ControlStoreUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
+    if not allowed:
         raise HTTPException(status_code=403, detail="没有权限执行该操作。")
+
+
+async def require_admin(request: Request) -> None:
+    await _require_policy(request, "admin:access", "api:admin")
+
+
+async def require_chat(request: Request) -> None:
+    action = "chat:write" if request.method in WRITE_METHODS else "chat:read"
+    await _require_policy(request, action, "api:chat")
 
 
 def get_checkpointer(request: Request) -> BaseCheckpointSaver:

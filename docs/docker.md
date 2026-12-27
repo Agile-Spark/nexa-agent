@@ -37,13 +37,27 @@ cp backend/model_config.example.yaml backend/model_config.yaml
 # 3. BGE-M3 权重放到 models/BAAI/bge-m3（容器只读挂载，运行时不联网下载，做法见开发指南 3.3）
 # 4. 数据目录
 mkdir -p data
-
-# 5. 构建并启动
-docker compose -f payload/docker/docker-compose.yml up -d --build
-docker compose -f payload/docker/docker-compose.yml logs -f backend
 ```
 
-后端启动后执行 `docker compose -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity` 初始化首位管理员，再打开 <http://localhost:8080> 登录。后端启动时会自动迁移表结构。当前 Compose 对外是 HTTP；正式试点需在受信入口终止 TLS，并限制直接访问后端。
+首次部署在仓库根构建目标版本镜像，并单独启动数据库。已有部署按 [升级流程](../payload/RELEASE.md#7-升级) 先停掉旧版 API 和写入任务、备份，再执行预迁移。
+
+```bash
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml build backend web
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --wait db
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml run --rm --no-deps -T \
+  -v "$PWD/backend/alembic.ini:/app/alembic.ini:ro" \
+  -v "$PWD/backend/migrations:/app/migrations:ro" \
+  backend sh -ec 'alembic -c /app/alembic.ini upgrade head && python -m entrypoints.cli verify-db-baseline'
+```
+
+临时容器使用目标版本的后端镜像、Compose 网络和服务配置中的 `DATABASE_URL`。挂载的 Alembic 配置及脚本须来自同一版本。已有数据库须已安装 `vector`。只有迁移和基线校验都成功后，才继续启动服务。
+
+```bash
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --no-build
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity
+```
+
+首位管理员只需在首次部署初始化。打开 <http://localhost:8080> 登录。当前 Compose 对外是 HTTP；正式试点需在受信入口终止 TLS，并限制直接访问后端。
 
 常用命令：
 
@@ -51,7 +65,7 @@ docker compose -f payload/docker/docker-compose.yml logs -f backend
 docker compose -f payload/docker/docker-compose.yml ps
 docker compose -f payload/docker/docker-compose.yml down            # 停止，保留数据库卷
 docker compose -f payload/docker/docker-compose.yml down -v         # 连数据库卷一起删（会清空知识库，谨慎）
-docker compose -f payload/docker/docker-compose.yml up -d --build backend   # 只重建后端
+docker compose -f payload/docker/docker-compose.yml up -d --build backend   # 只重建已完成预迁移的后端
 ```
 
 ## 挂载与路径

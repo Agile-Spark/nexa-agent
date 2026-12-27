@@ -1,0 +1,117 @@
+from collections.abc import Mapping
+from typing import Any
+
+from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.security import SecurityContext
+from nexa.x1_governance.identity.clock import Clock, SystemClock
+from nexa.x1_governance.identity.roles import effective_scopes
+
+
+def _matches(pattern: str, value: str) -> bool:
+    return pattern in {"*", value} or (pattern.endswith(":*") and value.startswith(pattern[:-1]))
+
+
+def _json_equals(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, Mapping):
+        return (
+            isinstance(actual, Mapping)
+            and actual.keys() == expected.keys()
+            and all(_json_equals(actual[key], value) for key, value in expected.items())
+        )
+    if isinstance(expected, (tuple, list)):
+        return (
+            isinstance(actual, (tuple, list))
+            and len(actual) == len(expected)
+            and all(_json_equals(a, b) for a, b in zip(actual, expected, strict=True))
+        )
+    if type(expected) in (int, float):
+        return type(actual) in (int, float) and actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def _conditions_match(
+    conditions: Mapping[str, Any], ctx: SecurityContext, attrs: Mapping[str, Any]
+) -> bool:
+    kb_id = attrs.get("kb_id")
+    return (
+        (
+            not conditions.get("kb_in_allowed_kbs")
+            or (isinstance(kb_id, str) and kb_id in ctx.allowed_kb_ids)
+        )
+        and (not conditions.get("owner_only") or attrs.get("owner_id") == ctx.principal_id)
+        and all(
+            key in attrs and _json_equals(attrs[key], expected)
+            for key, expected in conditions.get("equals", {}).items()
+        )
+    )
+
+
+def _strings(values: object) -> bool:
+    return isinstance(values, (tuple, list)) and all(isinstance(value, str) for value in values)
+
+
+def _valid_rule(rule: object) -> bool:
+    if not isinstance(rule, Mapping) or rule.get("effect") not in ("allow", "deny"):
+        return False
+    conditions = rule.get("conditions", {})
+    return (
+        all(_strings(rule.get(key)) for key in ("roles", "actions", "resources"))
+        and _strings(rule.get("scopes", ()))
+        and isinstance(conditions, Mapping)
+        and conditions.keys() <= {"kb_in_allowed_kbs", "owner_only", "equals"}
+        and isinstance(conditions.get("equals", {}), Mapping)
+        and isinstance(conditions.get("kb_in_allowed_kbs", False), bool)
+        and isinstance(conditions.get("owner_only", False), bool)
+    )
+
+
+class PolicyEngine:
+    def __init__(self, store: ControlStorePort, *, clock: Clock | None = None) -> None:
+        self._store = store
+        self._clock = clock or SystemClock()
+
+    async def authorize(
+        self,
+        ctx: SecurityContext,
+        action: str,
+        resource: str,
+        attrs: Mapping[str, Any] | None = None,
+    ) -> bool:
+        attrs = attrs if attrs is not None else {}
+        if ctx.expires_at <= self._clock.now() or attrs.get("target_tenant_id", ctx.tenant_id) != (
+            ctx.tenant_id
+        ):
+            return False
+        policy = await self._store.get_active_policy(ctx.tenant_id)
+        if policy is None or ctx.expires_at <= self._clock.now():
+            return False
+        rules = policy.rules
+        if not isinstance(rules, Mapping):
+            return False
+        role_scopes = rules.get("role_scopes", {})
+        entries = rules.get("rules", ())
+        if (
+            not isinstance(role_scopes, Mapping)
+            or not all(_strings(scopes) for scopes in role_scopes.values())
+            or not isinstance(entries, (tuple, list))
+            or not all(_valid_rule(rule) for rule in entries)
+        ):
+            return False
+
+        scopes = effective_scopes(ctx.roles, ctx.scopes, role_scopes)
+        allowed = rules.get("default_effect") == "allow"
+        for rule in entries:
+            if (
+                ("*" in rule["roles"] or not ctx.roles.isdisjoint(rule["roles"]))
+                and all(
+                    any(_matches(grant, required) for grant in scopes)
+                    for required in rule.get("scopes", ())
+                )
+                and any(_matches(pattern, action) for pattern in rule["actions"])
+                and any(_matches(pattern, resource) for pattern in rule["resources"])
+                and _conditions_match(rule.get("conditions", {}), ctx, attrs)
+            ):
+                if rule["effect"] == "deny":
+                    return False
+                allowed = True
+        return allowed

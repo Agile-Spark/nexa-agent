@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from nexa.composition.wiring import build_legacy_governance
 from rag_agent.identity.clock import Clock, SystemClock
+from rag_agent.identity.compat import run_identity
 from rag_agent.identity.errors import ConflictError
 from rag_agent.identity.locks import lock_accounts
 from rag_agent.identity.names import UsernameError, normalize_username
@@ -22,6 +24,14 @@ def bootstrap_admin(
     clock: Clock | None = None,
 ) -> str:
     """创建首位管理员，返回用户 id。用户表非空时拒绝，即使现有账号已全部禁用。"""
+    with connect(database_url) as conn:
+        (has_control,) = conn.execute(
+            "SELECT to_regclass('control.principals') IS NOT NULL"
+        ).fetchone()
+    if has_control:
+        x1 = build_legacy_governance(database_url, schema, clock=clock)
+        return run_identity(x1.bootstrap_admin(username=username, password=password))
+
     try:
         display, key = normalize_username(username)
         password_hash = hash_password(password)

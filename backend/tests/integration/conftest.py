@@ -9,15 +9,19 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from llama_index.vector_stores.postgres import PGVectorStore
+from psycopg import sql
+from sqlalchemy.engine import make_url
 from starlette.datastructures import Headers
 from starlette.types import Send
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
+from nexa.l6_adapters.db.alembic_runner import upgrade_db
 from rag_agent.config import Settings
 from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.identity.errors import ConflictError
@@ -58,6 +62,42 @@ def database_url() -> str:
 
 
 @pytest.fixture
+def temp_database_url() -> Iterator[str]:
+    source = _database_url()
+    if not source:
+        pytest.skip("未设置 DATABASE_URL，跳过集成测试")
+    name = f"nexa_test_{uuid.uuid4().hex}"
+    url = make_url(source)
+    target = url.set(database=name).render_as_string(hide_password=False)
+    with psycopg.connect(source, autocommit=True) as maintenance:
+        try:
+            maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        except psycopg.errors.InsufficientPrivilege:
+            pytest.skip("测试账号无 CREATEDB 权限，无法创建独立临时数据库")
+        try:
+            try:
+                with psycopg.connect(target, autocommit=True) as conn:
+                    conn.execute("CREATE EXTENSION vector")
+            except psycopg.errors.InsufficientPrivilege:
+                pytest.skip("测试账号无权在临时数据库安装 vector 扩展")
+            yield target
+        finally:
+            maintenance.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s",
+                (name,),
+            )
+            maintenance.execute(
+                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            )
+
+
+@pytest.fixture
+def migrated_temp_db(temp_database_url: str) -> str:
+    upgrade_db(temp_database_url)
+    return temp_database_url
+
+
+@pytest.fixture
 def temp_schema(database_url: str) -> Iterator[str]:
     schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
     conn = connect(database_url)
@@ -88,11 +128,12 @@ def vector_store(database_url: str, temp_schema: str) -> Iterator[PGVectorStore]
 
 
 @pytest.fixture
-def kb_settings(database_url: str, temp_schema: str, tmp_path: Path) -> Settings:
+def unmigrated_kb_settings(temp_database_url: str, tmp_path: Path) -> Settings:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    temp_schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
     return Settings(
-        database_url=database_url,
+        database_url=temp_database_url,
         data_dir=data_dir,
         model_cache=tmp_path,
         schema=temp_schema,
@@ -105,6 +146,15 @@ def kb_settings(database_url: str, temp_schema: str, tmp_path: Path) -> Settings
         cookie_secure=False,
         cookie_name="nexa_session",
     )
+
+
+@pytest.fixture
+def kb_settings(unmigrated_kb_settings: Settings) -> Settings:
+    settings = unmigrated_kb_settings
+    upgrade_db(settings.database_url)
+    with connect(settings.database_url) as conn:
+        migrate(conn, settings.schema)
+    return settings
 
 
 class InlineWorker:

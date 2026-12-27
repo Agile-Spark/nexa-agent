@@ -96,11 +96,16 @@ Orca worktree 没有 `data/`、`models/`，必须把 `RAG_DATA_DIR`、`RAG_MODEL
 
 ```bash
 uv sync --extra local
-uv run uvicorn api.admin.app:app --port 8000
+uv run alembic upgrade head && uv run python -m entrypoints.cli verify-db-baseline &&
+  uv run uvicorn api.admin.app:app --port 8000
 # curl --noproxy '*' -s http://127.0.0.1:8000/health
 # 首次初始化首位管理员（交互式，密码隐藏输入；用户表非空则拒绝）：
 # uv run python -m rag_agent.identity
 ```
+
+在 `backend/` 下执行上述命令前，先在当前 shell 中将 `DATABASE_URL` 导出为目标 PostgreSQL 的连接串，并在该库安装 `vector` 扩展。升级存量部署时，先停止所有旧 API 实例和后台写入任务，再执行 Alembic 与基线校验。默认 Compose 数据库仅在内部网络可达，请按 [Docker 部署步骤](../docs/docker.md#部署步骤) 或 [镜像升级步骤](../payload/RELEASE.md#7-升级) 从同一网络的临时容器执行这两项检查。
+
+新 API 启动时要求控制面位于 Alembic head，并在开放流量前补齐旧聊天会话需要的用户镜像、同步旧库中已撤销的存量会话。旧管理 API 和无租户列的聊天数据固定归 `default` 租户。
 
 启动时自动执行库内迁移（`ingest_bge_m3_1024.documents` / `chunks` / `schema_migrations`），可重复启动；若该 schema 里是旧版结构会报错并要求先清理。启动时还会把上次 worker 异常中断遗留的 `queued` / `processing` 文档置为 `failed`。
 
@@ -110,7 +115,7 @@ uv run uvicorn api.admin.app:app --port 8000
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /health` | 健康检查，匿名可用。 |
+| `GET /health`、`GET /api/health` | 匿名就绪探针。控制面位于 Alembic head 时返回 200，未就绪或数据库不可达时返回 503。 |
 | `POST /auth/login` | JSON 登录，需 `Origin` 白名单与 `X-Nexa-Request: 1`。成功设置 HttpOnly Cookie。 |
 | `GET /auth/me` | 当前登录用户与 CSRF 令牌。 |
 | `POST /auth/logout` | 退出当前登录，返回 204。 |

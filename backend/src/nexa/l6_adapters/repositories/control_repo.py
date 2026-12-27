@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from datetime import datetime
+from typing import Any
+
+import psycopg
+from psycopg import sql
+from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
+
+from nexa.contracts.errors import AccountConflictError, ControlStoreUnavailableError
+from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.security import (
+    LEGACY_USER_ID_PATTERN,
+    AuthSessionRecord,
+    PolicyRecord,
+    PrincipalKind,
+    PrincipalRecord,
+    SecurityContext,
+)
+
+
+def _principal(row: DictRow) -> PrincipalRecord:
+    return PrincipalRecord(
+        **{
+            **row,
+            "principal_kind": PrincipalKind(row["principal_kind"]),
+            "roles": frozenset(row["roles"]),
+            "scopes": frozenset(row["scopes"]),
+            "allowed_kb_ids": frozenset(row["allowed_kb_ids"]),
+        }
+    )
+
+
+class PostgresControlRepository:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        legacy_schema: str | None = None,
+        default_tenant_id: str = "default",
+    ) -> None:
+        self._database_url = database_url
+        self._legacy_schema = legacy_schema
+        self._default_tenant_id = default_tenant_id
+        # The audit port shares this connection when a caller holds the account lock.
+        self._transaction: ContextVar[psycopg.AsyncConnection[DictRow] | None] = ContextVar(
+            "control_transaction", default=None
+        )
+
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
+        try:
+            transaction = self._transaction.get()
+            if transaction is not None:
+                yield transaction
+            else:
+                async with await psycopg.AsyncConnection.connect(
+                    self._database_url, row_factory=dict_row
+                ) as conn:
+                    yield conn
+        except psycopg.errors.UniqueViolation as exc:
+            raise AccountConflictError("登录名已存在。") from exc
+        except psycopg.Error as exc:
+            raise ControlStoreUnavailableError("认证存储不可用。") from exc
+
+    async def _one(self, statement: str, params: tuple) -> DictRow | None:
+        async with self._connection() as conn:
+            return await (await conn.execute(statement, params)).fetchone()
+
+    async def _write(self, statement: str, params: tuple) -> None:
+        async with self._connection() as conn:
+            await conn.execute(statement, params)
+
+    async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None:
+        return await self._one("SELECT * FROM control.tenants WHERE tenant_id = %s", (tenant_id,))
+
+    async def count_principals(self, tenant_id: str) -> int:
+        row = await self._one(
+            "SELECT count(*) AS total FROM control.principals WHERE tenant_id = %s", (tenant_id,)
+        )
+        return row["total"]
+
+    async def list_active_users(self, tenant_id: str) -> tuple[PrincipalRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.principals
+                    WHERE tenant_id = %s AND principal_kind = 'user' AND status = 'active'
+                      AND (NOT %s OR principal_id ~ %s)
+                    """,
+                    (tenant_id, self._legacy_schema is not None, LEGACY_USER_ID_PATTERN),
+                )
+            ).fetchall()
+        return tuple(_principal(row) for row in rows)
+
+    async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
+        row = await self._one(
+            "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s",
+            (tenant_id, principal_id),
+        )
+        return _principal(row) if row is not None else None
+
+    async def get_principal_by_username_key(
+        self, tenant_id: str, username_key: str
+    ) -> PrincipalRecord | None:
+        row = await self._one(
+            "SELECT * FROM control.principals WHERE tenant_id = %s AND username_key = %s",
+            (tenant_id, username_key),
+        )
+        return _principal(row) if row is not None else None
+
+    async def list_principals(
+        self, tenant_id: str, *, limit: int, offset: int
+    ) -> tuple[tuple[PrincipalRecord, ...], int]:
+        async with self._connection() as conn:
+            # One statement keeps the page and count on the same database snapshot.
+            rows = await (
+                await conn.execute(
+                    """
+                WITH candidates AS (
+                    SELECT * FROM control.principals WHERE tenant_id = %s
+                      AND (NOT %s OR (principal_kind = 'user' AND principal_id ~ %s))
+                )
+                SELECT counts.total, page.*
+                FROM (SELECT count(*) AS total FROM candidates) counts
+                LEFT JOIN LATERAL (
+                    SELECT * FROM candidates
+                    ORDER BY created_at, username_key LIMIT %s OFFSET %s
+                ) page ON TRUE
+                ORDER BY page.created_at, page.username_key
+                """,
+                    (
+                        tenant_id,
+                        self._legacy_schema is not None,
+                        LEGACY_USER_ID_PATTERN,
+                        limit,
+                        offset,
+                    ),
+                )
+            ).fetchall()
+        total = rows[0]["total"]
+        principals = []
+        for row in rows:
+            row.pop("total")
+            if row["principal_id"] is not None:
+                principals.append(_principal(row))
+        return tuple(principals), total
+
+    async def prepare_legacy_identity(self, schema: str) -> None:
+        """Reconcile cutover after the legacy API is stopped and old tables exist."""
+
+        async def reconcile(_store: ControlStorePort) -> None:
+            async with self._connection() as conn:
+                await conn.execute(
+                    sql.SQL("""
+                        UPDATE control.auth_sessions AS current
+                        SET revoked_at = legacy.revoked_at
+                        FROM {} AS legacy
+                        WHERE current.tenant_id = %s
+                          AND current.token_digest = legacy.token_digest
+                          AND current.principal_id = legacy.user_id::text
+                          AND current.revoked_at IS NULL AND legacy.revoked_at IS NOT NULL
+                        """).format(sql.Identifier(schema, "auth_sessions")),
+                    (self._default_tenant_id,),
+                )
+                await conn.execute(
+                    sql.SQL("""
+                        INSERT INTO {} (
+                            id, username, username_key, password_hash, role, enabled,
+                            created_at, updated_at
+                        )
+                        SELECT principal_id::uuid, username, username_key, password_hash,
+                               CASE WHEN 'admin' = ANY(roles) THEN 'admin' ELSE 'employee' END,
+                               status = 'active', created_at, updated_at
+                        FROM control.principals
+                        WHERE tenant_id = %s AND principal_kind = 'user' AND principal_id ~ %s
+                        ON CONFLICT (id) DO NOTHING
+                        """).format(sql.Identifier(schema, "users")),
+                    (self._default_tenant_id, LEGACY_USER_ID_PATTERN),
+                )
+
+        await self.run_in_account_lock(self._default_tenant_id, reconcile)
+
+    async def _mirror(
+        self, conn: psycopg.AsyncConnection[DictRow], record: PrincipalRecord
+    ) -> None:
+        if (
+            self._legacy_schema is None
+            or record.tenant_id != self._default_tenant_id
+            or record.principal_kind is not PrincipalKind.USER
+            or not re.fullmatch(LEGACY_USER_ID_PATTERN, record.principal_id)
+        ):
+            return
+        users = sql.Identifier(self._legacy_schema, "users")
+        existing = await (
+            await conn.execute("SELECT to_regclass(%s) AS users", (users.as_string(),))
+        ).fetchone()
+        if existing["users"] is None:
+            return
+        await conn.execute(
+            sql.SQL("""
+                INSERT INTO {} (
+                    id, username, username_key, password_hash, role, enabled, created_at, updated_at
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    username = excluded.username, username_key = excluded.username_key,
+                    password_hash = excluded.password_hash, role = excluded.role,
+                    enabled = excluded.enabled, updated_at = excluded.updated_at
+                """).format(users),
+            (
+                record.principal_id,
+                record.username,
+                record.username_key,
+                record.password_hash,
+                "admin" if "admin" in record.roles else "employee",
+                record.status == "active",
+                record.created_at,
+                record.updated_at,
+            ),
+        )
+
+    async def create_principal(self, record: PrincipalRecord) -> PrincipalRecord:
+        async with self._connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO control.principals (
+                    tenant_id, principal_id, principal_kind, username, username_key, password_hash,
+                    roles, scopes, allowed_kb_ids, attributes, status, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    record.tenant_id,
+                    record.principal_id,
+                    record.principal_kind.value,
+                    record.username,
+                    record.username_key,
+                    record.password_hash,
+                    sorted(record.roles),
+                    sorted(record.scopes),
+                    sorted(record.allowed_kb_ids),
+                    Jsonb(dict(record.attributes)),
+                    record.status,
+                    record.created_at,
+                    record.updated_at,
+                ),
+            )
+            await self._mirror(conn, record)
+        return record
+
+    async def update_principal(
+        self,
+        tenant_id: str,
+        principal_id: str,
+        *,
+        status: str | None = None,
+        roles: frozenset[str] | None = None,
+        scopes: frozenset[str] | None = None,
+        password_hash: str | None = None,
+        updated_at: datetime,
+    ) -> PrincipalRecord | None:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                UPDATE control.principals
+                SET status = coalesce(%s, status), roles = coalesce(%s, roles),
+                    scopes = coalesce(%s, scopes), password_hash = coalesce(%s, password_hash),
+                    updated_at = %s
+                WHERE tenant_id = %s AND principal_id = %s RETURNING *
+                """,
+                    (
+                        status,
+                        None if roles is None else sorted(roles),
+                        None if scopes is None else sorted(scopes),
+                        password_hash,
+                        updated_at,
+                        tenant_id,
+                        principal_id,
+                    ),
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            record = _principal(row)
+            await self._mirror(conn, record)
+            return record
+
+    async def create_auth_session(self, session: AuthSessionRecord) -> None:
+        await self._write(
+            """
+            INSERT INTO control.auth_sessions (
+                tenant_id, token_digest, principal_id, csrf_token, created_at, last_seen_at,
+                expires_at, revoked_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                session.tenant_id,
+                session.token_digest,
+                session.principal_id,
+                session.csrf_token,
+                session.created_at,
+                session.last_seen_at,
+                session.expires_at,
+                session.revoked_at,
+            ),
+        )
+
+    async def get_auth_session_by_digest(self, token_digest: str) -> AuthSessionRecord | None:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                SELECT s.*, t.status AS tenant_status, p.principal_kind, p.username,
+                       p.username_key, p.password_hash,
+                       p.roles, p.scopes, p.allowed_kb_ids, p.attributes, p.status,
+                       p.created_at AS principal_created_at, p.updated_at AS principal_updated_at
+                FROM control.auth_sessions s
+                JOIN control.principals p USING (tenant_id, principal_id)
+                JOIN control.tenants t USING (tenant_id)
+                WHERE s.token_digest = %s
+                LIMIT 2
+                """,
+                    (token_digest,),
+                )
+            ).fetchall()
+        # A digest shared across tenants cannot identify a single session.
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if row.pop("tenant_status") != "active":
+            return None
+        principal = _principal(
+            {
+                "tenant_id": row["tenant_id"],
+                "principal_id": row["principal_id"],
+                **{
+                    name: row.pop(name)
+                    for name in (
+                        "principal_kind",
+                        "username",
+                        "username_key",
+                        "password_hash",
+                        "roles",
+                        "scopes",
+                        "allowed_kb_ids",
+                        "attributes",
+                        "status",
+                    )
+                },
+                "created_at": row.pop("principal_created_at"),
+                "updated_at": row.pop("principal_updated_at"),
+            }
+        )
+        return AuthSessionRecord(**row, principal=principal)
+
+    async def touch_auth_session(
+        self, tenant_id: str, token_digest: str, last_seen_at: datetime
+    ) -> None:
+        await self._write(
+            """
+            UPDATE control.auth_sessions
+            SET last_seen_at = greatest(last_seen_at, %s)
+            WHERE tenant_id = %s AND token_digest = %s AND revoked_at IS NULL
+              AND %s < least(expires_at, created_at + interval '8 hours',
+                             last_seen_at + interval '30 minutes')
+            """,
+            (last_seen_at, tenant_id, token_digest, last_seen_at),
+        )
+
+    async def revoke_auth_session(
+        self, tenant_id: str, token_digest: str, revoked_at: datetime
+    ) -> None:
+        await self._write(
+            """
+            UPDATE control.auth_sessions SET revoked_at = %s
+            WHERE tenant_id = %s AND token_digest = %s AND revoked_at IS NULL
+            """,
+            (revoked_at, tenant_id, token_digest),
+        )
+
+    async def revoke_principal_sessions(
+        self, tenant_id: str, principal_id: str, revoked_at: datetime
+    ) -> None:
+        await self._write(
+            """
+            UPDATE control.auth_sessions SET revoked_at = %s
+            WHERE tenant_id = %s AND principal_id = %s AND revoked_at IS NULL
+            """,
+            (revoked_at, tenant_id, principal_id),
+        )
+
+    async def get_active_policy(self, tenant_id: str) -> PolicyRecord | None:
+        row = await self._one(
+            """
+            SELECT tenant_id, policy_version, rules_jsonb AS rules, active, created_at, updated_at
+            FROM control.policies WHERE tenant_id = %s AND active
+            """,
+            (tenant_id,),
+        )
+        return PolicyRecord(**row) if row is not None else None
+
+    async def run_in_account_lock[T](
+        self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
+    ) -> T:
+        async with self._connection() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('nexa:accounts:' || %s, 0))",
+                (tenant_id,),
+            )
+            transaction = self._transaction.set(conn)
+            try:
+                return await fn(self)
+            finally:
+                self._transaction.reset(transaction)
+
+    async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        tenant_id = ctx.tenant_id if ctx is not None else event["tenant_id"]
+        await self._write(
+            """
+            INSERT INTO control.audit_logs (
+                tenant_id, audit_id, principal_id, actor_id, action, target,
+                result, request_id, payload_jsonb
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                tenant_id,
+                event["audit_id"],
+                event.get("principal_id"),
+                event.get("actor_id"),
+                event["action"],
+                event["target"],
+                event["result"],
+                event.get("request_id"),
+                Jsonb(event.get("payload_jsonb", {})),
+            ),
+        )

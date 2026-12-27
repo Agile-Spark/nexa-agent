@@ -8,11 +8,12 @@ from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
+from nexa.contracts.errors import AuthenticationError, ControlStoreUnavailableError
+from nexa.contracts.security import PrincipalKind
+from nexa.x1_governance.api import X1GovernanceFacade
 from rag_agent.config import Settings
-from rag_agent.identity.clock import Clock, SystemClock
-from rag_agent.identity.errors import AuthStoreError, UnauthorizedError
 from rag_agent.identity.principal import Principal
-from rag_agent.identity.sessions import AuthSessionService
+from rag_agent.identity.sessions import compatibility_principal
 
 LOGIN_HEADER = "x-nexa-request"
 CSRF_HEADER = "x-csrf-token"
@@ -72,31 +73,32 @@ def session_token(request: Request, settings: Settings) -> str:
     return request.cookies.get(settings.cookie_name, "")
 
 
-def auth_service(request: Request) -> AuthSessionService:
-    settings: Settings = request.app.state.settings
-    clock: Clock = getattr(request.app.state, "clock", None) or SystemClock()
-    return AuthSessionService(settings.database_url, settings.schema, clock=clock)
+def auth_service(request: Request) -> X1GovernanceFacade:
+    return request.app.state.governance
 
 
-def load_principal(request: Request, *, touch: bool, csrf: bool) -> Principal:
+async def load_principal(request: Request, *, csrf: bool) -> Principal:
     settings: Settings = request.app.state.settings
     token = session_token(request, settings)
+    x1 = auth_service(request)
     try:
-        principal = auth_service(request).resolve(token, touch=False)
-    except UnauthorizedError as exc:
+        issued = await x1.issue_context(
+            token,
+            request_id=request.headers.get("x-request-id"),
+            with_session=True,
+        )
+    except AuthenticationError as exc:
         raise HTTPException(status_code=401, detail="未登录或登录已失效。") from exc
-    except AuthStoreError as exc:
+    except ControlStoreUnavailableError as exc:
         raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
-    if csrf:
-        presented = request.headers.get(CSRF_HEADER)
-        if not auth_service(request).csrf_matches(principal, presented):
-            raise HTTPException(status_code=403, detail="CSRF 校验失败。")
+    ctx = issued.security_context
+    if ctx.tenant_id != x1.default_tenant_id or ctx.principal_kind != PrincipalKind.USER:
+        raise HTTPException(status_code=401, detail="未登录或登录已失效。")
+    if csrf and not x1.csrf_matches(issued.csrf_token, request.headers.get(CSRF_HEADER)):
+        raise HTTPException(status_code=403, detail="CSRF 校验失败。")
+    principal = compatibility_principal(issued)
+    request.state.security_context = ctx
     request.state.principal = principal
-    if touch:
-        try:
-            auth_service(request).touch(principal.token_digest)
-        except AuthStoreError as exc:
-            raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
     return principal
 
 

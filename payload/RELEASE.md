@@ -36,7 +36,7 @@ npm ci && npm run lint && npm run typecheck && npm run build
 另外确认：
 
 - [ ] `git status` 干净，没有 `.env`、`model_config.yaml`、权重被意外加入
-- [ ] 如果改了数据库迁移（`infrastructure/db/migrate.py`），已确认迁移对已有数据安全；涉及删表或重置文档状态的，在发布说明里写明
+- [ ] 如果改了数据库迁移（Alembic 或 `infrastructure/db/migrate.py`），已确认迁移对已有数据安全；涉及删表或重置文档状态的，在发布说明里写明
 - [ ] `payload/docker/.env.example` 与新增的环境变量保持同步
 
 ## 3. 构建镜像
@@ -90,26 +90,38 @@ gunzip -c nexa-agent-$VERSION.tar.gz | docker load
 ├── payload/docker/docker-compose.yml
 ├── payload/docker/db-init/01-vector.sql
 ├── payload/docker/.env                 # 由 .env.example 复制并填好
+├── backend/alembic.ini                 # 与目标镜像同一发布版本
+├── backend/migrations/                 # 完整目录，含 revisions 和 SQL
 ├── backend/model_config.yaml           # 模型接入配置
 ├── models/BAAI/bge-m3/                 # 权重
 └── data/
 ```
 
-服务器只拉取镜像，用 `up -d --no-build` 启动，不会用到 compose 里的 `build:` 段。在 `payload/docker/.env` 里写上：
+服务器使用预构建镜像，通过 `up -d --no-build` 启动。在 `payload/docker/.env` 里写上：
 
 ```bash
 IMAGE_REGISTRY=registry.example.com/team/
 IMAGE_TAG=0.1.0
 ```
 
-然后启动：
+先准备数据库并预迁移。方式 B 已 `docker load` 时跳过 `pull`。
 
 ```bash
 cd /opt/nexa-agent
-docker compose -f payload/docker/docker-compose.yml pull backend web   # 方式 B 已 docker load 则跳过
-docker compose -f payload/docker/docker-compose.yml up -d --no-build
-docker compose -f payload/docker/docker-compose.yml ps
-docker compose -f payload/docker/docker-compose.yml logs -f backend
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml pull backend web
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --wait db
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml run --rm --no-deps -T \
+  -v "$PWD/backend/alembic.ini:/app/alembic.ini:ro" \
+  -v "$PWD/backend/migrations:/app/migrations:ro" \
+  backend sh -ec 'alembic -c /app/alembic.ini upgrade head && python -m entrypoints.cli verify-db-baseline'
+```
+
+临时容器复用后端服务的数据库连接和 Compose 网络。首次创建的数据库由 Compose 初始化 `vector` 扩展。待迁移和基线校验成功后，启动服务并初始化首位管理员。
+
+```bash
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --no-build
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml ps
 ```
 
 ## 6. 发布验证
@@ -127,17 +139,31 @@ curl -fsS http://localhost:8080/api/health          # {"status":"ok"}
 
 ## 7. 升级
 
+先确认入库任务已经完成，然后停止旧版 API 和 Web。若还有指向同一数据库的其他旧版 API 或独立写入进程，一并停止。
+
 ```bash
-# 1) 升级前先备份（见第 9 节）
-# 2) 修改 payload/docker/.env 里的 IMAGE_TAG，然后
-docker compose -f payload/docker/docker-compose.yml pull backend web
-docker compose -f payload/docker/docker-compose.yml up -d --no-build
+cd /opt/nexa-agent
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml stop web backend
 ```
 
-说明：
+保持旧版停止，按第 9 节备份数据库和上传文件。随后更新 `payload/docker/.env` 的 `IMAGE_TAG`，并用目标版本的 `backend/alembic.ini` 和完整 `backend/migrations/` 替换服务器上的迁移文件。数据库须已安装 `vector`。
 
-- 后端启动时会自动执行数据库迁移，**迁移只向前**，没有自动回滚。
-- 升级时 `backend` 重启，进行中的入库任务会被中断，文档需要重新点「处理」；升级前确认没有 `processing` 状态的文档。
+```bash
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml pull backend web
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --wait db
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml run --rm --no-deps -T \
+  -v "$PWD/backend/alembic.ini:/app/alembic.ini:ro" \
+  -v "$PWD/backend/migrations:/app/migrations:ro" \
+  backend sh -ec 'alembic -c /app/alembic.ini upgrade head && python -m entrypoints.cli verify-db-baseline'
+```
+
+迁移或基线校验失败时，保持 API 停止。两项都成功后，启动新版本并按第 6 节验证。
+
+```bash
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml up -d --no-build
+```
+
+- Alembic 迁移只向前，回滚按第 8 节恢复备份。
 - 仅改了前端时，只需 `pull web` / `up -d web`，不影响后端。
 - `db` 的镜像版本（`pg17`）不要随意改大版本，PostgreSQL 大版本升级需要 dump/restore。
 

@@ -18,8 +18,9 @@ from api.admin.security import (
     session_token,
     set_session_cookie,
 )
-from rag_agent.identity.errors import AuthStoreError, UnauthorizedError
+from nexa.contracts.errors import AuthenticationError, ControlStoreUnavailableError
 from rag_agent.identity.names import UsernameError, normalize_username
+from rag_agent.identity.sessions import compatibility_principal
 
 router = APIRouter(tags=["auth"])
 
@@ -41,7 +42,7 @@ def _me_payload(principal) -> dict[str, Any]:
 
 
 @router.post("/auth/login")
-def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+async def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     settings = get_settings(request)
     require_trusted_origin(request, settings)
     require_login_headers(request)
@@ -53,32 +54,44 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict[str,
         key = body.username.strip().casefold()
     limiter.check(f"{client}:{key}")
     try:
-        issued = auth_service(request).login(key, body.password)
-    except UnauthorizedError:
+        x1 = auth_service(request)
+        issued = await x1.authenticate(
+            x1.default_tenant_id,
+            body.username,
+            body.password,
+            request_id=request.headers.get("x-request-id"),
+        )
+    except AuthenticationError:
         raise HTTPException(status_code=401, detail="用户名或密码不正确。") from None
-    except AuthStoreError:
+    except ControlStoreUnavailableError:
         raise HTTPException(status_code=503, detail="认证服务暂不可用。") from None
     set_session_cookie(response, settings, issued.token)
     response.headers["Cache-Control"] = "no-store"
-    return _me_payload(issued.principal)
+    principal = compatibility_principal(issued)
+    request.state.security_context = issued.security_context
+    request.state.principal = principal
+    return _me_payload(principal)
 
 
 @router.get("/auth/me")
-def me(request: Request, response: Response) -> dict[str, Any]:
-    principal = load_principal(request, touch=False, csrf=False)
+async def me(request: Request, response: Response) -> dict[str, Any]:
+    principal = await load_principal(request, csrf=False)
     response.headers["Cache-Control"] = "no-store"
     return _me_payload(principal)
 
 
 @router.post("/auth/logout", status_code=204)
-def logout(request: Request) -> Response:
+async def logout(request: Request) -> Response:
     settings = get_settings(request)
     require_trusted_origin(request, settings)
-    principal = load_principal(request, touch=False, csrf=True)
-    del principal
+    await load_principal(request, csrf=True)
     try:
-        auth_service(request).logout(session_token(request, settings))
-    except AuthStoreError:
+        await auth_service(request).logout(
+            session_token(request, settings), request_id=request.state.security_context.request_id
+        )
+    except AuthenticationError:
+        raise HTTPException(status_code=401, detail="未登录或登录已失效。") from None
+    except ControlStoreUnavailableError:
         raise HTTPException(status_code=503, detail="认证服务暂不可用。") from None
     response = Response(status_code=204)
     clear_session_cookie(response, settings)

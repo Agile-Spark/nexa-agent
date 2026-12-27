@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -28,8 +29,10 @@ from api.admin.deps import (
     default_rewrite_chat,
 )
 from api.admin.routers import assert_routes_classified, include_business_routers
-from api.admin.security import LoginLimiter
+from api.admin.security import LoginLimiter, auth_service, should_touch
 from api.admin.workers import spawn_ingestion_worker
+from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head
+from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
@@ -63,12 +66,31 @@ class _NoStoreProtected:
         async def send_no_store(message: Message) -> None:
             nonlocal response_started
             if message["type"] == "http.response.start":
+                request = Request(scope)
+                if (
+                    200 <= message["status"] < 300
+                    and getattr(request.state, "authenticated_business_request", False)
+                    and should_touch(request)
+                ):
+                    await auth_service(request).touch_session(
+                        request.state.security_context, request.state.principal.token_digest
+                    )
                 MutableHeaders(scope=message)["Cache-Control"] = "no-store"
                 response_started = True
             await send(message)
 
         try:
             await self.app(scope, receive, send_no_store)
+        except ControlStoreUnavailableError:
+            if response_started:
+                raise
+            logger.warning("会话存储暂不可用")
+            response = JSONResponse(
+                status_code=503,
+                content={"detail": "认证服务暂不可用。"},
+                headers={"Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
         except HTTPException:
             raise
         except Exception:
@@ -133,6 +155,7 @@ def create_app(
             _disable_docs(app)
         conn = connect(loaded.database_url)
         try:
+            require_alembic_head(conn)
             migrate(conn, loaded.schema)
             store = DocumentStore(
                 conn, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
@@ -140,6 +163,9 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
+        app.state.governance = await prepare_legacy_governance(
+            loaded.database_url, loaded.schema, clock=app.state.clock
+        )
         async with AsyncExitStack() as resources:
             vector_store = None
 
@@ -257,12 +283,21 @@ def create_app(
     app.add_middleware(_NoStoreProtected)
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
-
     @app.get("/api/health")
-    def health_with_api_prefix() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> JSONResponse:
+        loaded: Settings | None = app.state.settings
+        if loaded is not None:
+            try:
+                with psycopg.connect(loaded.database_url, connect_timeout=2) as conn:
+                    conn.execute("SET LOCAL statement_timeout = '1s'")
+                    require_alembic_head(conn)
+            except (psycopg.Error, RuntimeError):
+                pass
+            else:
+                return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {"status": "not_ready"}, status_code=503, headers={"Cache-Control": "no-store"}
+        )
 
     include_business_routers(app)
     assert_routes_classified(app)
