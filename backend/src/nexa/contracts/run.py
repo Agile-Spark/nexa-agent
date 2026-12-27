@@ -39,9 +39,7 @@ class RunSnapshot:
     model_route_version: str = "v1"
     index_versions: Mapping[str, str] = field(default_factory=dict)
     manifest_digest: str = ""
-    created_at: datetime | None = None
-    input_payload: Mapping[str, Any] = field(default_factory=dict)
-    request_digest: str | None = None
+    created_at: datetime = field(default_factory=datetime.utcnow)
 
 
 @dataclass(frozen=True, slots=True)

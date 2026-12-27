@@ -45,8 +45,6 @@ class RunService:
             scene_id,
             scene_version or "default",
             manifest_digest=digest,
-            input_payload=input_payload,
-            request_digest=digest,
             created_at=None,
         )
         result = await self.run_store.create_run_with_snapshot(

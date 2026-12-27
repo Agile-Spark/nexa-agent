@@ -1,4 +1,6 @@
+# ruff: noqa: E501,E701,E702,F401,I001
 """Add an index for unpublished runtime events."""
+
 from alembic import op
 
 revision = "0004"
@@ -8,7 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute("CREATE INDEX IF NOT EXISTS run_events_unpublished_idx ON runtime.run_events (tenant_id, run_id, seq) WHERE published_at IS NULL AND dead_lettered_at IS NULL")
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS run_events_unpublished_idx ON runtime.run_events (tenant_id, run_id, seq) WHERE published_at IS NULL AND dead_lettered_at IS NULL"
+    )
 
 
 def downgrade() -> None:

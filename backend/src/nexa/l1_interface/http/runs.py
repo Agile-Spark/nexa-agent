@@ -1,0 +1,97 @@
+# ruff: noqa: E501,B008,I001,F401
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from api.admin.deps import require_runs_read, require_runs_write
+from nexa.contracts.errors import (
+    ControlStoreUnavailableError,
+    IdempotencyConflictError,
+    ResourceNotFoundError,
+)
+
+router = APIRouter()
+
+
+class CreateRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scene_id: str = Field(min_length=1, max_length=128)
+    scene_version: str | None = None
+    session_id: str | None = None
+    input: dict[str, Any]
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("scene_version")
+    @classmethod
+    def valid_scene_version(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("scene_version must be non-empty")
+        return value
+
+    @field_validator("session_id")
+    @classmethod
+    def valid_session(cls, value):
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", value):
+            raise ValueError("invalid session_id")
+        return value
+
+
+class CreateRunResponse(BaseModel):
+    run_id: str
+    session_id: str | None
+    status: str
+    state_version: int
+    snapshot_id: str | None
+    created_at: datetime | None
+
+
+def _service(request: Request):
+    container = getattr(request.app.state, "nexa_container", None)
+    service = getattr(container, "run_service", None) if container else None
+    service = service or getattr(request.app.state, "run_service", None)
+    if service is None:
+        raise HTTPException(503, "运行服务尚未初始化")
+    return service
+
+
+@router.post("/runs", response_model=CreateRunResponse, status_code=202)
+async def create_run(
+    body: CreateRunRequest,
+    request: Request,
+    _auth=Depends(require_runs_write),
+    idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    if idempotency_header and body.idempotency_key and idempotency_header != body.idempotency_key:
+        raise HTTPException(400, "幂等键不一致")
+    key = idempotency_header or body.idempotency_key
+    try:
+        result = await _service(request).create_run(
+            request.state.security_context,
+            scene_id=body.scene_id,
+            scene_version=body.scene_version,
+            session_id=body.session_id,
+            input_payload=body.input,
+            idempotency_key=key,
+        )
+    except ResourceNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except IdempotencyConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ControlStoreUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    if not result.created:
+        request.scope["_run_idempotent"] = True
+    return CreateRunResponse(
+        result.run.run_id,
+        result.run.session_id,
+        result.run.status.value,
+        result.run.state_version,
+        result.run.snapshot_id,
+        result.run.created_at,
+    )

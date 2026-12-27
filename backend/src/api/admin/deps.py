@@ -235,3 +235,37 @@ SearchServiceDep = Annotated[SearchService, Depends(get_search_service)]
 AgentDep = Annotated[AgentRuntime, Depends(get_agent)]
 LoginDep = Annotated[None, Depends(require_login)]
 AdminDep = Annotated[None, Depends(require_admin)]
+
+
+async def require_runs_write(request: Request) -> None:
+    await _authenticate_request(request)
+    try:
+        allowed = await auth_service(request).authorize(
+            request.state.security_context,
+            "runs:write",
+            "api:runs",
+            {
+                "owner_id": request.state.security_context.principal_id,
+                "target_tenant_id": request.state.security_context.tenant_id,
+            },
+        )
+    except ControlStoreUnavailableError as exc:
+        raise HTTPException(503, "认证服务暂不可用。") from exc
+    if not allowed:
+        raise HTTPException(403, "没有权限执行该操作。")
+
+
+async def require_runs_read(request: Request) -> None:
+    await load_principal(request, csrf=False)
+    request.state.authenticated_business_request = True
+    try:
+        allowed = await auth_service(request).authorize(
+            request.state.security_context,
+            "runs:read",
+            "api:runs",
+            {"target_tenant_id": request.state.security_context.tenant_id},
+        )
+    except ControlStoreUnavailableError as exc:
+        raise HTTPException(503, "认证服务暂不可用。") from exc
+    if not allowed:
+        raise HTTPException(403, "没有权限执行该操作。")

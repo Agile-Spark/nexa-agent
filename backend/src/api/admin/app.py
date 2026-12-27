@@ -31,7 +31,8 @@ from api.admin.deps import (
 from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter, auth_service, should_touch
 from api.admin.workers import spawn_ingestion_worker
-from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head
+from nexa.composition.settings import NexaSettings
+from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head, wire_api
 from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.checkpoints import aopen_checkpointer
@@ -166,6 +167,9 @@ def create_app(
         app.state.governance = await prepare_legacy_governance(
             loaded.database_url, loaded.schema, clock=app.state.clock
         )
+        app.state.nexa_container = wire_api(
+            NexaSettings(database_url=loaded.database_url, default_tenant_id="default")
+        )
         async with AsyncExitStack() as resources:
             vector_store = None
 
@@ -263,6 +267,7 @@ def create_app(
     app.state.checkpoint_pool = None
     app.state.lease_keeper = None
     app.state.db_pool = None
+    app.state.nexa_container = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:

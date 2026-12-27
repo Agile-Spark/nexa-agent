@@ -7,6 +7,8 @@ from fastapi.routing import APIRoute
 
 from api.admin.deps import require_admin, require_chat
 from api.admin.routers import auth, chat, documents, knowledge_base, search, users
+from nexa.l1_interface.http.runs import router as runs_router
+from nexa.l1_interface.sse.run_events import router as run_events_router
 
 anon_router = APIRouter()
 login_router = APIRouter(dependencies=[Depends(require_chat)])
@@ -14,6 +16,8 @@ admin_router = APIRouter(dependencies=[Depends(require_admin)])
 
 anon_router.include_router(auth.router)
 login_router.include_router(chat.router)
+login_router.include_router(runs_router)
+login_router.include_router(run_events_router)
 admin_router.include_router(knowledge_base.router)
 admin_router.include_router(documents.router)
 admin_router.include_router(search.router)
@@ -31,6 +35,10 @@ ROUTE_POLICIES: dict[tuple[str, str], str] = {
     ("POST", "/auth/logout"): "login",
     ("POST", "/api/auth/logout"): "login",
     ("POST", "/chat"): "login",
+    ("POST", "/runs"): "login",
+    ("POST", "/api/runs"): "login",
+    ("GET", "/runs/{run_id}/events"): "login",
+    ("GET", "/api/runs/{run_id}/events"): "login",
     ("POST", "/api/chat"): "login",
     ("GET", "/chat/sessions"): "login",
     ("GET", "/api/chat/sessions"): "login",

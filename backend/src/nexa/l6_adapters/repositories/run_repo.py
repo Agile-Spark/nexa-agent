@@ -70,8 +70,6 @@ class PostgresRunRepository:
             index_versions=manifest.get("index_versions", {}),
             manifest_digest=row["manifest_digest"],
             created_at=row["created_at"],
-            input_payload=manifest.get("input_payload", {}),
-            request_digest=manifest.get("request_digest"),
         )
 
     @staticmethod
@@ -159,11 +157,9 @@ class PostgresRunRepository:
                                 (tenant_id, old["snapshot_id"]),
                             )
                         ).fetchone()
-                        if (
-                            old_snap
-                            and (old_snap["manifest_jsonb"] or {}).get("request_digest")
-                            != snapshot.request_digest
-                        ):
+                        if old_snap and (old_snap["manifest_jsonb"] or {}).get(
+                            "request_digest"
+                        ) != getattr(snapshot, "request_digest", None):
                             raise IdempotencyConflictError("idempotency key conflicts")
                         return CreateRunResult(
                             self._run_from_row(old), self._snapshot_from_row(old_snap), False
@@ -178,7 +174,7 @@ class PostgresRunRepository:
                     "model_route_version": snapshot.model_route_version,
                     "index_versions": dict(snapshot.index_versions),
                     "input_payload": dict(input_payload),
-                    "request_digest": snapshot.request_digest,
+                    "request_digest": getattr(snapshot, "request_digest", None),
                 }
                 await conn.execute(
                     "INSERT INTO runtime.runs (tenant_id,run_id,session_id,principal_id,status,snapshot_id,idempotency_key) VALUES (%s,%s,%s,%s,'queued',%s,%s)",
