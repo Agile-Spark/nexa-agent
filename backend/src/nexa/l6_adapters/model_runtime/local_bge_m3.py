@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from threading import Lock
+from threading import Event
 from typing import Protocol
 
 from ...contracts.errors import (
@@ -79,7 +79,7 @@ class LocalBgeM3Embedder:
         self._model_loader = model_loader
         self._dependency_checker = dependency_checker
         self._encoder: Encoder | None = None
-        self._lock = Lock()
+        self._lock = asyncio.Lock()
 
     def check_available(self) -> Path:
         path = self.config.model_dir
@@ -89,15 +89,18 @@ class LocalBgeM3Embedder:
             raise ModelUnavailableError("Local BGE-M3 weights are unavailable")
         return path
 
-    def _embed(self, request: EmbedRequest) -> EmbedResponse:
-        with self._lock:
-            try:
-                if self._encoder is None:
-                    path = self.check_available()
-                    self._encoder = self._model_loader(path, self.config.device)
-                raw = self._encoder.encode(list(request.texts), batch_size=self.config.batch_size)
-            except (ImportError, OSError, RuntimeError):
-                raise ModelUnavailableError("Local BGE-M3 could not encode the input") from None
+    def _embed(self, request: EmbedRequest, abandoned: Event) -> EmbedResponse:
+        try:
+            if abandoned.is_set():
+                raise ModelTimeoutError("Local BGE-M3 embedding was abandoned")
+            if self._encoder is None:
+                path = self.check_available()
+                self._encoder = self._model_loader(path, self.config.device)
+            if abandoned.is_set():
+                raise ModelTimeoutError("Local BGE-M3 embedding was abandoned")
+            raw = self._encoder.encode(list(request.texts), batch_size=self.config.batch_size)
+        except (ImportError, OSError, RuntimeError):
+            raise ModelUnavailableError("Local BGE-M3 could not encode the input") from None
         vectors = validate_vectors(raw, len(request.texts), self.config.dim)
         normalized = []
         for vector in vectors:
@@ -112,6 +115,23 @@ class LocalBgeM3Embedder:
     async def aembed(self, request: EmbedRequest) -> EmbedResponse:
         try:
             async with asyncio.timeout(request.timeout):
-                return await asyncio.to_thread(self._embed, request)
+                await self._lock.acquire()
+                abandoned = Event()
+                try:
+                    worker = asyncio.create_task(asyncio.to_thread(self._embed, request, abandoned))
+                    # Keep the model locked until the worker exits, even if its caller is cancelled.
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    abandoned.set()
+                    worker.add_done_callback(self._release_abandoned_worker)
+                    raise
+                finally:
+                    if not abandoned.is_set():
+                        self._lock.release()
         except TimeoutError:
             raise ModelTimeoutError("Local BGE-M3 embedding timed out") from None
+
+    def _release_abandoned_worker(self, worker: asyncio.Task[EmbedResponse]) -> None:
+        self._lock.release()
+        if not worker.cancelled():
+            worker.exception()

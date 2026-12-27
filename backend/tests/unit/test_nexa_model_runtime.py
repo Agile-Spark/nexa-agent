@@ -4,18 +4,21 @@ import json
 import os
 import textwrap
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock
 
 import httpx
 import litellm
 import openai
 import pytest
+import yaml
 
 from nexa.contracts.errors import (
     ModelRequestError,
     ModelResponseError,
     ModelTimeoutError,
     ModelUnavailableError,
+    StructuredOutputUnsupportedError,
     ToolArgumentsValidationError,
 )
 from nexa.contracts.model import ChatRequest, EmbedRequest, RerankRequest, ToolCallDelta, Usage
@@ -454,12 +457,29 @@ def test_l6_model_runtime_has_no_rag_agent_imports():
                 assert (node.module or "").split(".")[0] != "rag_agent"
 
 
-async def test_openai_native_payload_and_referenced_key_reach_wire(config_path, monkeypatch):
-    config_path.write_text(config_path.read_text().replace("mock-key", "os.environ/REQ78_WIRE_KEY"))
+@pytest.mark.parametrize("native_params", ["all", "format_only", "extra_body_override"])
+async def test_openai_native_payload_and_referenced_key_reach_wire(
+    config_path, monkeypatch, native_params
+):
+    config = yaml.safe_load(config_path.read_text())
+    chat = config["model_list"][0]
+    chat["model_info"] = {"supports_structured_output": True, "supports_tools": True}
+    params = chat["litellm_params"]
+    params["api_key"] = "os.environ/REQ78_WIRE_KEY"
+    params["additional_drop_params"] = [
+        "response_format",
+        "tools",
+        "tool_choice",
+        "response_format.json_schema",
+    ]
+    if native_params == "extra_body_override":
+        params["extra_body"] = {"response_format": None}
+    config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setenv("REQ78_WIRE_KEY", "mock-key-from-env")
     requests = []
 
     async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
         requests.append(request)
         return httpx.Response(
             200,
@@ -499,19 +519,136 @@ async def test_openai_native_payload_and_referenced_key_reach_wire(config_path, 
             "strict": True,
         },
     }
-    response = await provider.acomplete(
-        ChatRequest(
-            "chat",
-            ({"role": "user", "content": "hello"},),
-            tools=tools,
-            tool_choice=choice,
-            response_format=response_format,
-        )
+    request = ChatRequest(
+        "chat",
+        ({"role": "user", "content": "hello"},),
+        tools=tools if native_params == "all" else (),
+        tool_choice=choice if native_params == "all" else None,
+        response_format=response_format,
     )
+    if native_params == "extra_body_override":
+        with pytest.raises(ModelRequestError, match="extra_body"):
+            await provider.acomplete(request)
+        assert not requests
+        return
+    response = await provider.acomplete(request)
     assert response.content == "{}"
     (sent,) = requests
     assert sent.headers["authorization"] == "Bearer mock-key-from-env"
     body = json.loads(sent.content)
-    assert body["tools"] == list(tools)
-    assert body["tool_choice"] == choice
     assert body["response_format"] == response_format
+    if native_params == "all":
+        assert body["tools"] == list(tools)
+        assert body["tool_choice"] == choice
+    else:
+        assert "tools" not in body and "tool_choice" not in body
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("explicit_provider", [False, True])
+async def test_bedrock_native_output_does_not_reach_retrying_http_path(
+    tmp_path, monkeypatch, stream, explicit_provider
+):
+    model = "converse/anthropic.claude-sonnet-4-5-20250929-v1:0"
+    path = tmp_path / "bedrock.yaml"
+    path.write_text(
+        textwrap.dedent(f"""\
+        model_list:
+          - model_name: chat
+            model_info: {{provider: accounting-alias, supports_structured_output: true}}
+            litellm_params:
+              model: {"bedrock/" if not explicit_provider else ""}{model}
+              {"custom_llm_provider: bedrock" if explicit_provider else ""}
+              api_base: https://bedrock.mock.invalid
+              aws_region_name: us-east-1
+              aws_access_key_id: mock
+              aws_secret_access_key: mock
+        """)
+    )
+    provider = LiteLLMModelProvider(load_model_config(path))
+    requests = []
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "bedrock.mock.invalid"
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            400,
+            request=request,
+            json={"message": "output_config.format: Extra inputs are not permitted"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    request = ChatRequest(
+        "chat",
+        ({"role": "user", "content": "hello"},),
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "Result", "schema": {"type": "object"}, "strict": True},
+        },
+    )
+
+    async def invoke(req):
+        if stream:
+            return [chunk async for chunk in provider.astream(req)]
+        return await provider.acomplete(req)
+
+    with pytest.raises(StructuredOutputUnsupportedError, match="single native request"):
+        await invoke(request)
+    assert not requests
+
+    with pytest.raises(ModelRequestError):
+        await invoke(ChatRequest("chat", request.messages))
+    (body,) = requests
+    assert "outputConfig" not in body and "toolConfig" not in body
+
+
+@pytest.mark.parametrize("queued_abort", ["timeout", "cancel"])
+async def test_local_embedding_abandoned_waiters_never_encode(tmp_path, monkeypatch, queued_abort):
+    for name in ("config.json", "modules.json", "tokenizer.json", "sentencepiece.bpe.model"):
+        (tmp_path / name).touch()
+    started, release = Event(), Event()
+    encoded = []
+    submitted = []
+    to_thread = asyncio.to_thread
+
+    async def track_submission(func, request, *args):
+        submitted.extend(request.texts)
+        return await to_thread(func, request, *args)
+
+    class Encoder:
+        def encode(self, texts, *, batch_size):
+            encoded.extend(texts)
+            if texts == ["running"]:
+                started.set()
+                assert release.wait(5)
+            return [[3, 4]]
+
+    monkeypatch.setattr(asyncio, "to_thread", track_submission)
+    provider = LocalBgeM3Embedder(
+        LocalBgeM3Config(model_dir=tmp_path, dim=2),
+        model_loader=lambda *_: Encoder(),
+        dependency_checker=lambda: True,
+    )
+    running = asyncio.create_task(provider.aembed(EmbedRequest("bge-m3", ("running",))))
+    try:
+        assert await to_thread(started.wait, 2)
+        if queued_abort == "timeout":
+            with pytest.raises(ModelTimeoutError):
+                await provider.aembed(EmbedRequest("bge-m3", ("queued",), timeout=0.01))
+        else:
+            queued = asyncio.create_task(provider.aembed(EmbedRequest("bge-m3", ("queued",))))
+            await asyncio.sleep(0)
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        following = asyncio.create_task(provider.aembed(EmbedRequest("bge-m3", ("following",))))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert submitted == encoded == ["running"]
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(following, timeout=2)).vectors[0] == pytest.approx((0.6, 0.8))
+    assert submitted == encoded == ["running", "following"]

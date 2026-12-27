@@ -57,6 +57,15 @@ def build_model_gateway(
     deployments = config.router.deployments
     if settings.embedding_provider not in {"local", "litellm"}:
         raise ModelRequestError("Unsupported embedding provider")
+    if settings.embedding_provider == "local" and any(
+        spec.logical_model == settings.embedding_model
+        and spec.capability == "embedding"
+        and spec.provider != "local"
+        for spec in deployments
+    ):
+        raise ModelRequestError(
+            f"Local embedding model {settings.embedding_model!r} also has a remote deployment"
+        )
     if settings.embedding_provider == "local" or any(
         spec.provider == "local" and spec.capability == "embedding" for spec in deployments
     ):

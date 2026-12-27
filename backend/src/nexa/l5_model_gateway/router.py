@@ -112,9 +112,12 @@ class ModelRouter:
             circuit.opened_at = None
             if probe:
                 circuit.generation += 1
+        elif probe and not isinstance(attempt.error, (asyncio.CancelledError, GeneratorExit)):
+            circuit.opened_at = self._clock()
+            circuit.generation += 1
         elif _retryable(attempt.error):
             circuit.failures += 1
-            if probe or circuit.failures >= self.config.circuit_breaker.failure_threshold:
+            if circuit.failures >= self.config.circuit_breaker.failure_threshold:
                 circuit.opened_at = self._clock()
                 circuit.generation += 1
 
@@ -175,8 +178,8 @@ class ModelRouter:
                 run_id,
                 call_id,
                 attempt.number,
-                attempt.provider or spec.provider,
-                attempt.model or spec.provider_model,
+                attempt.provider if attempt.provider is not None else spec.provider,
+                attempt.model if attempt.model is not None else spec.provider_model,
                 attempt.usage,
                 attempt.error,
             )

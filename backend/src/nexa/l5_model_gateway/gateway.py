@@ -49,7 +49,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
     if isinstance(schema.get("items"), dict):
         _strict_schema(schema["items"])
     if schema.get("type") == "object":
-        schema.setdefault("additionalProperties", False)
+        if schema.setdefault("additionalProperties", False) is not False:
+            raise ModelRequestError(
+                "Strict response models cannot allow additional object properties"
+            )
         if "properties" in schema:
             schema["required"] = list(schema["properties"])
     if schema.get("default") is None:
@@ -132,6 +135,34 @@ def _validate_response(response: ChatResponse, model: type[BaseModel] | None, to
         response,
         tool_calls=_validate_tool_calls(response.tool_calls, tools),
         parsed=_validate_structured_output(response.content, model) if model else response.parsed,
+    )
+
+
+def _validate_hook_response(
+    response: ChatResponse, original: ChatResponse, model: type[BaseModel] | None, tools: ToolModels
+) -> ChatResponse:
+    parsed = response.parsed
+    if model is not None:
+        if response.content != original.content:
+            content_parsed = _validate_structured_output(response.content, model)
+        else:
+            content_parsed = original.parsed
+        try:
+            if isinstance(parsed, BaseModel):
+                # model_validate can trust an existing instance without checking its fields.
+                parsed = parsed.model_dump(round_trip=True, warnings=False)
+            if parsed is not None:
+                parsed = model.model_validate(parsed, strict=True, by_name=True)
+        except (ValueError, TypeError, RecursionError):
+            raise StructuredOutputValidationError(
+                "Invalid structured output from model hook"
+            ) from None
+        if response.parsed is None or (
+            response.parsed is original.parsed and response.content != original.content
+        ):
+            parsed = content_parsed
+    return replace(
+        response, tool_calls=_validate_tool_calls(response.tool_calls, tools), parsed=parsed
     )
 
 
@@ -228,10 +259,19 @@ class ModelGateway:
             attempts = self._chat_attempts(request)
         return request, attempts
 
-    async def _after(self, request: ChatRequest, response: ChatResponse) -> ChatResponse:
+    async def _finalize_response(
+        self,
+        request: ChatRequest,
+        response: ChatResponse,
+        model: type[BaseModel] | None,
+        tools: ToolModels,
+    ) -> ChatResponse:
+        original = response = _validate_response(response, model, tools)
+        if not self._hooks:
+            return response
         for hook in self._hooks:
             response = await hook.after_response(request, response)
-        return response
+        return _validate_hook_response(response, original, model, tools)
 
     def _chat_attempts(self, request: ChatRequest) -> AsyncIterator[_Attempt]:
         return self._router.attempts(
@@ -257,10 +297,13 @@ class ModelGateway:
                     request, deployment=attempt.deployment.deployment_id
                 )
                 attempt.usage = response.usage
-                response = _validate_response(response, response_model, tool_models or {})
                 attempt.provider, attempt.model = response.provider, response.model
+                attempt.retry_allowed = False
+                response = await self._finalize_response(
+                    request, response, response_model, tool_models or {}
+                )
             if attempt.error is None:
-                return await self._after(request, response)
+                return response
         raise AssertionError("Router completed without a model response")
 
     async def astream(
@@ -277,7 +320,8 @@ class ModelGateway:
             async with self._router.record(attempt, self._ledger, run_id, call_id):
                 text_parts = []
                 tool_calls = _StreamToolCallAccumulator()
-                finish = provider = model = None
+                finish = None
+                incomplete = False
                 received_chunk = False
                 stream = self._provider.astream(
                     request, deployment=attempt.deployment.deployment_id
@@ -287,9 +331,13 @@ class ModelGateway:
                         received_chunk = True
                         if chunk.usage is not None:
                             attempt.usage = chunk.usage
-                        provider = chunk.provider or provider
-                        model = chunk.model or model
+                        if chunk.provider is not None:
+                            attempt.provider = chunk.provider
+                        if chunk.model is not None:
+                            attempt.model = chunk.model
                         finish = chunk.finish_reason or finish
+                        if chunk.finish_reason not in (None, "stop", "tool_calls", "function_call"):
+                            incomplete = True
                         for delta in chunk.tool_call_deltas:
                             tool_calls.add(delta)
                         if chunk.text_delta:
@@ -298,21 +346,26 @@ class ModelGateway:
                             yield ChatStreamEvent(kind="content_delta", text_delta=chunk.text_delta)
                 if not received_chunk:
                     raise ModelResponseError("Model returned an empty stream")
-                response = _validate_response(
+                calls = tool_calls.calls()
+                if calls and incomplete:
+                    raise ToolArgumentsValidationError("Incomplete stream tool calls")
+                attempt.retry_allowed = False
+                response = await self._finalize_response(
+                    request,
                     ChatResponse(
                         "".join(text_parts),
-                        tool_calls.calls(),
+                        calls,
                         usage=attempt.usage,
-                        provider=provider,
-                        model=model,
+                        provider=attempt.provider,
+                        model=attempt.model,
                     ),
                     response_model,
                     tool_models or {},
                 )
-                attempt.provider, attempt.model = response.provider, response.model
+                if response.tool_calls and incomplete:
+                    raise ToolArgumentsValidationError("Incomplete stream tool calls")
             if attempt.error is not None:
                 continue
-            response = await self._after(request, response)
             if response.tool_calls:
                 yield ChatStreamEvent(
                     kind="tool_calls",

@@ -6,13 +6,20 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, get_args
 
 import yaml
 from dotenv import dotenv_values
+from litellm.types.litellm_params import RoutingStrategyName
+from litellm.types.router import RoutingStrategy
 
 from ...contracts.errors import ModelRequestError
-from ...contracts.model import CircuitBreakerConfig, ModelDeploymentSpec, ModelRouterConfig
+from ...contracts.model import (
+    CircuitBreakerConfig,
+    ModelDeploymentSpec,
+    ModelRouterConfig,
+)
+from ...contracts.model import RoutingStrategy as NexaRoutingStrategy
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,8 +73,15 @@ def _router(raw: Any, deployments: tuple[ModelDeploymentSpec, ...]) -> ModelRout
     data = _mapping(raw, "router_settings")
     circuit = _mapping(data.get("circuit_breaker", {}), "circuit_breaker")
     strategy = data.get("routing_strategy", "sequential")
-    if strategy not in ("sequential", "round-robin", "simple-shuffle"):
-        raise ModelRequestError("unsupported routing_strategy")
+    if strategy not in get_args(NexaRoutingStrategy):
+        if strategy not in (
+            *get_args(RoutingStrategyName),
+            *(item.value for item in RoutingStrategy),
+        ):
+            raise ModelRequestError("unsupported routing_strategy")
+        # The legacy Router keeps its strategy. Nexa uses stable deployment order
+        # when the strategy depends on LiteLLM's runtime metrics or state.
+        strategy = "sequential"
     return ModelRouterConfig(
         deployments=deployments,
         num_retries=_integer(data.get("num_retries", 0), "num_retries", 0),

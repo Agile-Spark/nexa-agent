@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,30 @@ def _unique_article_pdf(tmp_path: Path, marker: str) -> bytes:
 
 
 # ---- 鉴权与健康检查 ----
+
+
+def test_admin_lifespan_accepts_legacy_model_router_strategy(kb_settings, tmp_path, monkeypatch):
+    from api.admin.app import create_app
+    from nexa.l5_model_gateway import ModelGateway
+    from rag_agent.model_gateway.client import ModelGateway as LegacyModelGateway
+
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        "model_list:\n  - model_name: chat\n"
+        "    litellm_params: {model: openai/gpt-4o-mini, api_key: mock-key}\n"
+        "router_settings: {routing_strategy: least-busy}\n"
+    )
+    env_file = tmp_path / "backend.env"
+    env_file.write_text(f"RAG_MODEL_CONFIG={config}\n")
+    monkeypatch.setenv("RAG_ENV_FILE", str(env_file))
+    monkeypatch.delenv("RAG_MODEL_CONFIG", raising=False)
+    settings = replace(kb_settings, model_config_path=config, chat_model="chat")
+    assert LegacyModelGateway(settings).chat() is not None
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert isinstance(app.state.nexa_container.model_gateway, ModelGateway)
 
 
 def test_auth_required_except_health(kb_settings: Settings, worker: InlineWorker) -> None:

@@ -11,8 +11,10 @@ import litellm
 
 from ...contracts.errors import (
     ModelNotRegisteredError,
+    ModelRequestError,
     ModelResponseError,
     ModelUnavailableError,
+    StructuredOutputUnsupportedError,
     ToolArgumentsValidationError,
 )
 from ...contracts.model import (
@@ -210,9 +212,29 @@ class LiteLLMModelProvider:
             max_tokens=request.max_tokens,
         )
         params.update(stream=stream, drop_params=False)
-        for key in ("tools", "tool_choice", "response_format"):
+        native_fields = ("tools", "tool_choice", "response_format")
+        for key in native_fields:
             if getattr(request, key) in (None, ()):
                 params.pop(key, None)
+        if any(key in params for key in native_fields):
+            # additional_drop_params can remove nested fields even with drop_params=False.
+            params.pop("additional_drop_params", None)
+        extra_body = params.get("extra_body")
+        if isinstance(extra_body, Mapping) and any(key in extra_body for key in native_fields):
+            raise ModelRequestError(
+                "extra_body cannot set native tool or response format parameters"
+            )
+        if request.response_format is not None:
+            _, provider, _, _ = litellm.get_llm_provider(
+                params["model"],
+                custom_llm_provider=params.get("custom_llm_provider"),
+                api_base=params.get("api_base"),
+            )
+            # Bedrock can retry with a synthetic tool or switch off streaming after an HTTP error.
+            if provider in ("bedrock", "bedrock_converse"):
+                raise StructuredOutputUnsupportedError(
+                    "Bedrock structured output cannot guarantee a single native request"
+                )
         for key in ("functions", "function_call"):
             params.pop(key, None)
         if stream:

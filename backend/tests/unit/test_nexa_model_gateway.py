@@ -3,7 +3,7 @@ from collections import deque
 from dataclasses import replace
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from nexa.contracts.errors import (
     CircuitBreakerOpenError,
@@ -460,3 +460,175 @@ async def test_unsupported_request_is_rejected_before_hooks():
     with pytest.raises(ToolCallingUnsupportedError):
         await collect(client.astream(request))
     assert not provider.calls
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+async def test_stream_rejects_complete_json_when_tool_calls_were_truncated(reason):
+    ledger = Ledger()
+    provider = Provider(
+        [
+            ChatStreamChunk(
+                text_delta="Working",
+                tool_call_deltas=(ToolCallDelta(0, "a", "lookup", '{"count":1}'),),
+            ),
+            ChatStreamChunk(finish_reason=reason),
+            ChatStreamChunk(usage=Usage(5, 1, 6)),
+        ]
+    )
+    events = []
+    with pytest.raises(ToolArgumentsValidationError, match="Incomplete"):
+        async for event in gateway(provider, ledger=ledger).astream(
+            replace(REQUEST, tools=TOOLS), tool_models={"lookup": Payload}
+        ):
+            events.append(event)
+    assert [event.kind for event in events] == ["content_delta"]
+    assert ledger.records[0][-2:] == (Usage(5, 1, 6), "error")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("change", ["bad_args", "bad_parsed", "bad_content", "valid", "content"])
+async def test_outbound_hook_result_is_validated(stream, change):
+    class Hook(NoopModelHook):
+        async def after_response(self, request, response):
+            assert response.parsed == Payload(count=1)
+            assert response.tool_calls[0].arguments == {"count": 1}
+            if change == "bad_args":
+                return replace(response, tool_calls=(ToolCall("a", "lookup", {"count": "2"}),))
+            if change == "bad_parsed":
+                return replace(response, parsed=Payload.model_construct(count="2"))
+            if change == "bad_content":
+                return replace(response, content='{"count":"2"}')
+            if change == "content":
+                return replace(response, content='{"count":2}')
+            return replace(
+                response,
+                parsed=Payload(count=2),
+                tool_calls=(ToolCall("a", "lookup", {"count": 2}),),
+            )
+
+    provider = Provider(
+        [
+            ChatStreamChunk(
+                text_delta='{"count":1}',
+                tool_call_deltas=(ToolCallDelta(0, "a", "lookup", '{"count":1}'),),
+                finish_reason="tool_calls",
+            )
+        ]
+        if stream
+        else ChatResponse('{"count":1}', (ToolCall("a", "lookup", {"count": 1}),))
+    )
+    ledger = Ledger()
+    client = gateway(provider, hooks=(Hook(),), ledger=ledger)
+    events = []
+
+    async def invoke():
+        request = replace(REQUEST, tools=TOOLS)
+        if stream:
+            async for event in client.astream(
+                request, response_model=Payload, tool_models={"lookup": Payload}
+            ):
+                events.append(event)
+            return events[-1]
+        return await client.acomplete(
+            request, response_model=Payload, tool_models={"lookup": Payload}
+        )
+
+    if change.startswith("bad_"):
+        error = (
+            ToolArgumentsValidationError
+            if change == "bad_args"
+            else StructuredOutputValidationError
+        )
+        with pytest.raises(error):
+            await invoke()
+        assert all(event.kind == "content_delta" for event in events)
+        assert ledger.records[0][-1] == "error"
+    else:
+        response = await invoke()
+        assert response.parsed == Payload(count=2)
+        assert response.tool_calls[0].arguments == {"count": 2 if change == "valid" else 1}
+        assert ledger.records[0][-1] == "success"
+    assert len(provider.calls) == len(ledger.records) == 1
+
+
+async def test_generated_strict_schema_rejects_open_objects_before_calling_provider():
+    class AllowsExtra(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        count: int
+
+    class HasMapping(BaseModel):
+        items: list[dict[str, int]]
+
+    class NestedAllowsExtra(BaseModel):
+        item: AllowsExtra
+
+    class Closed(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        item: Payload
+
+    provider = Provider(ChatResponse('{"item":{"count":1}}'))
+    client = gateway(provider)
+    for invalid in (AllowsExtra, HasMapping, NestedAllowsExtra):
+        with pytest.raises(ModelRequestError, match="additional object properties"):
+            await client.acomplete(REQUEST, response_model=invalid)
+        with pytest.raises(ModelRequestError, match="additional object properties"):
+            await collect(client.astream(REQUEST, response_model=invalid))
+    assert not provider.calls
+    await client.acomplete(REQUEST, response_model=Closed)
+    schema = provider.calls[0][0].response_format["json_schema"]["schema"]
+    assert (
+        schema["additionalProperties"]
+        is schema["$defs"]["Payload"]["additionalProperties"]
+        is False
+    )
+
+
+async def test_failed_attempts_keep_metadata_observed_before_validation_or_timeout():
+    usage = Usage(2, 1, 3)
+    provider = Provider(
+        ChatResponse("bad", provider="actual", model="snapshot", usage=usage),
+        [
+            ChatStreamChunk(provider="actual"),
+            ChatStreamChunk(model="snapshot", usage=usage),
+            ModelTimeoutError("late"),
+        ],
+        [ChatStreamChunk(model="snapshot"), ModelTimeoutError("late")],
+    )
+    ledger = Ledger()
+    client = gateway(provider, ledger=ledger)
+    with pytest.raises(StructuredOutputValidationError):
+        await client.acomplete(REQUEST, response_model=Payload)
+    for _ in range(2):
+        with pytest.raises(ModelTimeoutError):
+            await collect(client.astream(REQUEST))
+    assert [record[3:] for record in ledger.records] == [
+        ("actual", "snapshot", usage, "error"),
+        ("actual", "snapshot", usage, "timeout"),
+        ("primary", "snapshot", Usage(), "timeout"),
+    ]
+
+
+async def test_nonretryable_half_open_failure_restarts_cooldown_but_cancellation_does_not():
+    now = 0
+    provider = Provider(
+        ModelUnavailableError("open"),
+        ModelRequestError("failed probe"),
+        asyncio.CancelledError(),
+        ChatResponse("recovered"),
+    )
+    client = gateway(provider, clock=lambda: now, circuit_breaker=CircuitBreakerConfig(1, 5))
+    with pytest.raises(ModelUnavailableError, match="open"):
+        await client.acomplete(REQUEST)
+    now = 5
+    with pytest.raises(ModelRequestError, match="failed probe"):
+        await client.acomplete(REQUEST)
+    for instant in (5, 9):
+        now = instant
+        with pytest.raises(CircuitBreakerOpenError):
+            await client.acomplete(REQUEST)
+        assert len(provider.calls) == 2
+    now = 10
+    with pytest.raises(asyncio.CancelledError):
+        await client.acomplete(REQUEST)
+    assert (await client.acomplete(REQUEST)).content == "recovered"
+    assert len(provider.calls) == 4
