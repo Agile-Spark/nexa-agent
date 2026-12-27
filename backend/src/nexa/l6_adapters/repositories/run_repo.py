@@ -424,6 +424,8 @@ class PostgresRunRepository:
         waiting = cmd.next_status == RunStatus.WAITING_APPROVAL
         draft = cmd.approval_draft
         checkpoint_error = ExactCheckpointRequiredError if waiting else ValueError
+        new_checkpoint_id = None
+        batch_checkpoint_id = None
         async with self._conn() as conn, conn.transaction():
             if waiting != (draft is not None):
                 raise ExactCheckpointRequiredError("waiting approval and approval draft must agree")
@@ -431,8 +433,10 @@ class PostgresRunRepository:
                 if not isinstance(batch, CheckpointBatch):
                     raise checkpoint_error("invalid checkpoint batch")
                 batch.validate_scope(thread_id, "")
-                if not batch.latest_checkpoint_id or (
-                    cmd.checkpoint_id and cmd.checkpoint_id != batch.latest_checkpoint_id
+                new_checkpoint_id = batch.latest_checkpoint_id
+                batch_checkpoint_id = new_checkpoint_id or batch.writes_checkpoint_id
+                if not batch_checkpoint_id or (
+                    cmd.checkpoint_id is not None and cmd.checkpoint_id != batch_checkpoint_id
                 ):
                     raise checkpoint_error("checkpoint batch requires a matching checkpoint ID")
                 if self.saver is None:
@@ -460,18 +464,12 @@ class PostgresRunRepository:
 
             version = cmd.expected_state_version + 1
             checkpoint_id = row["checkpoint_id"]
-            if batch is not None:
-                checkpoint_id = await self.saver.flush(conn, batch)
-                if checkpoint_id != batch.latest_checkpoint_id:
-                    raise checkpoint_error("checkpoint flush returned an unexpected ID")
-                await conn.execute(
-                    """INSERT INTO runtime.run_checkpoint_refs
-                       (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)""",
-                    (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
-                )
-            elif waiting:
+            if new_checkpoint_id is None and (batch is not None or waiting):
                 reference = None
-                if checkpoint_id and cmd.checkpoint_id in (None, checkpoint_id):
+                if checkpoint_id and (batch_checkpoint_id or cmd.checkpoint_id) in (
+                    None,
+                    checkpoint_id,
+                ):
                     reference = await (
                         await conn.execute(
                             """SELECT 1 FROM runtime.run_checkpoint_refs ref
@@ -483,7 +481,17 @@ class PostgresRunRepository:
                         )
                     ).fetchone()
                 if reference is None:
-                    raise ExactCheckpointRequiredError("approval requires a persisted checkpoint")
+                    raise checkpoint_error("transition requires the current persisted checkpoint")
+            if batch is not None:
+                checkpoint_id = await self.saver.flush(conn, batch)
+                if checkpoint_id != batch_checkpoint_id:
+                    raise checkpoint_error("checkpoint flush returned an unexpected ID")
+            if new_checkpoint_id is not None:
+                await conn.execute(
+                    """INSERT INTO runtime.run_checkpoint_refs
+                       (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)""",
+                    (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
+                )
 
             candidates = cmd.candidate_events
             approval_id = None

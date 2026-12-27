@@ -68,16 +68,26 @@ class RunEventResponse(Response):
 
     async def _page(self, sent: int) -> tuple[tuple[RunEvent, ...], bool]:
         tenant_id, run_id = self.run.tenant_id, self.run.run_id
+        events = await self.stream.list_events_after(tenant_id, run_id, sent, limit=_PAGE_SIZE)
         current = await self.reader.get_run(tenant_id, run_id)
-        terminal = current is None or current.status in TERMINAL_RUN_STATUSES
-        events = await self.stream.list_events_after(
-            tenant_id,
-            run_id,
-            sent,
-            limit=_PAGE_SIZE,
-            through_seq=current.last_seq if current is not None and terminal else None,
-        )
-        return events, terminal
+        if current is None:
+            return events, True
+        if current.status not in TERMINAL_RUN_STATUSES:
+            return events, False
+        last_seq = events[-1].seq if events else sent
+        if last_seq >= current.last_seq:
+            return events, True
+        if len(events) < _PAGE_SIZE:
+            # The terminal commit may have landed after the first read. A bounded
+            # read after observing it also accounts for internal events at the tail.
+            events += await self.stream.list_events_after(
+                tenant_id,
+                run_id,
+                last_seq,
+                limit=_PAGE_SIZE - len(events),
+                through_seq=current.last_seq,
+            )
+        return events, len(events) < _PAGE_SIZE or events[-1].seq >= current.last_seq
 
     async def _send(self, scope: Scope, receive: Receive, send: Send) -> None:
         started = False
@@ -125,12 +135,12 @@ class RunEventResponse(Response):
                     sent = event.seq
                 if events:
                     next_heartbeat_at = loop.time() + self.heartbeat_interval
+                if terminal:
+                    return
                 if len(events) == _PAGE_SIZE:
                     events, terminal = await self._page(sent)
                     next_poll_at = loop.time() + self.poll_interval
                     continue
-                if terminal:
-                    return
                 now = loop.time()
                 if now >= next_heartbeat_at:
                     await send(

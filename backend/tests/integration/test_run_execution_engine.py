@@ -11,7 +11,8 @@ import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.types import Interrupt
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, Interrupt, interrupt
 from psycopg import sql
 
 from nexa.composition import NexaSettings
@@ -123,7 +124,7 @@ async def _batch(saver, thread, parent=None, namespace="", *, interrupt_id=None)
     checkpoint["channel_values"] = {"value": "stored"}
     checkpoint["channel_versions"] = {"value": "1"}
     written = await saver.aput(config, checkpoint, {"step": 0}, {"value": "1"})
-    await saver.aput_writes(written, [("value", "pending")], "task-1")
+    await saver.aput_writes(written, [("value", "pending")], "completed-task")
     if interrupt_id is not None:
         await saver.aput_writes(
             written, [("__interrupt__", [Interrupt("approve", id=interrupt_id)])], "task-1"
@@ -441,6 +442,161 @@ class ApprovalScenario:
 
 class WindowAFault(RuntimeError):
     pass
+
+
+class GraphApprovalScenario:
+    scene_id = "graph_approval"
+    scene_version = "1"
+    manifest = ScenarioManifest("state/1", "policy/1", "model/1")
+
+    def __init__(self, nodes):
+        self.builder = StateGraph(dict)
+        for name, node in nodes.items():
+            self.builder.add_node(name, node)
+            self.builder.add_edge(START, name)
+            self.builder.add_edge(name, END)
+
+    async def invoke(self, run_id, checkpoint_id, value):
+        saver = DeferredPostgresSaver(self.pool, require_exact_checkpoint_id=bool(checkpoint_id))
+        graph = self.builder.compile(checkpointer=saver)
+        result = await graph.ainvoke(value, _config(f"{TN}:{run_id}", checkpoint_id))
+        return result, saver.take_batch()
+
+    async def advance(self, ctx, checkpoint_id, signal):
+        value = (
+            Command(resume={signal.interrupt_id: signal.payload["decision"]})
+            if signal is not None
+            else dict(ctx.snapshot.input_payload)
+        )
+        result, batch = await self.invoke(ctx.run_id, checkpoint_id, value)
+        if pauses := result.get("__interrupt__"):
+            return ScenarioOutcome(
+                "wait_approval",
+                checkpoint_batch=batch,
+                approval_draft=replace(_draft(), interrupt_id=pauses[0].id),
+            )
+        return ScenarioOutcome("succeeded", checkpoint_batch=batch, result_payload=result)
+
+
+async def test_parallel_approval_rejects_completed_task_interrupt(migrated_temp_db):
+    async def left(_state):
+        interrupt("left")
+
+    async def right(_state):
+        interrupt("right")
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scenario = GraphApprovalScenario({"left": left, "right": right})
+    worker = _worker(url, scenario)
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        run_id = (await _create(worker, ctx, scenario.scene_id)).run.run_id
+        lease = await repo.acquire_lease(TN, run_id, "first", 30, 0)
+        result, batch = await scenario.invoke(run_id, None, {"text": "saved"})
+        answered, pending = result["__interrupt__"]
+        staged = await repo.commit_transition(
+            _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=batch)
+        )
+        lease = await repo.acquire_lease(TN, run_id, "second", 30, staged.new_state_version)
+        thread = f"{TN}:{run_id}"
+        current_config = _config(thread, staged.checkpoint_id)
+        original = await repo.saver.aget_tuple(current_config)
+        before = _runtime_counts(url)
+        for configs in ((original.parent_config,), (current_config, original.parent_config)):
+            for config in configs:
+                await repo.saver.aput_writes(config, [("invalid", "write")], "wrong-target")
+            invalid = repo.saver.take_batch(thread_id=thread)
+            with pytest.raises(ValueError, match="checkpoint"):
+                await repo.commit_transition(
+                    _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=invalid)
+                )
+            assert _runtime_counts(url) == before
+            assert await repo.get_run(TN, run_id) == lease
+
+        _, writes = await scenario.invoke(
+            run_id, staged.checkpoint_id, Command(resume={answered.id: "approved"})
+        )
+        assert writes.operation_count > 0 and writes.latest_checkpoint_id is None
+        stage_writes = _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=writes)
+        staged = await repo.commit_transition(stage_writes)
+        assert staged.checkpoint_id == current_config["configurable"]["checkpoint_id"]
+        lease = await repo.acquire_lease(TN, run_id, "third", 30, staged.new_state_version)
+        saved = await repo.saver.aget_tuple(current_config)
+        completed_task = next(
+            task
+            for task, channel, values in saved.pending_writes
+            if channel == "__interrupt__" and values[0].id == answered.id
+        )
+        assert any(
+            task == completed_task and channel == "__no_writes__"
+            for task, channel, _ in saved.pending_writes
+        )
+        command = _command(
+            lease,
+            next_status=RunStatus.WAITING_APPROVAL,
+            approval_draft=replace(_draft(), interrupt_id=answered.id),
+        )
+        before = _runtime_counts(url)
+        with pytest.raises(ExactCheckpointRequiredError, match="does not match"):
+            await repo.commit_transition(command)
+        assert _runtime_counts(url) == before
+        assert await repo.get_run(TN, run_id) == lease
+        paused = await repo.commit_transition(
+            replace(command, approval_draft=replace(_draft(), interrupt_id=pending.id))
+        )
+        assert paused.status is RunStatus.WAITING_APPROVAL
+        assert paused.checkpoint_id == staged.checkpoint_id
+
+
+async def test_run_service_approves_two_interrupts_in_one_node(migrated_temp_db):
+    async def ask_twice(_state):
+        first = interrupt("first")
+        second = interrupt("second")
+        return {"decisions": [first, second]}
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scenario = GraphApprovalScenario({"ask_twice": ask_twice})
+    worker = _worker(url, scenario)
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        repo, service = worker.run_store, worker.run_service
+        run_id = (await _create(worker, ctx, scenario.scene_id)).run.run_id
+        outcome = await service.advance_run(TN, run_id, owner_id="first", expected_state_version=0)
+        checkpoint_id = outcome.checkpoint_id
+        approvals = []
+        for question, decision in (("first", "approved"), ("second", "rejected")):
+            assert outcome.status is RunStatus.WAITING_APPROVAL
+            assert outcome.checkpoint_id == checkpoint_id
+            approvals.append(outcome.approval_id)
+            event = next(
+                event for event in outcome.events if event.event_type == "approval.requested"
+            )
+            interrupt_id = event.payload["interrupt_id"]
+            saved = await repo.saver.aget_tuple(_config(f"{TN}:{run_id}", checkpoint_id))
+            assert any(
+                channel == "__interrupt__" and values[0].value == question
+                for _, channel, values in saved.pending_writes
+            )
+            queued = await service.submit_approval_decision(
+                ctx,
+                run_id=run_id,
+                approval_id=outcome.approval_id,
+                decision=decision,
+                expected_state_version=outcome.new_state_version,
+                interrupt_id=interrupt_id,
+            )
+            outcome = await service.advance_run(
+                TN, run_id, owner_id=question, expected_state_version=queued.new_state_version
+            )
+        assert len(set(approvals)) == 2
+        assert outcome.status is RunStatus.SUCCEEDED
+        assert (await repo.get_run(TN, run_id)).result_payload == {
+            "decisions": ["approved", "rejected"]
+        }
+        assert await repo.list_unconsumed_signals(TN, run_id) == ()
 
 
 @pytest.mark.parametrize(

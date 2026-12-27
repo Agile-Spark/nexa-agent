@@ -332,6 +332,34 @@ async def test_run_request_rejects_values_postgres_cannot_store(kb_settings):
         assert _table_counts(kb_settings.database_url) == before
 
 
+async def test_run_request_bounds_json_input_depth(kb_settings):
+    async with _browsers(kb_settings) as (app, employee, _):
+        before = _table_counts(kb_settings.database_url)
+        rejected = await employee.post(
+            "/runs",
+            content='{"scene_id":"runtime_check","input":{"nested":'
+            + "[" * 550
+            + "0"
+            + "]" * 550
+            + "}}",
+            headers={"Content-Type": "application/json"},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"][0]["loc"] == ["body", "input"]
+        assert _table_counts(kb_settings.database_url) == before
+
+        nested = 0
+        for _ in range(16):
+            nested = [nested]
+        payload = {"nested": nested}
+        accepted = await employee.post("/runs", json=REQUEST | {"input": payload})
+        assert accepted.status_code == 202, accepted.text
+        snapshot = await app.state.nexa_container.run_store.get_snapshot(
+            TENANT, accepted.json()["run_id"]
+        )
+        assert snapshot.input_payload == payload
+
+
 async def test_health_and_startup_reject_configured_alembic_without_head(
     kb_settings, monkeypatch, tmp_path
 ):
@@ -548,6 +576,54 @@ async def test_live_sse_notify_wakes_before_polling(kb_settings, monkeypatch):
                 assert [line async for line in lines] == []
         assert await _listener_count(url) == 0
         assert (await app.state.run_service.get_run(TENANT, run_id)).status is RunStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize("commit_after_page", [False, True])
+async def test_live_sse_closes_after_racing_terminal_commit_without_notify(
+    kb_settings, monkeypatch, commit_after_page
+):
+    monkeypatch.setenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "2")
+    monkeypatch.setenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "0.1")
+    async with _browsers(kb_settings, live=True) as (app, employee, _):
+        repo = app.state.nexa_container.run_store
+        created = await employee.post("/runs", json=REQUEST)
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        lease = await repo.acquire_lease(TENANT, run_id, "sse-test", 30)
+        list_events = repo.list_events_after
+        committed = False
+
+        async def read_page(*args, **kwargs):
+            nonlocal committed
+            if committed:
+                return await list_events(*args, **kwargs)
+            committed = True
+            early_page = await list_events(*args, **kwargs) if commit_after_page else None
+            await repo.commit_transition(
+                TransitionCommand(
+                    TENANT,
+                    run_id,
+                    lease.state_version,
+                    "sse-test",
+                    lease.fencing_token,
+                    RunStatus.SUCCEEDED,
+                    candidate_events=(
+                        CandidateEvent("run.succeeded"),
+                        CandidateEvent("internal.trace", visibility="internal"),
+                    ),
+                )
+            )
+            return early_page if commit_after_page else await list_events(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "list_events_after", read_page)
+        async with employee.inner.stream(
+            "GET", f"/runs/{run_id}/events", headers={"Last-Event-ID": f"{run_id}:1"}
+        ) as response:
+            assert response.status_code == 200
+            async with asyncio.timeout(1):
+                lines = response.aiter_lines()
+                assert (await _next_frame(lines))[:2] == [f"id: {run_id}:2", "event: run.succeeded"]
+                assert [line async for line in lines] == []
 
 
 async def test_live_sse_heartbeat_neither_polls_nor_survives_recent_activity(

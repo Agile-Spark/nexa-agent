@@ -18,6 +18,7 @@ from nexa.contracts.run import validate_json_input, validate_persistable_string
 from nexa.l2_application.execution import RunService
 
 router = APIRouter()
+MAX_INPUT_DEPTH = 64
 
 
 class CreateRunRequest(BaseModel):
@@ -31,7 +32,7 @@ class CreateRunRequest(BaseModel):
     @field_validator("input")
     @classmethod
     def valid_input(cls, value: dict[str, Any]) -> dict[str, Any]:
-        validate_json_input(value)
+        validate_json_input(value, max_depth=MAX_INPUT_DEPTH)
         return value
 
     @field_validator("scene_id", "idempotency_key")

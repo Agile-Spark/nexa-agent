@@ -17,6 +17,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
+from langgraph.pregel._task_status import read_task_statuses
 from langgraph.types import Interrupt
 from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
@@ -78,6 +79,16 @@ class CheckpointBatch:
         for op in reversed(self._operations):
             if isinstance(op, _CheckpointWrite):
                 return op.checkpoint["id"]
+        return None
+
+    @property
+    def writes_checkpoint_id(self) -> str | None:
+        """Exact target of a non-empty batch containing only writes."""
+        if self.is_empty or self.latest_checkpoint_id is not None:
+            return None
+        targets = {op.config["configurable"].get("checkpoint_id") for op in self._operations}
+        if len(targets) == 1:
+            return targets.pop()
         return None
 
 
@@ -203,15 +214,18 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         )
         return checkpoint is not None and any(
             isinstance(interrupt, Interrupt) and interrupt.id == interrupt_id
-            for _, channel, values in checkpoint.pending_writes or ()
-            if channel == "__interrupt__" and isinstance(values, (list, tuple))
-            for interrupt in values
+            for status in read_task_statuses(checkpoint.pending_writes or ()).values()
+            for interrupt in status.pending_interrupts
         )
 
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
         batch.validate_scope(batch.thread_id, batch.checkpoint_ns)
         saver = AsyncPostgresSaver(conn, serde=self.serde)
         checkpoint_id = None
+        if not batch.is_empty and batch.latest_checkpoint_id is None:
+            checkpoint_id = batch.writes_checkpoint_id
+            if not checkpoint_id:
+                raise ValueError("checkpoint writes require one exact checkpoint ID")
         for operation in batch._iter_operations():
             if isinstance(operation, _CheckpointWrite):
                 config = await saver.aput(

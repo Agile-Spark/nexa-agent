@@ -45,18 +45,22 @@ def validate_persistable_string(value: str) -> None:
         raise ValueError("strings must be valid UTF-8") from exc
 
 
-def validate_json_input(value: Any) -> None:
-    if isinstance(value, str):
-        validate_persistable_string(value)
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("JSON numbers must be finite")
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            validate_json_input(key)
-            validate_json_input(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            validate_json_input(item)
+def validate_json_input(value: Any, *, max_depth: int | None = None) -> None:
+    stack = [(value, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, str):
+            validate_persistable_string(value)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        elif isinstance(value, (Mapping, list, tuple)):
+            if max_depth is not None and depth >= max_depth:
+                raise ValueError(f"JSON input nesting must not exceed {max_depth} levels")
+            if isinstance(value, Mapping):
+                stack.extend((key, depth + 1) for key in value)
+                stack.extend((item, depth + 1) for item in value.values())
+            else:
+                stack.extend((item, depth + 1) for item in value)
 
 
 def canonical_digest(payload: Mapping[str, Any]) -> str:
