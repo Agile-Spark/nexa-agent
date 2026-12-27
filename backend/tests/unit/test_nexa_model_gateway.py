@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Annotated
 
 import pytest
@@ -46,6 +46,15 @@ REQUEST = ChatRequest("chat", ({"role": "user", "content": "hello"},), run_id="r
 
 class Payload(BaseModel):
     count: int
+
+
+@dataclass(frozen=True)
+class FrozenChild:
+    count: int
+
+
+class NestedPayload(BaseModel):
+    child: FrozenChild
 
 
 class Provider:
@@ -102,6 +111,29 @@ async def test_acomplete_and_astream_passthrough_tools_and_tool_choice():
     await client.acomplete(request)
     await collect(client.astream(request))
     assert provider.calls == [(request, "one"), (request, "one")]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_named_tool_choice_rejects_a_different_executable_tool(streaming):
+    response = ChatResponse(tool_calls=(ToolCall("a", "other", {}),), finish_reason="tool_calls")
+    provider = Provider(
+        [
+            ChatStreamChunk(
+                tool_call_deltas=(ToolCallDelta(0, "a", "other", "{}"),),
+                finish_reason="tool_calls",
+            )
+        ]
+        if streaming
+        else response
+    )
+    request = replace(
+        REQUEST, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "lookup"}}
+    )
+    with pytest.raises(ToolArgumentsValidationError):
+        if streaming:
+            await collect(gateway(provider).astream(request))
+        else:
+            await gateway(provider).acomplete(request)
 
 
 async def test_astream_aggregates_fragmented_and_interleaved_tool_calls_by_call_id():
@@ -216,6 +248,28 @@ async def test_structured_output_acomplete_and_astream_with_response_model_stric
     assert fmt["json_schema"]["schema"]["additionalProperties"] is False
     await client.acomplete(replace(REQUEST, response_format=fmt))
     assert provider.calls[-1][0].response_format is fmt
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_hook_revalidates_nested_dataclass_strictly(streaming):
+    class MutatingHook:
+        async def before_request(self, request):
+            return request
+
+        async def after_response(self, request, response):
+            object.__setattr__(response.parsed.child, "count", "2")
+            return response
+
+    result = ChatResponse('{"child":{"count":1}}')
+    provider = Provider(
+        [ChatStreamChunk(text_delta='{"child":{"count":1}}')] if streaming else result
+    )
+    client = gateway(provider, hooks=(MutatingHook(),))
+    with pytest.raises(StructuredOutputValidationError):
+        if streaming:
+            await collect(client.astream(REQUEST, response_model=NestedPayload))
+        else:
+            await client.acomplete(REQUEST, response_model=NestedPayload)
 
 
 @pytest.mark.parametrize(

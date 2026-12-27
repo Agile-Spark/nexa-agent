@@ -54,6 +54,10 @@ async def _translate_errors():
         translated = translate_provider_error(error)
         if translated is error:
             raise
+        for name in ("observed_provider", "observed_model", "observed_usage"):
+            if hasattr(error, name):
+                with suppress(Exception):
+                    setattr(translated, name, getattr(error, name))
         raise translated from None
 
 
@@ -186,7 +190,10 @@ def _stream_chunk(
     raw: Any, *, provider: str, model: str | None, usage: Usage | None
 ) -> ChatStreamChunk:
     choices = _items(_get(raw, "choices"), "choices")
-    if any(_get(item, "index", 0) != 0 for item in choices):
+    indices = [_get(item, "index", 0) for item in choices]
+    if len(indices) != len(set(indices)) or any(
+        type(index) is not int or index < 0 for index in indices
+    ):
         raise ModelResponseError("Multiple chat candidates are not supported")
     choice = choices[0] if choices else None
     delta = _get(choice, "delta")
@@ -213,6 +220,48 @@ def _bedrock_native_output(fields: Any) -> bool:
             | {"output_config": {"format": _}}
             | {"outputConfig": {"textFormat": Mapping()}}
         ):
+            return True
+    return False
+
+
+def _schema_has_nontrivial_constraints(schema: Any) -> bool:
+    if not isinstance(schema, Mapping):
+        return False
+    constraint_keys = {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "format",
+        "const",
+        "enum",
+    }
+    if constraint_keys & schema.keys():
+        return True
+    for key in (
+        "properties",
+        "$defs",
+        "definitions",
+        "items",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+    ):
+        value = schema.get(key)
+        values = value.values() if isinstance(value, Mapping) else (value,)
+        if any(_schema_has_nontrivial_constraints(item) for item in values):
+            return True
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        if any(_schema_has_nontrivial_constraints(item) for item in schema.get(key, ())):
             return True
     return False
 
@@ -258,22 +307,36 @@ def _validate_native_chat_params(params: dict[str, Any]) -> None:
         raise StructuredOutputUnsupportedError(
             "LiteLLM route cannot guarantee native structured output"
         )
+    if provider in {"anthropic", "bedrock", "bedrock_converse"} and "response_format" in params:
+        schema = _get(params["response_format"], "json_schema")
+        if _schema_has_nontrivial_constraints(_get(schema, "schema")):
+            raise StructuredOutputUnsupportedError(
+                "LiteLLM native schema conversion would weaken response constraints"
+            )
     if native_tools:
         # Ollama generate emulates tools in the prompt. Ollama chat sends tools
         # natively but its transformation drops tool_choice.
         if provider == "ollama" or (provider == "ollama_chat" and "tool_choice" in native_tools):
             raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
         choice = params.get("tool_choice")
-        if choice in ("required", "none") and provider not in {"openai", "azure"}:
-            raise ToolCallingUnsupportedError(
-                "LiteLLM route cannot guarantee requested tool choice"
-            )
+        tools = params.get("tools") or ()
+        if choice is not None and not tools:
+            raise ToolCallingUnsupportedError("tool_choice requires at least one tool")
+        if isinstance(choice, Mapping):
+            selected = _get(_get(choice, "function"), "name")
+            names = [_get(_get(tool, "function"), "name") for tool in tools]
+            if not isinstance(selected, str) or selected not in names:
+                raise ToolCallingUnsupportedError("tool_choice names an unavailable tool")
+            if provider in {"moonshot", "kimi", "kimi_k2"} and len(names) != 1:
+                raise ToolCallingUnsupportedError(
+                    "LiteLLM route cannot preserve named tool choice with multiple tools"
+                )
         supported = litellm.get_supported_openai_params(
             model, custom_llm_provider=provider, base_model=params.get("base_model")
         )
         if not native_tools.issubset(supported or ()):
             raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
-    if params.get("n", 1) != 1:
+    if extra_body.get("n", params.get("n", 1)) != 1:
         raise ModelRequestError("Multiple chat candidates are not supported")
 
 
@@ -346,9 +409,15 @@ class LiteLLMModelProvider:
             params["stream_options"] = {"include_usage": True}
         return params
 
-    def validate_chat_request(self, request: ChatRequest) -> None:
-        target = self._target(request.model, "chat", None)
-        _validate_native_chat_params(self._chat_params(target, request, stream=False))
+    def validate_chat_request(self, request: ChatRequest, *, deployment: str | None = None) -> None:
+        try:
+            target = self._target(request.model, "chat", deployment)
+            _validate_native_chat_params(self._chat_params(target, request, stream=False))
+        except Exception as error:
+            translated = translate_provider_error(error)
+            if translated is error:
+                raise
+            raise translated from None
 
     async def acomplete(
         self, request: ChatRequest, *, deployment: str | None = None
@@ -421,6 +490,8 @@ class LiteLLMModelProvider:
             raw = await litellm.aembedding(
                 **self._params(target, request.timeout, input=list(request.texts))
             )
+            observed_model = _optional_text(_get(raw, "model"), "model") or target.provider_model
+            observed_usage = _usage(_get(raw, "usage")) or Usage()
             data = _items(_get(raw, "data"), "embeddings")
             indices = [_get(item, "index") for item in data]
             if any(index is not None for index in indices):
@@ -429,14 +500,23 @@ class LiteLLMModelProvider:
                 ):
                     raise ModelResponseError("Invalid embedding indices")
                 data = sorted(data, key=lambda item: _get(item, "index"))
-            vectors = validate_vectors(
-                [_get(item, "embedding") for item in data], len(request.texts), 1024
-            )
+            try:
+                vectors = validate_vectors(
+                    [_get(item, "embedding") for item in data], len(request.texts), 1024
+                )
+            except ModelResponseError as error:
+                _attach_stream_observation(
+                    error,
+                    provider=target.provider,
+                    model=observed_model,
+                    usage=observed_usage,
+                )
+                raise
             return EmbedResponse(
                 vectors,
-                _optional_text(_get(raw, "model"), "model") or target.provider_model,
+                observed_model,
                 target.provider,
-                _usage(_get(raw, "usage")) or Usage(),
+                observed_usage,
             )
 
     async def arerank(

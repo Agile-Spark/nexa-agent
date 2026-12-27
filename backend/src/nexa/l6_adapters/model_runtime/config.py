@@ -73,7 +73,10 @@ def _router(raw: Any, deployments: tuple[ModelDeploymentSpec, ...]) -> ModelRout
     data = {} if raw is None else _mapping(raw, "router_settings")
     circuit_raw = data.get("circuit_breaker")
     circuit = {} if circuit_raw is None else _mapping(circuit_raw, "circuit_breaker")
-    strategy = data.get("routing_strategy") or "sequential"
+    raw_strategy = data.get("routing_strategy")
+    strategy = "sequential" if raw_strategy is None else raw_strategy
+    if type(strategy) is not str:
+        raise ModelRequestError("routing_strategy must be a string")
     if strategy not in get_args(NexaRoutingStrategy):
         if strategy not in (
             *get_args(RoutingStrategyName),

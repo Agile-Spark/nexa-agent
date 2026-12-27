@@ -63,7 +63,7 @@ class NexaSettings:
 
         model_dir = model_setting("RAG_EMBEDDING_MODEL_DIR") or model_setting("RAG_MODEL_DIR")
         if not model_dir and (cache := model_setting("RAG_MODEL_CACHE")):
-            model_dir = str(Path(cache).expanduser() / "BAAI" / "bge-m3")
+            model_dir = str(Path(cache.strip()).expanduser() / "BAAI" / "bge-m3")
         if model_dir:
             model_dir = str(Path(model_dir).expanduser())
         model_config = (model_setting("RAG_MODEL_CONFIG") or "").strip()

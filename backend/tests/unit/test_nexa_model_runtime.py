@@ -401,6 +401,10 @@ def test_yaml_config_loading_and_validation(tmp_path, monkeypatch):
         "{circuit_breaker: {recovery_timeout_seconds: 0}}",
         "{fallbacks: [{chat: backup}]}",
         "{routing_strategy: random}",
+        "{routing_strategy: false}",
+        "{routing_strategy: 0}",
+        "{routing_strategy: []}",
+        "{routing_strategy: ''}",
         "[]",
     ],
 )

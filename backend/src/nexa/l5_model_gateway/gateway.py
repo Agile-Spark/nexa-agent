@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, RootModel, TypeAdapter
 
 from ..contracts.errors import (
     ModelRequestError,
@@ -177,10 +178,11 @@ def _validation_input(value: Any) -> Any:
     if isinstance(value, BaseModel):
         return {key: _validation_input(item) for key, item in dict(value).items()}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
+        values = {
             field.name: _validation_input(getattr(value, field.name))
             for field in dataclasses.fields(value)
         }
+        return type(value)(**values)
     if isinstance(value, dict):
         return {key: _validation_input(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -188,14 +190,7 @@ def _validation_input(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_validation_input(item) for item in value)
     if isinstance(value, (set, frozenset)):
-        return type(value)(
-            type(item).model_validate(
-                _validation_input(item), strict=True, by_alias=False, by_name=True
-            )
-            if isinstance(item, BaseModel)
-            else item
-            for item in value
-        )
+        return type(value)(_validation_input(item) for item in value)
     return value
 
 
@@ -204,6 +199,11 @@ def _field_snapshot(value: Any) -> tuple[type, Any]:
     if isinstance(value, BaseModel):
         fields = value.root if isinstance(value, RootModel) else dict(value)
         return type(value), _field_snapshot(fields)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), tuple(
+            (field.name, _field_snapshot(getattr(value, field.name)))
+            for field in dataclasses.fields(value)
+        )
     if isinstance(value, Mapping):
         return dict, tuple(
             (_field_snapshot(key), _field_snapshot(item)) for key, item in value.items()
@@ -211,6 +211,59 @@ def _field_snapshot(value: Any) -> tuple[type, Any]:
     if isinstance(value, (list, tuple, set, frozenset)):
         return type(value), tuple(_field_snapshot(item) for item in value)
     return type(value), value
+
+
+def _strict_revalidate(value: Any, annotation: Any) -> None:
+    if annotation is Any:
+        return
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin in (Union, types.UnionType):
+        for candidate in args:
+            if candidate is type(None) and value is None:
+                return
+            try:
+                _strict_revalidate(value, candidate)
+                return
+            except (TypeError, ValueError):
+                continue
+        raise TypeError("strict union validation failed")
+    if value is None:
+        raise TypeError("strict value cannot be None")
+    if dataclasses.is_dataclass(annotation):
+        if not isinstance(value, annotation):
+            raise TypeError("strict dataclass validation failed")
+        hints = get_type_hints(annotation)
+        for data_field in dataclasses.fields(annotation):
+            _strict_revalidate(getattr(value, data_field.name), hints.get(data_field.name, Any))
+        return
+    if isinstance(annotation, type) and annotation in (bool, int, float, str):
+        if type(value) is not annotation:
+            raise TypeError("strict scalar validation failed")
+        return
+    if origin in (set, frozenset, list, tuple):
+        if not isinstance(value, origin):
+            raise TypeError("strict collection validation failed")
+        item_type = args[0] if args else Any
+        for item in value:
+            _strict_revalidate(item, item_type)
+        return
+    if origin is dict:
+        if not isinstance(value, dict):
+            raise TypeError("strict mapping validation failed")
+        key_type, item_type = args or (Any, Any)
+        for key, item in value.items():
+            _strict_revalidate(key, key_type)
+            _strict_revalidate(item, item_type)
+        return
+    TypeAdapter(annotation).validate_python(value, strict=True)
+
+
+def _strict_revalidate_model(value: BaseModel, model: type[BaseModel]) -> None:
+    fields = value.model_fields if isinstance(value, type) else model.model_fields
+    for name, model_field in fields.items():
+        if hasattr(value, name):
+            _strict_revalidate(getattr(value, name), model_field.annotation)
 
 
 def _validate_hook_response(
@@ -230,6 +283,7 @@ def _validate_hook_response(
             if isinstance(parsed, BaseModel):
                 # model_validate can trust an existing instance without checking its fields.
                 if parsed is not original.parsed or _field_snapshot(parsed) != original_fields:
+                    _strict_revalidate_model(parsed, model)
                     parsed = model.model_validate(
                         _validation_input(parsed), strict=True, by_alias=False, by_name=True
                     )
@@ -262,6 +316,11 @@ def _validate_tool_finish(
         raise ToolArgumentsValidationError("Tool calls are forbidden by tool_choice='none'")
     if required and not calls:
         raise ToolArgumentsValidationError("tool_choice requires a tool call")
+    if isinstance(choice, Mapping) and calls:
+        selected_function = choice.get("function")
+        selected = selected_function.get("name") if isinstance(selected_function, Mapping) else None
+        if not isinstance(selected, str) or any(call.name != selected for call in calls):
+            raise ToolArgumentsValidationError("Tool call does not match tool_choice")
     if finish in _TOOL_FINISH_REASONS and not calls:
         raise ToolArgumentsValidationError("Tool call finish reason without any tool calls")
     if (calls or requested) and finish not in (None, "stop", *_TOOL_FINISH_REASONS):
@@ -348,9 +407,6 @@ class ModelGateway:
         self, request: ChatRequest, model: type[BaseModel] | None
     ) -> tuple[ChatRequest, AsyncIterator[_Attempt]]:
         request = _prepare_response_format(request, model)
-        validate = getattr(self._provider, "validate_chat_request", None)
-        if validate is not None:
-            validate(request)
         attempts = self._chat_attempts(request)
         if not self._hooks:
             return request, attempts
@@ -393,11 +449,17 @@ class ModelGateway:
         return _validate_hook_response(response, original, original_fields, model, tools)
 
     def _chat_attempts(self, request: ChatRequest) -> AsyncIterator[_Attempt]:
+        validate = getattr(self._provider, "validate_chat_request", None)
         return self._router.attempts(
             request.model,
             "chat",
             structured=request.response_format is not None,
             tools=bool(request.tools or request.tool_choice),
+            preflight=(
+                (lambda deployment: validate(request, deployment=deployment.deployment_id))
+                if validate is not None
+                else None
+            ),
         )
 
     async def acomplete(

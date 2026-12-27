@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import random
 import time
 from collections import defaultdict
@@ -135,15 +136,21 @@ class ModelRouter:
         *,
         structured: bool = False,
         tools: bool = False,
+        preflight: Callable[[ModelDeploymentSpec], object] | None = None,
     ) -> AsyncIterator[_Attempt]:
         groups = self._candidates(model, capability, structured=structured, tools=tools)
-        return self._attempts(model, capability, groups)
+        return self._attempts(model, capability, groups, preflight)
 
     async def _attempts(
-        self, model: str, capability: ModelCapability, groups: list[list[ModelDeploymentSpec]]
+        self,
+        model: str,
+        capability: ModelCapability,
+        groups: list[list[ModelDeploymentSpec]],
+        preflight: Callable[[ModelDeploymentSpec], object] | None,
     ) -> AsyncIterator[_Attempt]:
         number = 0
         last_error = None
+        preflight_error = None
         for group in groups:
             if not group:
                 continue
@@ -159,6 +166,14 @@ class ModelRouter:
                         break
                 else:
                     break
+                if preflight is not None:
+                    try:
+                        result = preflight(spec)
+                        if inspect.isawaitable(result):
+                            await result
+                    except (StructuredOutputUnsupportedError, ToolCallingUnsupportedError) as error:
+                        preflight_error = error
+                        continue
                 number += 1
                 attempt = _Attempt(spec, circuit, circuit.generation, number)
                 yield attempt
@@ -167,6 +182,8 @@ class ModelRouter:
                 last_error = attempt.error
         if last_error is not None:
             raise last_error
+        if preflight_error is not None:
+            raise preflight_error
         raise CircuitBreakerOpenError(f"All {capability} deployments for {model!r} are open")
 
     @asynccontextmanager

@@ -125,6 +125,14 @@ def test_model_settings_file_is_read_with_process_environment_priority(
     assert build_container("api").model_gateway is None
 
 
+def test_model_cache_strips_legacy_whitespace_before_expanding_home(tmp_path, monkeypatch):
+    from nexa.composition.settings import NexaSettings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RAG_MODEL_CACHE", "  ~/cache  ")
+    assert NexaSettings.from_env().local_embedding_model_dir == str(tmp_path / "cache/BAAI/bge-m3")
+
+
 def test_composition_refuses_remote_deployment_of_selected_local_model(tmp_path):
     from nexa.composition.settings import NexaSettings
 
