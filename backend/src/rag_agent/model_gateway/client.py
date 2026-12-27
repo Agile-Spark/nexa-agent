@@ -46,9 +46,13 @@ class ModelGateway:
             from litellm import Router
 
             try:
+                router_settings = dict(self._config.get("router_settings") or {})
+                # Nexa-only controls are accepted in the shared config but must not
+                # be forwarded to the legacy LiteLLM Router.
+                for key in ("retry_backoff_seconds", "circuit_breaker", "routing_strategy"):
+                    router_settings.pop(key, None)
                 self._litellm_router = Router(
-                    model_list=self._config["model_list"],
-                    **(self._config.get("router_settings") or {}),
+                    model_list=self._config["model_list"], **router_settings
                 )
             except Exception as exc:  # Router 对非法参数抛的异常类型不统一
                 raise ConfigError(f"模型配置无效（litellm.Router 初始化失败）：{exc}") from exc

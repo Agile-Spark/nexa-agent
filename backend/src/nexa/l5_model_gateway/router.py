@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from ..contracts.errors import (
     CircuitBreakerOpenError,
     ModelNotRegisteredError,
-    ModelResponseError,
     ModelUnavailableError,
     StructuredOutputUnsupportedError,
     ToolCallingUnsupportedError,
@@ -177,10 +176,9 @@ class ModelRouter:
                 yield
             except (Exception, asyncio.CancelledError, GeneratorExit) as error:
                 attempt.error = error
-                if isinstance(error, ModelResponseError):
-                    attempt.provider = error.observed_provider or attempt.provider
-                    attempt.model = error.observed_model or attempt.model
-                    attempt.usage = error.observed_usage or attempt.usage
+                attempt.provider = getattr(error, "observed_provider", None) or attempt.provider
+                attempt.model = getattr(error, "observed_model", None) or attempt.model
+                attempt.usage = getattr(error, "observed_usage", None) or attempt.usage
                 if not (attempt.retry_allowed and _retryable(error)):
                     raise
         finally:

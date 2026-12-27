@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -175,6 +176,11 @@ def _validation_input(value: Any) -> Any:
         return _validation_input(value.root)
     if isinstance(value, BaseModel):
         return {key: _validation_input(item) for key, item in dict(value).items()}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _validation_input(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
     if isinstance(value, dict):
         return {key: _validation_input(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -243,8 +249,19 @@ def _validate_hook_response(
 
 
 def _validate_tool_finish(
-    finish: str | None, calls: tuple[ToolCall, ...], *, requested: bool, stream: bool = False
+    finish: str | None,
+    calls: tuple[ToolCall, ...],
+    *,
+    tool_choice: str | Mapping[str, Any] | None,
+    requested: bool,
+    stream: bool = False,
 ) -> None:
+    choice = tool_choice
+    required = choice == "required"
+    if choice == "none" and (calls or finish in _TOOL_FINISH_REASONS):
+        raise ToolArgumentsValidationError("Tool calls are forbidden by tool_choice='none'")
+    if required and not calls:
+        raise ToolArgumentsValidationError("tool_choice requires a tool call")
     if finish in _TOOL_FINISH_REASONS and not calls:
         raise ToolArgumentsValidationError("Tool call finish reason without any tool calls")
     if (calls or requested) and finish not in (None, "stop", *_TOOL_FINISH_REASONS):
@@ -331,10 +348,16 @@ class ModelGateway:
         self, request: ChatRequest, model: type[BaseModel] | None
     ) -> tuple[ChatRequest, AsyncIterator[_Attempt]]:
         request = _prepare_response_format(request, model)
+        validate = getattr(self._provider, "validate_chat_request", None)
+        if validate is not None:
+            validate(request)
         attempts = self._chat_attempts(request)
         if not self._hooks:
             return request, attempts
         required_format = request.response_format is not None
+        response_format = (
+            deepcopy(_field_snapshot(request.response_format)) if required_format else None
+        )
         tools = deepcopy(_field_snapshot(request.tools)) if request.tools else None
         tool_choice = (
             deepcopy(_field_snapshot(request.tool_choice))
@@ -345,6 +368,8 @@ class ModelGateway:
             request = await hook.before_request(request)
         if required_format and request.response_format is None:
             raise ModelRequestError("A model hook removed the required response_format")
+        if required_format and _field_snapshot(request.response_format) != response_format:
+            raise ModelRequestError("A model hook changed the required response format")
         if (tools is not None and _field_snapshot(request.tools) != tools) or (
             tool_choice is not None and _field_snapshot(request.tool_choice) != tool_choice
         ):
@@ -395,11 +420,21 @@ class ModelGateway:
                 attempt.retry_allowed = False
                 finish = response.finish_reason
                 requested = bool(request.tools or request.tool_choice)
-                _validate_tool_finish(finish, response.tool_calls, requested=requested)
+                _validate_tool_finish(
+                    finish,
+                    response.tool_calls,
+                    tool_choice=request.tool_choice,
+                    requested=requested,
+                )
                 response = await self._finalize_response(
                     request, response, response_model, tool_models or {}
                 )
-                _validate_tool_finish(finish, response.tool_calls, requested=requested)
+                _validate_tool_finish(
+                    finish,
+                    response.tool_calls,
+                    tool_choice=request.tool_choice,
+                    requested=requested,
+                )
             if attempt.error is None:
                 return response
         raise AssertionError("Router completed without a model response")
@@ -449,7 +484,9 @@ class ModelGateway:
                     raise ModelResponseError("Model returned an empty stream")
                 calls = tool_calls.calls()
                 requested = bool(request.tools or request.tool_choice)
-                _validate_tool_finish(finish, calls, requested=requested, stream=True)
+                _validate_tool_finish(
+                    finish, calls, tool_choice=request.tool_choice, requested=requested, stream=True
+                )
                 attempt.retry_allowed = False
                 response = await self._finalize_response(
                     request,
@@ -464,7 +501,13 @@ class ModelGateway:
                     response_model,
                     tool_models or {},
                 )
-                _validate_tool_finish(finish, response.tool_calls, requested=requested, stream=True)
+                _validate_tool_finish(
+                    finish,
+                    response.tool_calls,
+                    tool_choice=request.tool_choice,
+                    requested=requested,
+                    stream=True,
+                )
             if attempt.error is not None:
                 continue
             if response.tool_calls:

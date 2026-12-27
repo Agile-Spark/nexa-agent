@@ -70,9 +70,10 @@ def _fallbacks(value: Any) -> dict[str, tuple[str, ...]]:
 
 
 def _router(raw: Any, deployments: tuple[ModelDeploymentSpec, ...]) -> ModelRouterConfig:
-    data = _mapping(raw, "router_settings")
-    circuit = _mapping(data.get("circuit_breaker", {}), "circuit_breaker")
-    strategy = data.get("routing_strategy", "sequential")
+    data = {} if raw is None else _mapping(raw, "router_settings")
+    circuit_raw = data.get("circuit_breaker")
+    circuit = {} if circuit_raw is None else _mapping(circuit_raw, "circuit_breaker")
+    strategy = data.get("routing_strategy") or "sequential"
     if strategy not in get_args(NexaRoutingStrategy):
         if strategy not in (
             *get_args(RoutingStrategyName),
@@ -84,13 +85,24 @@ def _router(raw: Any, deployments: tuple[ModelDeploymentSpec, ...]) -> ModelRout
         strategy = "sequential"
     return ModelRouterConfig(
         deployments=deployments,
-        num_retries=_integer(data.get("num_retries", 0), "num_retries", 0),
-        timeout=_number(data.get("timeout", 60.0), "timeout", positive=True),
+        num_retries=_integer(
+            data.get("num_retries") if data.get("num_retries") is not None else 0, "num_retries", 0
+        ),
+        timeout=_number(
+            data.get("timeout") if data.get("timeout") is not None else 60.0,
+            "timeout",
+            positive=True,
+        ),
         retry_backoff_seconds=_number(
-            data.get("retry_backoff_seconds", 0.0), "retry_backoff_seconds"
+            data.get("retry_backoff_seconds")
+            if data.get("retry_backoff_seconds") is not None
+            else 0.0,
+            "retry_backoff_seconds",
         ),
         routing_strategy=strategy,
-        fallbacks=MappingProxyType(_fallbacks(data.get("fallbacks", []))),
+        fallbacks=MappingProxyType(
+            _fallbacks(data.get("fallbacks") if data.get("fallbacks") is not None else [])
+        ),
         circuit_breaker=CircuitBreakerConfig(
             failure_threshold=_integer(circuit.get("failure_threshold", 5), "failure_threshold", 1),
             recovery_timeout_seconds=_number(
@@ -178,7 +190,19 @@ def load_model_config(path: str | Path, *, env_file: Path | None = None) -> Mode
             ModelDeploymentSpec(deployment, logical, provider, physical, mode, structured, tools)
         )
         params[deployment] = config
-    settings = data.get("router_settings")
+    legacy_settings = data.get("router_settings")
+    nexa_settings = data.get("nexa_router_settings")
+    if legacy_settings is None and nexa_settings is None:
+        settings = None
+    elif nexa_settings is None:
+        settings = legacy_settings
+    elif legacy_settings is None:
+        settings = nexa_settings
+    else:
+        settings = {
+            **_mapping(legacy_settings, "router_settings"),
+            **_mapping(nexa_settings, "nexa_router_settings"),
+        }
     router = _router({} if settings is None else settings, tuple(deployments))
     _export_referenced_env(params, env_file)
     return ModelRuntimeConfig(router, params)

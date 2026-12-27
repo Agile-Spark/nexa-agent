@@ -63,7 +63,9 @@ class NexaSettings:
 
         model_dir = model_setting("RAG_EMBEDDING_MODEL_DIR") or model_setting("RAG_MODEL_DIR")
         if not model_dir and (cache := model_setting("RAG_MODEL_CACHE")):
-            model_dir = str(Path(cache) / "BAAI" / "bge-m3")
+            model_dir = str(Path(cache).expanduser() / "BAAI" / "bge-m3")
+        if model_dir:
+            model_dir = str(Path(model_dir).expanduser())
         model_config = (model_setting("RAG_MODEL_CONFIG") or "").strip()
         return cls(
             environment=os.getenv("NEXA_ENV", "dev"),
@@ -77,7 +79,9 @@ class NexaSettings:
             local_embedding_device=(model_setting("RAG_EMBED_DEVICE") or "").strip().lower()
             or "auto",
             local_embedding_dim=int(model_setting("RAG_EMBEDDING_DIM") or "1024"),
-            local_embedding_batch_size=int(model_setting("RAG_EMBED_BATCH_SIZE") or "8"),
+            local_embedding_batch_size=int(
+                (model_setting("RAG_EMBED_BATCH_SIZE") or "").strip() or "8"
+            ),
             run_lease_ttl_seconds=float(os.getenv("NEXA_RUN_LEASE_TTL_SECONDS", "30")),
             lease_sweeper_interval_seconds=float(
                 os.getenv("NEXA_LEASE_SWEEPER_INTERVAL_SECONDS", "15")

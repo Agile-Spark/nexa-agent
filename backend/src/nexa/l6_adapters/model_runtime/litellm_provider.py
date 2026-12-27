@@ -146,8 +146,23 @@ def _response_metadata(
         raise
 
 
+def _attach_stream_observation(
+    error: BaseException, *, provider: str, model: str, usage: Usage | None
+):
+    for name, value in (
+        ("observed_provider", provider),
+        ("observed_model", model),
+        ("observed_usage", usage),
+    ):
+        if value is not None:
+            with suppress(Exception):
+                setattr(error, name, value)
+
+
 def _chat_response(raw: Any, *, provider: str, model: str, usage: Usage) -> ChatResponse:
     choices = _items(_get(raw, "choices"), "choices")
+    if len(choices) > 1:
+        raise ModelResponseError("Multiple chat candidates are not supported")
     message = _get(choices[0], "message") if choices else None
     if message is None:
         raise ModelResponseError("Missing chat response message")
@@ -171,6 +186,8 @@ def _stream_chunk(
     raw: Any, *, provider: str, model: str | None, usage: Usage | None
 ) -> ChatStreamChunk:
     choices = _items(_get(raw, "choices"), "choices")
+    if any(_get(item, "index", 0) != 0 for item in choices):
+        raise ModelResponseError("Multiple chat candidates are not supported")
     choice = choices[0] if choices else None
     delta = _get(choice, "delta")
     finish = _optional_text(_get(choice, "finish_reason"), "finish_reason")
@@ -235,16 +252,29 @@ def _validate_native_chat_params(params: dict[str, Any]) -> None:
             raise ToolCallingUnsupportedError(
                 "Bedrock strict tools cannot guarantee a single native request"
             )
+    if "response_format" in params and not litellm.supports_response_schema(
+        model, custom_llm_provider=provider
+    ):
+        raise StructuredOutputUnsupportedError(
+            "LiteLLM route cannot guarantee native structured output"
+        )
     if native_tools:
         # Ollama generate emulates tools in the prompt. Ollama chat sends tools
         # natively but its transformation drops tool_choice.
         if provider == "ollama" or (provider == "ollama_chat" and "tool_choice" in native_tools):
             raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
+        choice = params.get("tool_choice")
+        if choice in ("required", "none") and provider not in {"openai", "azure"}:
+            raise ToolCallingUnsupportedError(
+                "LiteLLM route cannot guarantee requested tool choice"
+            )
         supported = litellm.get_supported_openai_params(
             model, custom_llm_provider=provider, base_model=params.get("base_model")
         )
         if not native_tools.issubset(supported or ()):
             raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
+    if params.get("n", 1) != 1:
+        raise ModelRequestError("Multiple chat candidates are not supported")
 
 
 class LiteLLMModelProvider:
@@ -316,6 +346,10 @@ class LiteLLMModelProvider:
             params["stream_options"] = {"include_usage": True}
         return params
 
+    def validate_chat_request(self, request: ChatRequest) -> None:
+        target = self._target(request.model, "chat", None)
+        _validate_native_chat_params(self._chat_params(target, request, stream=False))
+
     async def acomplete(
         self, request: ChatRequest, *, deployment: str | None = None
     ) -> ChatResponse:
@@ -340,14 +374,26 @@ class LiteLLMModelProvider:
                 raise ModelResponseError("Provider did not return an async stream")
             close = getattr(stream, "aclose", None)
             sdk_stream = stream if isinstance(stream, CustomStreamWrapper) else None
+            observed_usage = None
+            observed_model = target.provider_model
             try:
                 async for chunk in stream:
                     with _response_metadata(chunk, target, stream=sdk_stream) as (model, usage):
+                        if usage is not None:
+                            observed_usage = usage
+                        if model is not None:
+                            observed_model = model
                         decoded = _stream_chunk(
                             chunk, provider=target.provider, model=model, usage=usage
                         )
                     yield decoded
-            except BaseException:
+            except BaseException as error:
+                if observed_usage is None and sdk_stream is not None:
+                    with suppress(ModelResponseError):
+                        observed_usage = _usage(sdk_stream.final_usage())
+                _attach_stream_observation(
+                    error, provider=target.provider, model=observed_model, usage=observed_usage
+                )
                 if close is not None:
                     with suppress(Exception):
                         await close()
