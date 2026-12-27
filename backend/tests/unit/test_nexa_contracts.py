@@ -773,6 +773,7 @@ def test_protocol_ports_and_scenario_signatures():
                         parameter_name, inspect.Parameter.empty
                     )
                     assert parameter.default == expected_default
+                    assert type(parameter.default) is type(expected_default)
                 assert get_type_hints(method) == protocol_annotations[protocol][method_name]
                 assert inspect.iscoroutinefunction(method) is True
     assert getattr(Scenario, "_is_protocol", False)
@@ -782,12 +783,11 @@ def test_protocol_ports_and_scenario_signatures():
         for name, value in Scenario.__dict__.items()
         if not name.startswith("_") and callable(value)
     } == {"advance"}
-    assert list(inspect.signature(Scenario.advance).parameters) == [
-        "self",
-        "ctx",
-        "checkpoint_id",
-        "signal",
-    ]
+    advance_parameters = inspect.signature(Scenario.advance).parameters
+    assert list(advance_parameters) == ["self", "ctx", "checkpoint_id", "signal"]
+    for parameter in advance_parameters.values():
+        assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert parameter.default is inspect.Parameter.empty
     assert get_type_hints(Scenario.advance) == {
         "ctx": ScenarioRunContext,
         "checkpoint_id": str | None,

@@ -3,8 +3,10 @@ import os
 import shutil
 import subprocess
 import sys
+from importlib.util import resolve_name
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).parents[3]
@@ -39,18 +41,15 @@ def _assert_import_linter(sandbox: Path, succeeds: bool):
     assert (result.returncode == 0) is succeeds, result.stdout + result.stderr
 
 
-def _entrypoint_imports(path: Path) -> list[str]:
-    package = "entrypoints"
+def _entrypoint_imports(path: Path, package: str) -> list[str]:
     unexpected = []
     for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
-            if node.level:
+            if node.level > 0:
                 try:
-                    from importlib.util import resolve_name
-
                     base = resolve_name("." * node.level + base, package)
                 except ImportError:
                     base = "<invalid-relative-import>"
@@ -70,13 +69,66 @@ def _entrypoint_imports(path: Path) -> list[str]:
     return unexpected
 
 
-def test_entrypoints_only_import_stdlib_or_composition(tmp_path):
-    for path in (BACKEND / "src" / "entrypoints").glob("*.py"):
-        assert _entrypoint_imports(path) == [], path
+def _entrypoint_violations(entrypoints: Path) -> dict[Path, list[str]]:
+    violations = {}
+    for path in sorted(entrypoints.rglob("*.py")):
+        relative = path.relative_to(entrypoints)
+        package = ".".join(("entrypoints", *relative.parent.parts))
+        unexpected = _entrypoint_imports(path, package)
+        if unexpected:
+            violations[relative] = unexpected
+    return violations
 
+
+def test_entrypoints_only_import_stdlib_or_composition():
+    assert _entrypoint_violations(BACKEND / "src" / "entrypoints") == {}
+
+
+def test_entrypoint_whitelist_checks_subpackages(tmp_path):
     sandbox = _sandbox(tmp_path / "entrypoint_probe")
-    probe = _probe(sandbox, "entrypoints/_probe.py", "from nexa.contracts import run\n")
-    assert _entrypoint_imports(probe) == ["nexa.contracts.run"]
+    _probe(sandbox, "entrypoints/helpers/__init__.py", "from .. import cli\n")
+    probe = _probe(sandbox, "entrypoints/helpers/probe.py", "from . import sibling\n")
+    _probe(sandbox, "entrypoints/helpers/sibling.py", "")
+    entrypoints = sandbox / "src" / "entrypoints"
+    assert _entrypoint_violations(entrypoints) == {}
+
+    probe.write_text(
+        "from yaml import safe_load\n"
+        "from nexa import composition, contracts\n"
+        "from ...nexa import composition\n"
+    )
+    assert _entrypoint_violations(entrypoints) == {
+        Path("helpers/probe.py"): [
+            "yaml.safe_load",
+            "nexa.contracts",
+            "<invalid-relative-import>.composition",
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("import_statement", "allowed"),
+    [
+        ("import nexa.l4_capabilities.knowledge", True),
+        ("from nexa.l4_capabilities import knowledge", True),
+        ("from nexa.l4_capabilities.knowledge import index", True),
+        ("from nexa.l4_capabilities.knowledge.index import VALUE", True),
+        ("import nexa.l4_capabilities", False),
+        ("from nexa.l4_capabilities import catalog", False),
+        ("import nexa.l4_capabilities.catalog", False),
+        ("from nexa.l4_capabilities import tools", False),
+        ("import nexa.l4_capabilities.tools", False),
+        ("import nexa.l4_capabilities.biz.queries", False),
+        ("import nexa.l4_capabilities.biz.commands", False),
+        ("from nexa.contracts.ports import connector_write", False),
+    ],
+)
+def test_l2_direct_l4_imports_are_limited_to_knowledge(tmp_path, import_statement, allowed):
+    sandbox = _sandbox(tmp_path / "l2_probe")
+    _probe(sandbox, "nexa/l4_capabilities/catalog.py", "")
+    _probe(sandbox, "nexa/l4_capabilities/knowledge/index.py", "VALUE = True\n")
+    _probe(sandbox, "nexa/l2_application/_probe.py", f"{import_statement}\n")
+    _assert_import_linter(sandbox, allowed)
 
 
 def test_architecture_negative_probes_are_isolated_and_executable(tmp_path):
@@ -111,25 +163,15 @@ def test_architecture_negative_probes_are_isolated_and_executable(tmp_path):
             "import yaml\n",
             True,
         ),
-        (
-            "l2_tools",
-            "nexa/l2_application/_probe.py",
-            "from nexa.l4_capabilities import tools\n",
-            False,
-        ),
-        (
-            "l2_knowledge",
-            "nexa/l2_application/_probe.py",
-            "from nexa.l4_capabilities import knowledge\n",
-            True,
-        ),
     ]
     for name, relative, source, expected in probes:
         isolated = _sandbox(tmp_path / name)
-        target = _probe(isolated, relative, source)
+        _probe(isolated, relative, source)
         _assert_import_linter(isolated, expected)
         if name == "entrypoint_yaml":
-            assert _entrypoint_imports(target) == ["yaml"]
+            assert _entrypoint_violations(isolated / "src" / "entrypoints") == {
+                Path("_probe.py"): ["yaml"]
+            }
 
     for layer in (
         "contracts",
