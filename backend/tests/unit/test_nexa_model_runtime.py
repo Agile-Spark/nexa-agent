@@ -341,6 +341,23 @@ async def test_stream_closes_on_malformed_chunk_cancellation_and_provider_error(
     ]
 
 
+@pytest.mark.parametrize("indices", [(0, 1), (0, 0), (1,), (-1,), (True,), ([],), ({},)])
+async def test_stream_rejects_multiple_candidates_and_invalid_choice_indices(
+    config_path, monkeypatch, indices
+):
+    stream = Stream(
+        {"choices": [{"index": index, "delta": {"content": "candidate"}} for index in indices]}
+    )
+    completion = AsyncMock(return_value=stream)
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    provider = LiteLLMModelProvider(load_model_config(config_path))
+
+    with pytest.raises(ModelResponseError):
+        await anext(provider.astream(ChatRequest("chat", ())))
+    assert stream.closed == 1
+    completion.assert_awaited_once()
+
+
 def test_yaml_config_loading_and_validation(tmp_path, monkeypatch):
     path = tmp_path / "models.yaml"
     path.write_text(
@@ -675,6 +692,36 @@ async def test_ollama_routes_that_drop_native_tool_params_never_reach_http(
         else:
             await client.acomplete(request)
     send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("choice_groups", [((0, 1),), ((0,), (1,)), (([],),), (({},),)])
+async def test_openai_stream_rejects_invalid_candidates(config_path, monkeypatch, choice_groups):
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        payloads = [
+            {
+                "id": "test-completion",
+                "object": "chat.completion.chunk",
+                "model": "actual-snapshot",
+                "created": 1,
+                "choices": [{"index": i, "delta": {"content": "candidate"}} for i in indices],
+            }
+            for indices in choice_groups
+        ]
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(payload)}\n\n" for payload in payloads)
+            + "data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    provider = LiteLLMModelProvider(load_model_config(config_path))
+    request = ChatRequest("chat", ({"role": "user", "content": "hello"},))
+
+    with pytest.raises(ModelResponseError):
+        _ = [chunk async for chunk in provider.astream(request)]
 
 
 @pytest.mark.parametrize(

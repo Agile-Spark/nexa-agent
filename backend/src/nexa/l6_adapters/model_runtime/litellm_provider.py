@@ -190,12 +190,12 @@ def _stream_chunk(
     raw: Any, *, provider: str, model: str | None, usage: Usage | None
 ) -> ChatStreamChunk:
     choices = _items(_get(raw, "choices"), "choices")
-    indices = [_get(item, "index", 0) for item in choices]
-    if len(indices) != len(set(indices)) or any(
-        type(index) is not int or index < 0 for index in indices
-    ):
+    if len(choices) > 1:
         raise ModelResponseError("Multiple chat candidates are not supported")
     choice = choices[0] if choices else None
+    index = _get(choice, "index", 0)
+    if type(index) is not int or index != 0:
+        raise ModelResponseError("Invalid chat stream choice index")
     delta = _get(choice, "delta")
     finish = _optional_text(_get(choice, "finish_reason"), "finish_reason")
     if choice is not None and delta is None and finish is None:

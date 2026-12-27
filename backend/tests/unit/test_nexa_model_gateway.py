@@ -705,6 +705,37 @@ async def test_outbound_hooks_revalidate_excluded_aliased_nested_field(stream, c
         assert ledger.records[0][-1] == "success"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("pair", [(2, "new"), (True, "new"), (2, 3), (2,), (2, "new", "extra")])
+async def test_outbound_hook_strictly_revalidates_heterogeneous_tuple(stream, pair):
+    class Result(BaseModel):
+        pair: tuple[int, str]
+        tags: tuple[str, ...]
+
+    class Hook(NoopModelHook):
+        async def after_response(self, request, response):
+            assert response.parsed == Result(pair=(1, "old"), tags=())
+            return replace(response, parsed=Result.model_construct(pair=pair, tags=("tag",)))
+
+    content = '{"pair":[1,"old"],"tags":[]}'
+    provider = Provider([ChatStreamChunk(text_delta=content)] if stream else ChatResponse(content))
+    ledger = Ledger()
+    client = gateway(provider, hooks=(Hook(),), ledger=ledger)
+
+    async def invoke():
+        if stream:
+            return (await collect(client.astream(REQUEST, response_model=Result)))[-1]
+        return await client.acomplete(REQUEST, response_model=Result)
+
+    if pair == (2, "new"):
+        assert (await invoke()).parsed == Result(pair=pair, tags=("tag",))
+        assert [record[-1] for record in ledger.records] == ["success"]
+    else:
+        with pytest.raises(StructuredOutputValidationError, match="model hook"):
+            await invoke()
+        assert [record[-1] for record in ledger.records] == ["error"]
+
+
 async def test_generated_strict_schema_rejects_open_objects_before_calling_provider():
     class AllowsExtra(BaseModel):
         model_config = ConfigDict(extra="allow")
@@ -794,3 +825,51 @@ async def test_nonretryable_half_open_failure_restarts_cooldown_but_cancellation
         await client.acomplete(REQUEST)
     assert (await client.acomplete(REQUEST)).content == "recovered"
     assert len(provider.calls) == 4
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "error_type",
+    [StructuredOutputUnsupportedError, ToolCallingUnsupportedError, asyncio.CancelledError],
+)
+async def test_failed_half_open_preflight_leaves_probe_available(stream, error_type):
+    class PreflightProvider(Provider):
+        async def validate_chat_request(self, request, *, deployment):
+            if request.tools or request.response_format is not None:
+                raise error_type("preflight failed")
+
+    now = 0
+    failure = ModelUnavailableError("open")
+    provider = PreflightProvider(
+        *(
+            [[failure], [ChatStreamChunk(text_delta="recovered")]]
+            if stream
+            else [failure, ChatResponse("recovered")]
+        )
+    )
+    ledger = Ledger()
+    client = gateway(
+        provider, ledger=ledger, clock=lambda: now, circuit_breaker=CircuitBreakerConfig(1, 5)
+    )
+
+    async def invoke(request, **kwargs):
+        if stream:
+            return "".join(
+                event.text_delta or "" for event in await collect(client.astream(request, **kwargs))
+            )
+        return (await client.acomplete(request, **kwargs)).content
+
+    with pytest.raises(ModelUnavailableError, match="open"):
+        await invoke(REQUEST)
+    now = 5
+    with pytest.raises(error_type, match="preflight failed"):
+        if error_type is StructuredOutputUnsupportedError:
+            await invoke(REQUEST, response_model=Payload)
+        else:
+            await invoke(replace(REQUEST, tools=TOOLS))
+    assert len(provider.calls) == 1
+    assert [record[-1] for record in ledger.records] == ["error"]
+
+    assert await invoke(REQUEST) == "recovered"
+    assert len(provider.calls) == 2
+    assert [record[-1] for record in ledger.records] == ["error", "success"]

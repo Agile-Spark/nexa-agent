@@ -16,7 +16,17 @@ def translate_provider_error(error: BaseException) -> BaseException:
     if isinstance(error, (ModelGatewayError, CancelledError, GeneratorExit)):
         return error
     if isinstance(error, MidStreamFallbackError) and error.original_exception is not None:
-        translated = translate_provider_error(error.original_exception)
+        original = error.original_exception
+        cause = original.__context__
+        # LiteLLM hashes choice indices while decoding a chunk and maps the
+        # resulting TypeError to a connection error before yielding the chunk.
+        if (
+            isinstance(original, openai.APIConnectionError)
+            and isinstance(cause, TypeError)
+            and str(cause).startswith("unhashable type:")
+        ):
+            return ModelResponseError("Invalid provider stream payload")
+        translated = translate_provider_error(original)
         if isinstance(translated, ModelGatewayError):
             return translated
     status = getattr(error, "status_code", None)

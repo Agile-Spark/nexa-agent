@@ -166,16 +166,24 @@ class ModelRouter:
                         break
                 else:
                     break
+                generation = circuit.generation
                 if preflight is not None:
                     try:
                         result = preflight(spec)
                         if inspect.isawaitable(result):
                             await result
-                    except (StructuredOutputUnsupportedError, ToolCallingUnsupportedError) as error:
-                        preflight_error = error
-                        continue
+                    except BaseException as error:
+                        # A rejected preflight did not probe the provider.
+                        if generation == circuit.generation:
+                            circuit.probing = False
+                        if isinstance(
+                            error, (StructuredOutputUnsupportedError, ToolCallingUnsupportedError)
+                        ):
+                            preflight_error = error
+                            continue
+                        raise
                 number += 1
-                attempt = _Attempt(spec, circuit, circuit.generation, number)
+                attempt = _Attempt(spec, circuit, generation, number)
                 yield attempt
                 if attempt.error is None:
                     return

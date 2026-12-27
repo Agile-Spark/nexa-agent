@@ -244,6 +244,10 @@ def _strict_revalidate(value: Any, annotation: Any) -> None:
     if origin in (set, frozenset, list, tuple):
         if not isinstance(value, origin):
             raise TypeError("strict collection validation failed")
+        if origin is tuple and args and args[-1] is not Ellipsis:
+            for item, item_type in zip(value, args, strict=True):
+                _strict_revalidate(item, item_type)
+            return
         item_type = args[0] if args else Any
         for item in value:
             _strict_revalidate(item, item_type)
