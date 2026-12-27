@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
+from hashlib import sha256
+import json
 from typing import Any, Literal, Protocol
 
 from .security import SecurityContext
@@ -22,7 +24,60 @@ class RunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-TERMINAL_RUN_STATUSES = frozenset({RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED})
+TERMINAL_RUN_STATUSES = frozenset(
+    {
+        RunStatus.SUCCEEDED,
+        RunStatus.FAILED,
+        RunStatus.CANCELLED,
+        RunStatus.MANUAL_REVIEW,
+        RunStatus.BLOCKED_VERSION,
+    }
+)
+
+
+def canonical_digest(payload: Mapping[str, Any]) -> str:
+    return sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioManifest:
+    state_codec_version: str
+    policy_version: str
+    model_route_version: str
+    prompt_versions: Mapping[str, str] = field(default_factory=dict)
+    tool_versions: Mapping[str, str] = field(default_factory=dict)
+    index_versions: Mapping[str, str] = field(default_factory=dict)
+
+    def document(self, scene_id: str, scene_version: str) -> dict[str, Any]:
+        return {
+            "scene_id": scene_id,
+            "scene_version": scene_version,
+            "state_codec_version": self.state_codec_version,
+            "policy_version": self.policy_version,
+            "model_route_version": self.model_route_version,
+            "prompt_versions": dict(self.prompt_versions),
+            "tool_versions": dict(self.tool_versions),
+            "index_versions": dict(self.index_versions),
+        }
+
+    def references(self, scene_id: str, scene_version: str) -> tuple[tuple[str, str, str], ...]:
+        refs = [
+            ("scene", scene_id, scene_version),
+            ("state_codec", scene_id, self.state_codec_version),
+            ("policy", scene_id, self.policy_version),
+            ("model_route", scene_id, self.model_route_version),
+        ]
+        for kind, versions in (
+            ("prompt", self.prompt_versions),
+            ("tool", self.tool_versions),
+            ("index", self.index_versions),
+        ):
+            refs.extend((kind, key, version) for key, version in sorted(versions.items()))
+        if any(not part.strip() for ref in refs for part in ref):
+            raise ValueError("snapshot references require non-empty keys and versions")
+        return tuple(refs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +94,20 @@ class RunSnapshot:
     model_route_version: str = "v1"
     index_versions: Mapping[str, str] = field(default_factory=dict)
     manifest_digest: str = ""
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    input_payload: Mapping[str, Any] = field(default_factory=dict)
+    request_digest: str = ""
+    snapshot_refs: tuple[tuple[str, str, str], ...] = ()
+
+    def manifest(self) -> ScenarioManifest:
+        return ScenarioManifest(
+            self.state_codec_version,
+            self.policy_version,
+            self.model_route_version,
+            self.prompt_versions,
+            self.tool_versions,
+            self.index_versions,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +137,8 @@ class RunRecord:
     fencing_token: int = 0
     idempotency_key: str | None = None
     result_payload: Mapping[str, Any] | None = None
+    mode: Literal["live", "resume", "offline_replay"] = "live"
+    cancel_requested: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -105,6 +175,19 @@ class CandidateEvent:
     causality_id: str | None = None
 
 
+class CheckpointBatchPort(Protocol):
+    @property
+    def latest_checkpoint_id(self) -> str | None: ...
+
+
+class ScenarioCheckpointPort(Protocol):
+    async def stage_checkpoint(
+        self,
+        thread_id: str,
+        parent_checkpoint_id: str | None,
+    ) -> CheckpointBatchPort: ...
+
+
 @dataclass(frozen=True, slots=True)
 class TransitionCommand:
     tenant_id: str
@@ -113,7 +196,7 @@ class TransitionCommand:
     lease_owner: str
     fencing_token: int
     next_status: RunStatus
-    checkpoint_batch: Any | None = None
+    checkpoint_batch: CheckpointBatchPort | None = None
     checkpoint_id: str | None = None
     approval_draft: ApprovalDraft | None = None
     consumed_signal_ids: tuple[str, ...] = ()
@@ -196,14 +279,9 @@ class EventCursor:
     @classmethod
     def parse(cls, raw: str) -> EventCursor:
         parts = raw.rsplit(":", 1)
-        if len(parts) != 2 or not parts[0]:
+        if len(parts) != 2 or not parts[0] or not parts[1].isascii() or not parts[1].isdecimal():
             raise ValueError("invalid event cursor")
-        try:
-            seq = int(parts[1])
-        except ValueError as exc:
-            raise ValueError("invalid event cursor") from exc
-        if seq < 0:
-            raise ValueError("invalid event cursor")
+        seq = int(parts[1])
         return cls(parts[0], seq)
 
 
@@ -218,6 +296,7 @@ class ApprovalDraft:
     arguments: Mapping[str, Any]
     reason: str | None = None
     expires_at: datetime | None = None
+    interrupt_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,9 +327,9 @@ class ScenarioOutcome:
         "failed",
         "blocked_version",
     ]
-    checkpoint_batch: Any | None = None
+    checkpoint_batch: CheckpointBatchPort | None = None
     checkpoint_id: str | None = None
-    candidate_events: tuple[Mapping[str, Any], ...] = ()
+    candidate_events: tuple[CandidateEvent | Mapping[str, Any], ...] = ()
     approval_draft: ApprovalDraft | None = None
     result_payload: Mapping[str, Any] | None = None
     error_code: str | None = None
@@ -259,6 +338,7 @@ class ScenarioOutcome:
 class Scenario(Protocol):
     scene_id: str
     scene_version: str
+    manifest: ScenarioManifest
 
     async def advance(
         self, ctx: ScenarioRunContext, checkpoint_id: str | None, signal: ResumeSignal | None

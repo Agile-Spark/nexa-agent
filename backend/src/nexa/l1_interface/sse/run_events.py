@@ -1,85 +1,185 @@
-# ruff: noqa: E501,B008,I001,F401
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+import logging
+from collections.abc import AsyncGenerator
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.types import Receive, Scope, Send
 
 from api.admin.deps import require_runs_read
-from nexa.contracts.errors import InvalidCursorError
-from nexa.contracts.run import EventCursor, TERMINAL_RUN_STATUSES
+from nexa.contracts.errors import ControlStoreUnavailableError
+from nexa.contracts.ports.runstore import EventStreamPort, RunReaderPort
+from nexa.contracts.run import (
+    TERMINAL_RUN_STATUSES,
+    EventCursor,
+    EventNotification,
+    RunEvent,
+    RunRecord,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_PAGE_SIZE = 100
 
 
-def _container(request):
-    c = getattr(request.app.state, "nexa_container", None)
-    stream = getattr(c, "event_stream", None) if c else None
-    store = getattr(c, "run_store", None) if c else None
-    return store, stream
-
-
-def _parse_cursor(run_id, header, query):
-    if header and query and header != query:
+def _parse_cursor(run_id: str, header: str | None, query: str | None) -> int:
+    if header is not None and query is not None and header != query:
         raise HTTPException(400, "游标不一致")
-    raw = header or query
-    if not raw:
+    raw = header if header is not None else query
+    if raw is None:
         return 0
     try:
         cursor = EventCursor.parse(raw)
     except ValueError as exc:
         raise HTTPException(400, "非法游标") from exc
-    if cursor.run_id != run_id:
+    if cursor.run_id != run_id or cursor.seq > 2_147_483_647:
         raise HTTPException(400, "非法游标")
     return cursor.seq
 
 
-def _frame(event):
-    return f"id: {event.run_id}:{event.seq}\nevent: {event.event_type}\ndata: {json.dumps(event.payload, ensure_ascii=False)}\n\n"
+def _frame(event: RunEvent) -> bytes:
+    payload = json.dumps(event.payload, ensure_ascii=False)
+    return (
+        f"id: {event.run_id}:{event.seq}\nevent: {event.event_type}\ndata: {payload}\n\n".encode()
+    )
 
 
-@router.get("/runs/{run_id}/events")
+class RunEventResponse(Response):
+    media_type = "text/event-stream"
+
+    def __init__(
+        self,
+        run: RunRecord,
+        cursor: int,
+        reader: RunReaderPort,
+        stream: EventStreamPort,
+        *,
+        poll_interval: float,
+        heartbeat_interval: float,
+    ) -> None:
+        super().__init__(headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        del self.headers["content-length"]
+        self.run, self.cursor, self.reader, self.stream = run, cursor, reader, stream
+        self.poll_interval, self.heartbeat_interval = poll_interval, heartbeat_interval
+
+    async def _page(self, sent: int) -> tuple[tuple[RunEvent, ...], bool]:
+        tenant_id, run_id = self.run.tenant_id, self.run.run_id
+        current = await self.reader.get_run(tenant_id, run_id)
+        terminal = current is None or current.status in TERMINAL_RUN_STATUSES
+        events = await self.stream.list_events_after(
+            tenant_id,
+            run_id,
+            sent,
+            limit=_PAGE_SIZE,
+            through_seq=current.last_seq if current is not None and terminal else None,
+        )
+        return events, terminal
+
+    async def _send(self, scope: Scope, receive: Receive, send: Send) -> None:
+        started = False
+        try:
+            async with self.stream.listen_run_events(
+                self.run.tenant_id, self.run.run_id
+            ) as notifications:
+                sent = self.cursor
+                events, terminal = await self._page(sent)
+                await send(
+                    {"type": "http.response.start", "status": 200, "headers": self.raw_headers}
+                )
+                started = True
+                await self._stream(send, sent, events, terminal, notifications)
+        except ControlStoreUnavailableError as exc:
+            if not started:
+                await JSONResponse({"detail": str(exc)}, status_code=503)(scope, receive, send)
+                return
+            logger.warning("Run event stream interrupted", exc_info=True)
+        if started:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _stream(
+        self,
+        send: Send,
+        sent: int,
+        events: tuple[RunEvent, ...],
+        terminal: bool,
+        notifications: AsyncGenerator[EventNotification, None],
+    ) -> None:
+        async def receive_notification():
+            return await anext(notifications)
+
+        loop = asyncio.get_running_loop()
+        heartbeat_at = loop.time() + self.heartbeat_interval
+        notify = asyncio.create_task(receive_notification())
+        try:
+            while True:
+                for event in events:
+                    await send(
+                        {"type": "http.response.body", "body": _frame(event), "more_body": True}
+                    )
+                    sent = event.seq
+                if len(events) < _PAGE_SIZE:
+                    if terminal:
+                        return
+                    timeout = max(0.0, min(self.poll_interval, heartbeat_at - loop.time()))
+                    done, _ = await asyncio.wait((notify,), timeout=timeout)
+                    if done:
+                        notify.result()
+                        notify = asyncio.create_task(receive_notification())
+                    if loop.time() >= heartbeat_at:
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": b": heartbeat\n\n",
+                                "more_body": True,
+                            }
+                        )
+                        heartbeat_at = loop.time() + self.heartbeat_interval
+                events, terminal = await self._page(sent)
+        finally:
+            notify.cancel()
+            await asyncio.gather(notify, return_exceptions=True)
+            await notifications.aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def disconnect():
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        writer = asyncio.create_task(self._send(scope, receive, send))
+        reader = asyncio.create_task(disconnect())
+        try:
+            done, _ = await asyncio.wait((writer, reader), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except OSError:
+            return
+        finally:
+            for task in (writer, reader):
+                task.cancel()
+            await asyncio.gather(writer, reader, return_exceptions=True)
+
+
+@router.get("/runs/{run_id}/events", response_class=RunEventResponse)
 async def run_events(
     run_id: str,
     request: Request,
-    _auth=Depends(require_runs_read),
+    run: Annotated[RunRecord, Depends(require_runs_read)],
     last_event_id: str | None = Query(default=None),
     last_event_header: str | None = Header(default=None, alias="Last-Event-ID"),
 ):
-    store, stream = _container(request)
-    if store is None or stream is None:
-        raise HTTPException(503, "运行服务尚未初始化")
-    run = await store.get_run(request.state.security_context.tenant_id, run_id)
-    if run is None:
-        raise HTTPException(404, "run not found")
     cursor = _parse_cursor(run_id, last_event_header, last_event_id)
-
-    async def body():
-        sent = cursor
-        try:
-            while True:
-                events = await stream.list_events_after(
-                    request.state.security_context.tenant_id, run_id, sent, visibility="client"
-                )
-                for event in events:
-                    if event.seq <= sent:
-                        continue
-                    sent = event.seq
-                    yield _frame(event)
-                current = await store.get_run(request.state.security_context.tenant_id, run_id)
-                if current and current.status in TERMINAL_RUN_STATUSES:
-                    break
-                if await request.is_disconnected():
-                    break
-                await asyncio.sleep(1.0)
-        except asyncio.CancelledError:
-            return
-
-    return StreamingResponse(
-        body(),
-        media_type="text/event-stream; charset=utf-8",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    stream = getattr(request.app.state, "run_event_stream", None)
+    if stream is None:
+        raise HTTPException(503, "运行服务尚未初始化")
+    return RunEventResponse(
+        run,
+        cursor,
+        request.app.state.run_service,
+        stream,
+        poll_interval=request.app.state.run_sse_poll,
+        heartbeat_interval=request.app.state.run_sse_heartbeat,
     )

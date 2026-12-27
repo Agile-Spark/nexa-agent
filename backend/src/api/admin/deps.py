@@ -24,6 +24,7 @@ from api.admin.security import (
     require_trusted_origin,
 )
 from nexa.contracts.errors import ControlStoreUnavailableError
+from nexa.contracts.run import RunRecord
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, ConfigError, Settings
@@ -255,17 +256,25 @@ async def require_runs_write(request: Request) -> None:
         raise HTTPException(403, "没有权限执行该操作。")
 
 
-async def require_runs_read(request: Request) -> None:
+async def require_runs_read(request: Request, run_id: str) -> RunRecord:
     await load_principal(request, csrf=False)
     request.state.authenticated_business_request = True
+    ctx = request.state.security_context
+    service = getattr(request.app.state, "run_service", None)
+    if service is None:
+        raise HTTPException(503, "运行服务尚未初始化")
     try:
+        run = await service.get_run(ctx.tenant_id, run_id)
+        if run is None:
+            raise HTTPException(404, "run not found")
         allowed = await auth_service(request).authorize(
-            request.state.security_context,
+            ctx,
             "runs:read",
-            "api:runs",
-            {"target_tenant_id": request.state.security_context.tenant_id},
+            f"run:{run_id}",
+            {"target_tenant_id": ctx.tenant_id, "owner_id": run.principal_id},
         )
     except ControlStoreUnavailableError as exc:
-        raise HTTPException(503, "认证服务暂不可用。") from exc
+        raise HTTPException(503, "运行服务暂不可用。") from exc
     if not allowed:
         raise HTTPException(403, "没有权限执行该操作。")
+    return run

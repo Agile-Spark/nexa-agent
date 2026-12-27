@@ -12,6 +12,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
@@ -168,9 +169,19 @@ def create_app(
             loaded.database_url, loaded.schema, clock=app.state.clock
         )
         app.state.nexa_container = wire_api(
-            NexaSettings(database_url=loaded.database_url, default_tenant_id="default")
+            replace(
+                NexaSettings.from_env(),
+                database_url=loaded.database_url,
+                default_tenant_id="default",
+            )
         )
+        container = app.state.nexa_container
+        app.state.run_service = container.run_service
+        app.state.run_event_stream = container.event_stream
+        app.state.run_sse_poll = container.settings.sse_poll_interval_seconds
+        app.state.run_sse_heartbeat = container.settings.sse_heartbeat_interval_seconds
         async with AsyncExitStack() as resources:
+            await resources.enter_async_context(container.run_pool)
             vector_store = None
 
             async def close_vector_store() -> None:
@@ -295,15 +306,7 @@ def create_app(
             try:
                 with psycopg.connect(loaded.database_url, connect_timeout=2) as conn:
                     conn.execute("SET LOCAL statement_timeout = '1s'")
-                    try:
-                        require_alembic_head(conn)
-                    except RuntimeError:
-                        # 0004 仅增加运行态未发布事件索引。保留 0003 的健康响应兼容，
-                        # 启动门禁仍由 require_alembic_head 严格校验最新 head。
-                        if conn.execute(
-                            "SELECT version_num FROM control.alembic_version"
-                        ).fetchall() != [("0003",)]:
-                            raise
+                    require_alembic_head(conn)
             except (psycopg.Error, RuntimeError):
                 pass
             else:

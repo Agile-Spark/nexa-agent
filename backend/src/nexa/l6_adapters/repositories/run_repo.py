@@ -1,19 +1,20 @@
-# ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
+# ruff: noqa: E501
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
 from typing import Any
-from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 from psycopg import AsyncConnection
-from psycopg.rows import dict_row
+from psycopg import Error as PostgresError
+from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 from nexa.contracts.errors import (
+    ControlStoreUnavailableError,
     IdempotencyConflictError,
     ResourceNotFoundError,
     StaleLease,
@@ -21,10 +22,13 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.run import (
     ApprovalDecisionCommand,
+    CandidateEvent,
     ChatSessionRecord,
     CreateRunResult,
-    EventNotification,
+    EnqueueResult,
     EnqueueSpec,
+    EventNotification,
+    ResumeSignal,
     RunEvent,
     RunRecord,
     RunSnapshot,
@@ -32,8 +36,10 @@ from nexa.contracts.run import (
     StaleRunCandidate,
     TransitionCommand,
     TransitionResult,
+    canonical_digest,
 )
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
+from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
 
 
 class PostgresRunRepository:
@@ -42,38 +48,65 @@ class PostgresRunRepository:
         database_url: str,
         *,
         saver: DeferredPostgresSaver | None = None,
-        job_queue: Any | None = None,
-        before_commit_hook: Callable[[Any, str], Awaitable[None]] | None = None,
+        job_queue: ProcrastinateJobQueue | None = None,
+        pool: AsyncConnectionPool | None = None,
+        before_commit_hook: Callable[[AsyncConnection[DictRow], str], Awaitable[None]]
+        | None = None,
     ):
         self.database_url = database_url
+        self.pool = pool
         self.saver = saver
         self.job_queue = job_queue
         self.before_commit_hook = before_commit_hook
 
     @asynccontextmanager
-    async def _conn(self):
-        async with await AsyncConnection.connect(self.database_url, row_factory=dict_row) as conn:
-            await conn.execute("SET search_path TO runtime, public")
-            yield conn
+    async def _conn(self) -> AsyncIterator[AsyncConnection[DictRow]]:
+        try:
+            if self.pool is not None:
+                async with self.pool.connection() as conn:
+                    yield conn
+            else:
+                async with await AsyncConnection.connect(
+                    self.database_url, row_factory=dict_row, options="-c search_path=runtime,public"
+                ) as conn:
+                    yield conn
+        except (PostgresError, PoolTimeout, PoolClosed, OSError) as exc:
+            raise ControlStoreUnavailableError("run store unavailable") from exc
 
     @staticmethod
-    def _snapshot_from_row(row: Mapping[str, Any]) -> RunSnapshot:
-        manifest = row.get("manifest_jsonb") or {}
-        return RunSnapshot(
+    async def _snapshot_from_row(
+        conn: AsyncConnection[DictRow], row: Mapping[str, Any]
+    ) -> RunSnapshot:
+        manifest = dict(row["manifest_jsonb"])
+        refs = await (
+            await conn.execute(
+                """SELECT ref_kind, ref_key, ref_version FROM runtime.snapshot_refs
+               WHERE tenant_id=%s AND snapshot_id=%s ORDER BY ref_kind, ref_key, ref_version""",
+                (row["tenant_id"], row["snapshot_id"]),
+            )
+        ).fetchall()
+        input_payload = manifest.pop("input_payload", {})
+        request_digest = manifest.pop("request_digest", "")
+        if canonical_digest(manifest) != row["manifest_digest"]:
+            raise ControlStoreUnavailableError("invalid run manifest digest")
+        snapshot = RunSnapshot(
             snapshot_id=row["snapshot_id"],
             tenant_id=row["tenant_id"],
             run_id=row["run_id"],
-            scene_id=manifest.get("scene_id", ""),
-            scene_version=manifest.get("scene_version", ""),
-            state_codec_version=manifest.get("state_codec_version", "v1"),
-            prompt_versions=manifest.get("prompt_versions", {}),
-            tool_versions=manifest.get("tool_versions", {}),
-            policy_version=manifest.get("policy_version", "v1"),
-            model_route_version=manifest.get("model_route_version", "v1"),
-            index_versions=manifest.get("index_versions", {}),
             manifest_digest=row["manifest_digest"],
             created_at=row["created_at"],
+            input_payload=input_payload,
+            request_digest=request_digest,
+            snapshot_refs=tuple(
+                (ref["ref_kind"], ref["ref_key"], ref["ref_version"]) for ref in refs
+            ),
+            **manifest,
         )
+        if set(snapshot.snapshot_refs) != set(
+            snapshot.manifest().references(snapshot.scene_id, snapshot.scene_version)
+        ):
+            raise ControlStoreUnavailableError("invalid run snapshot references")
+        return snapshot
 
     @staticmethod
     def _run_from_row(row: Mapping[str, Any]) -> RunRecord:
@@ -94,29 +127,14 @@ class PostgresRunRepository:
                     "fencing_token",
                     "idempotency_key",
                     "result_payload",
+                    "mode",
+                    "cancel_requested",
                     "created_at",
                     "updated_at",
                 )
             },
             status=RunStatus(row["status"]),
         )
-
-    async def ensure_session(self, session: ChatSessionRecord) -> ChatSessionRecord:
-        async with self._conn() as conn:
-            await conn.execute(
-                """INSERT INTO runtime.chat_sessions (tenant_id, session_id, principal_id, title)
-                VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,session_id) DO NOTHING""",
-                (session.tenant_id, session.session_id, session.principal_id, session.title),
-            )
-            row = await (
-                await conn.execute(
-                    "SELECT * FROM runtime.chat_sessions WHERE tenant_id=%s AND session_id=%s",
-                    (session.tenant_id, session.session_id),
-                )
-            ).fetchone()
-            if not row or row["principal_id"] != session.principal_id:
-                raise ResourceNotFoundError("session not found")
-            return ChatSessionRecord(**row)
 
     async def get_session(self, tenant_id: str, session_id: str) -> ChatSessionRecord | None:
         async with self._conn() as conn:
@@ -128,108 +146,134 @@ class PostgresRunRepository:
             ).fetchone()
             return ChatSessionRecord(**row) if row else None
 
+    async def _replay_run(
+        self,
+        conn: AsyncConnection[DictRow],
+        tenant_id: str,
+        principal_id: str,
+        key: str | None,
+        request_digest: str,
+    ) -> CreateRunResult | None:
+        old = await (
+            await conn.execute(
+                "SELECT * FROM runtime.runs WHERE tenant_id=%s AND idempotency_key=%s",
+                (tenant_id, key),
+            )
+        ).fetchone()
+        if old is None:
+            return None
+        if old["principal_id"] != principal_id:
+            raise IdempotencyConflictError("idempotency key conflicts")
+        row = await (
+            await conn.execute(
+                "SELECT * FROM runtime.run_snapshots WHERE tenant_id=%s AND snapshot_id=%s",
+                (tenant_id, old["snapshot_id"]),
+            )
+        ).fetchone()
+        if row is None:
+            raise ControlStoreUnavailableError("run snapshot missing")
+        if row["manifest_jsonb"].get("request_digest") != request_digest:
+            raise IdempotencyConflictError("idempotency key conflicts")
+        return CreateRunResult(
+            self._run_from_row(old), await self._snapshot_from_row(conn, row), False
+        )
+
+    async def replay_run(
+        self, tenant_id: str, principal_id: str, key: str, request_digest: str
+    ) -> CreateRunResult | None:
+        async with self._conn() as conn:
+            return await self._replay_run(conn, tenant_id, principal_id, key, request_digest)
+
+    async def _defer(self, conn: AsyncConnection[DictRow], spec: EnqueueSpec) -> EnqueueResult:
+        if self.job_queue is None:
+            raise ControlStoreUnavailableError("run queue unavailable")
+        return await self.job_queue.defer_in_tx(
+            conn,
+            task_name=spec.task_name,
+            payload=dict(spec.payload),
+            queueing_lock=spec.queueing_lock,
+        )
+
     async def create_run_with_snapshot(
         self,
         *,
-        tenant_id: str,
-        principal_id: str,
-        run_id: str,
         snapshot: RunSnapshot,
         session: ChatSessionRecord,
-        input_payload: Mapping[str, Any],
-        idempotency_key: str | None = None,
-        next_job: EnqueueSpec | None = None,
+        create_session: bool,
+        idempotency_key: str | None,
+        next_job: EnqueueSpec,
     ) -> CreateRunResult:
-        async with self._conn() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "INSERT INTO runtime.chat_sessions (tenant_id,session_id,principal_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-                    (tenant_id, session.session_id, principal_id),
-                )
-                if idempotency_key:
-                    old = await (
-                        await conn.execute(
-                            "SELECT * FROM runtime.runs WHERE tenant_id=%s AND idempotency_key=%s",
-                            (tenant_id, idempotency_key),
-                        )
-                    ).fetchone()
-                    if old:
-                        old_snap = await (
-                            await conn.execute(
-                                "SELECT * FROM runtime.run_snapshots WHERE tenant_id=%s AND snapshot_id=%s",
-                                (tenant_id, old["snapshot_id"]),
-                            )
-                        ).fetchone()
-                        if (
-                            old_snap
-                            and (old_snap["manifest_jsonb"] or {}).get("request_digest")
-                            != snapshot.manifest_digest
-                        ):
-                            raise IdempotencyConflictError("idempotency key conflicts")
-                        return CreateRunResult(
-                            self._run_from_row(old), self._snapshot_from_row(old_snap), False
-                        )
-                manifest = {
-                    "scene_id": snapshot.scene_id,
-                    "scene_version": snapshot.scene_version,
-                    "state_codec_version": snapshot.state_codec_version,
-                    "prompt_versions": dict(snapshot.prompt_versions),
-                    "tool_versions": dict(snapshot.tool_versions),
-                    "policy_version": snapshot.policy_version,
-                    "model_route_version": snapshot.model_route_version,
-                    "index_versions": dict(snapshot.index_versions),
-                    "input_payload": dict(input_payload),
-                    "request_digest": snapshot.manifest_digest,
-                }
-                await conn.execute(
-                    "INSERT INTO runtime.runs (tenant_id,run_id,session_id,principal_id,status,snapshot_id,idempotency_key) VALUES (%s,%s,%s,%s,'queued',%s,%s)",
-                    (
-                        tenant_id,
-                        run_id,
-                        session.session_id,
-                        principal_id,
-                        snapshot.snapshot_id,
-                        idempotency_key,
-                    ),
-                )
-                await conn.execute(
-                    "INSERT INTO runtime.run_snapshots (tenant_id,snapshot_id,run_id,manifest_jsonb,manifest_digest) VALUES (%s,%s,%s,%s,%s)",
-                    (
-                        tenant_id,
-                        snapshot.snapshot_id,
-                        run_id,
-                        Jsonb(manifest),
-                        snapshot.manifest_digest,
-                    ),
-                )
-                await conn.execute(
-                    "INSERT INTO runtime.run_events (tenant_id,run_id,seq,state_version,event_type,payload_jsonb,visibility) VALUES (%s,%s,1,0,'run.queued',%s,'client')",
-                    (tenant_id, run_id, Jsonb({"run_id": run_id})),
-                )
-                await conn.execute(
-                    "UPDATE runtime.runs SET last_seq=1 WHERE tenant_id=%s AND run_id=%s",
-                    (tenant_id, run_id),
-                )
-                job_id = None
-                if next_job and self.job_queue:
-                    job_id = (
-                        await self.job_queue.defer_in_tx(
-                            conn,
-                            task_name=next_job.task_name,
-                            payload=dict(next_job.payload),
-                            queueing_lock=next_job.queueing_lock,
-                        )
-                    ).job_id
+        tenant_id, run_id, principal_id = snapshot.tenant_id, snapshot.run_id, session.principal_id
+        manifest = snapshot.manifest().document(snapshot.scene_id, snapshot.scene_version)
+        if (
+            tenant_id != session.tenant_id
+            or not snapshot.request_digest
+            or canonical_digest(manifest) != snapshot.manifest_digest
+            or set(snapshot.snapshot_refs)
+            != set(snapshot.manifest().references(snapshot.scene_id, snapshot.scene_version))
+        ):
+            raise ValueError("invalid run snapshot")
+        async with self._conn() as conn, conn.transaction():
             row = await (
                 await conn.execute(
-                    "SELECT * FROM runtime.runs WHERE tenant_id=%s AND run_id=%s",
-                    (tenant_id, run_id),
+                    """INSERT INTO runtime.runs (tenant_id,run_id,principal_id,status,snapshot_id,idempotency_key,last_seq)
+                   VALUES (%s,%s,%s,'queued',%s,%s,1)
+                   ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING *""",
+                    (tenant_id, run_id, principal_id, snapshot.snapshot_id, idempotency_key),
                 )
             ).fetchone()
-            event = RunEvent(
-                tenant_id, run_id, 1, 0, "run.queued", {"run_id": run_id}, row["created_at"]
+            if row is None:
+                replay = await self._replay_run(
+                    conn, tenant_id, principal_id, idempotency_key, snapshot.request_digest
+                )
+                if replay is None:
+                    raise ControlStoreUnavailableError("conflicting run missing")
+                return replay
+            if create_session:
+                await conn.execute(
+                    "INSERT INTO runtime.chat_sessions (tenant_id,session_id,principal_id) VALUES (%s,%s,%s)",
+                    (tenant_id, session.session_id, principal_id),
+                )
+            updated = await conn.execute(
+                """UPDATE runtime.chat_sessions SET active_run_id=%s, updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND session_id=%s AND principal_id=%s""",
+                (run_id, tenant_id, session.session_id, principal_id),
             )
-            return CreateRunResult(self._run_from_row(row), snapshot, True, (event,), job_id)
+            if updated.rowcount != 1:
+                raise ResourceNotFoundError("session not found")
+            await conn.execute(
+                "UPDATE runtime.runs SET session_id=%s WHERE tenant_id=%s AND run_id=%s",
+                (session.session_id, tenant_id, run_id),
+            )
+            row["session_id"] = session.session_id
+            await conn.execute(
+                """INSERT INTO runtime.run_snapshots
+                   (tenant_id,snapshot_id,run_id,manifest_jsonb,manifest_digest) VALUES (%s,%s,%s,%s,%s)""",
+                (
+                    tenant_id,
+                    snapshot.snapshot_id,
+                    run_id,
+                    Jsonb(
+                        {
+                            **manifest,
+                            "input_payload": dict(snapshot.input_payload),
+                            "request_digest": snapshot.request_digest,
+                        }
+                    ),
+                    snapshot.manifest_digest,
+                ),
+            )
+            async with conn.cursor() as cur:
+                await cur.executemany(
+                    """INSERT INTO runtime.snapshot_refs
+                       (tenant_id,snapshot_id,ref_kind,ref_key,ref_version) VALUES (%s,%s,%s,%s,%s)""",
+                    [(tenant_id, snapshot.snapshot_id, *ref) for ref in snapshot.snapshot_refs],
+                )
+            events = await self._insert_events(
+                conn, tenant_id, run_id, 1, 0, (CandidateEvent("run.queued", {"run_id": run_id}),)
+            )
+            job = await self._defer(conn, next_job)
+            return CreateRunResult(self._run_from_row(row), snapshot, True, events, job.job_id)
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self._conn() as conn:
@@ -245,11 +289,13 @@ class PostgresRunRepository:
         async with self._conn() as conn:
             row = await (
                 await conn.execute(
-                    "SELECT * FROM runtime.run_snapshots WHERE tenant_id=%s AND run_id=%s",
+                    """SELECT s.* FROM runtime.runs r JOIN runtime.run_snapshots s
+                       USING (tenant_id, run_id, snapshot_id)
+                       WHERE r.tenant_id=%s AND r.run_id=%s""",
                     (tenant_id, run_id),
                 )
             ).fetchone()
-            return self._snapshot_from_row(row) if row else None
+            return await self._snapshot_from_row(conn, row) if row else None
 
     async def acquire_lease(
         self,
@@ -258,16 +304,29 @@ class PostgresRunRepository:
         owner_id: str,
         ttl_seconds: float,
         expected_state_version: int | None = None,
-    ):
+    ) -> RunRecord:
         async with self._conn() as conn:
             async with conn.transaction():
-                q = """UPDATE runtime.runs SET status='running', lease_owner=%s, fencing_token=fencing_token+1, lease_until=clock_timestamp()+make_interval(secs => %s), updated_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND ((status='queued' AND (lease_until IS NULL OR lease_until < clock_timestamp())) OR (status='running' AND lease_until < clock_timestamp()))"""
-                args = [owner_id, ttl_seconds, tenant_id, run_id]
-                if expected_state_version is not None:
-                    q += " AND state_version=%s"
-                    args.append(expected_state_version)
-                q += " RETURNING *"
-                row = await (await conn.execute(q, args)).fetchone()
+                row = await (
+                    await conn.execute(
+                        """UPDATE runtime.runs
+                       SET status='running', lease_owner=%s, fencing_token=fencing_token+1,
+                           lease_until=clock_timestamp()+make_interval(secs => %s), updated_at=clock_timestamp()
+                       WHERE tenant_id=%s AND run_id=%s
+                         AND ((status='queued' AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+                               AND (%s::int IS NULL OR state_version=%s))
+                              OR (status='running' AND lease_until <= clock_timestamp()))
+                       RETURNING *""",
+                        (
+                            owner_id,
+                            ttl_seconds,
+                            tenant_id,
+                            run_id,
+                            expected_state_version,
+                            expected_state_version,
+                        ),
+                    )
+                ).fetchone()
                 if not row:
                     raise StaleLease("run unavailable for lease acquisition")
                 return self._run_from_row(row)
@@ -282,144 +341,201 @@ class PostgresRunRepository:
             )
             return cur.rowcount == 1
 
+    @staticmethod
+    async def _insert_events(
+        conn: AsyncConnection[DictRow],
+        tenant_id: str,
+        run_id: str,
+        first_seq: int,
+        state_version: int,
+        candidates: Sequence[CandidateEvent | Mapping[str, Any]],
+    ) -> tuple[RunEvent, ...]:
+        args = []
+        for seq, candidate in enumerate(candidates, first_seq):
+            if isinstance(candidate, Mapping):
+                data = dict(candidate)
+                event_type = data.pop("event_type", data.pop("type", "run.update"))
+                visibility = data.pop("visibility", "client")
+                causality_id = data.pop("causality_id", None)
+                candidate = CandidateEvent(
+                    event_type, data.pop("payload", data), visibility, causality_id
+                )
+            args.append(
+                (
+                    tenant_id,
+                    run_id,
+                    seq,
+                    state_version,
+                    candidate.event_type,
+                    Jsonb(dict(candidate.payload)),
+                    candidate.visibility,
+                    candidate.causality_id,
+                )
+            )
+        if not args:
+            return ()
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                """INSERT INTO runtime.run_events
+                   (tenant_id,run_id,seq,state_version,event_type,payload_jsonb,visibility,causality_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                args,
+                returning=True,
+            )
+            events = []
+            while True:
+                events.append(PostgresRunRepository._event_from_row(await cur.fetchone()))
+                if not cur.nextset():
+                    return tuple(events)
+
+    @staticmethod
+    def _event_from_row(row: Mapping[str, Any]) -> RunEvent:
+        return RunEvent(
+            row["tenant_id"],
+            row["run_id"],
+            row["seq"],
+            row["state_version"],
+            row["event_type"],
+            row["payload_jsonb"],
+            row["created_at"],
+            row["visibility"],
+            row["causality_id"],
+        )
+
     async def commit_transition(self, cmd: TransitionCommand) -> TransitionResult:
-        async with self._conn() as conn:
-            async with conn.transaction():
-                row = await (
-                    await conn.execute(
-                        "SELECT * FROM runtime.runs WHERE tenant_id=%s AND run_id=%s FOR UPDATE",
-                        (cmd.tenant_id, cmd.run_id),
-                    )
-                ).fetchone()
-                if (
-                    not row
-                    or row["state_version"] != cmd.expected_state_version
-                    or row["lease_owner"] != cmd.lease_owner
-                    or row["fencing_token"] != cmd.fencing_token
-                    or not row["lease_until"]
-                    or row["lease_until"] <= datetime.now(row["lease_until"].tzinfo)
-                ):
-                    raise StaleLease("stale lease")
-                effective = cmd.checkpoint_id
-                if cmd.checkpoint_batch:
-                    if cmd.checkpoint_batch.thread_id != f"{cmd.tenant_id}:{cmd.run_id}":
-                        raise ValueError("checkpoint batch thread mismatch")
-                    if (
-                        cmd.checkpoint_id
-                        and cmd.checkpoint_id != cmd.checkpoint_batch.latest_checkpoint_id
-                    ):
-                        raise ValueError("checkpoint mismatch")
-                    if not self.saver:
-                        raise RuntimeError("checkpoint saver unavailable")
-                    effective = await self.saver.flush(conn, cmd.checkpoint_batch)
-                    await conn.execute(
-                        "INSERT INTO runtime.run_checkpoint_refs (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)",
-                        (
-                            cmd.tenant_id,
-                            cmd.run_id,
-                            effective,
-                            cmd.expected_state_version + 1,
-                            f"{cmd.tenant_id}:{cmd.run_id}",
-                        ),
-                    )
-                events = []
-                for i, candidate in enumerate(cmd.candidate_events, row["last_seq"] + 1):
-                    if isinstance(candidate, Mapping):
-                        candidate = dict(candidate)
-                        event_type = candidate.pop(
-                            "event_type", candidate.pop("type", "run.update")
-                        )
-                        visibility = candidate.pop("visibility", "client")
-                        payload = candidate.pop("payload", candidate)
-                    else:
-                        event_type, visibility, payload = (
-                            candidate.event_type,
-                            candidate.visibility,
-                            dict(candidate.payload),
-                        )
-                    await conn.execute(
-                        "INSERT INTO runtime.run_events (tenant_id,run_id,seq,state_version,event_type,payload_jsonb,visibility) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                        (
-                            cmd.tenant_id,
-                            cmd.run_id,
-                            i,
-                            cmd.expected_state_version + 1,
-                            event_type,
-                            Jsonb(payload),
-                            visibility,
-                        ),
-                    )
-                    events.append(
-                        RunEvent(
-                            cmd.tenant_id,
-                            cmd.run_id,
-                            i,
-                            cmd.expected_state_version + 1,
-                            event_type,
-                            payload,
-                            datetime.now(),
-                        )
-                    )
-                last_seq = row["last_seq"] + len(events)
-                cur = await conn.execute(
-                    "UPDATE runtime.runs SET status=%s,state_version=state_version+1,checkpoint_id=COALESCE(%s,checkpoint_id),last_seq=%s,result_payload=COALESCE(%s,result_payload),lease_owner=NULL,lease_until=NULL,updated_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND state_version=%s AND lease_owner=%s AND fencing_token=%s AND lease_until > clock_timestamp()",
-                    (
-                        cmd.next_status.value,
-                        effective,
-                        last_seq,
-                        Jsonb(dict(cmd.result_payload)) if cmd.result_payload is not None else None,
-                        cmd.tenant_id,
-                        cmd.run_id,
-                        cmd.expected_state_version,
-                        cmd.lease_owner,
-                        cmd.fencing_token,
+        thread_id = f"{cmd.tenant_id}:{cmd.run_id}"
+        batch = cmd.checkpoint_batch
+        if batch is not None:
+            if not isinstance(batch, CheckpointBatch):
+                raise ValueError("invalid checkpoint batch")
+            batch.validate_scope(thread_id, "")
+            if not batch.latest_checkpoint_id or (
+                cmd.checkpoint_id and cmd.checkpoint_id != batch.latest_checkpoint_id
+            ):
+                raise ValueError("checkpoint batch requires a matching checkpoint ID")
+            if self.saver is None:
+                raise ControlStoreUnavailableError("checkpoint saver unavailable")
+        elif cmd.checkpoint_id is not None:
+            raise ValueError("writing a checkpoint pointer requires a checkpoint batch")
+
+        async with self._conn() as conn, conn.transaction():
+            row = await (
+                await conn.execute(
+                    """WITH locked AS MATERIALIZED (
+                       SELECT * FROM runtime.runs WHERE tenant_id=%s AND run_id=%s FOR UPDATE
+                   )
+                   SELECT *, (lease_until > clock_timestamp()) AS lease_valid FROM locked""",
+                    (cmd.tenant_id, cmd.run_id),
+                )
+            ).fetchone()
+            if (
+                not row
+                or row["status"] != "running"
+                or not row["lease_valid"]
+                or row["state_version"] != cmd.expected_state_version
+                or row["lease_owner"] != cmd.lease_owner
+                or row["fencing_token"] != cmd.fencing_token
+            ):
+                raise StaleLease("stale lease")
+
+            version = cmd.expected_state_version + 1
+            checkpoint_id = row["checkpoint_id"]
+            if batch is not None:
+                checkpoint_id = await self.saver.flush(conn, batch)
+                if checkpoint_id != batch.latest_checkpoint_id:
+                    raise ValueError("checkpoint flush returned an unexpected ID")
+                await conn.execute(
+                    """INSERT INTO runtime.run_checkpoint_refs
+                       (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)""",
+                    (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
+                )
+
+            candidates = cmd.candidate_events
+            approval_id = None
+            if cmd.approval_draft:
+                approval_id = f"approval_{uuid4().hex}"
+                interrupt_id = cmd.approval_draft.interrupt_id
+                if not interrupt_id:
+                    raise ValueError("approval requires a platform interrupt ID")
+                candidates = (
+                    *candidates,
+                    CandidateEvent(
+                        "approval.requested",
+                        {
+                            "approval_id": approval_id,
+                            "interrupt_id": interrupt_id,
+                            "tool_name": cmd.approval_draft.tool_name,
+                            "target_resource": cmd.approval_draft.target_resource,
+                            "reason": cmd.approval_draft.reason,
+                        },
                     ),
                 )
-                if cur.rowcount != 1:
-                    raise StaleLease("stale lease")
-                job = None
-                if cmd.next_job and self.job_queue:
-                    job = await self.job_queue.defer_in_tx(
-                        conn,
-                        task_name=cmd.next_job.task_name,
-                        payload=dict(cmd.next_job.payload),
-                        queueing_lock=cmd.next_job.queueing_lock,
-                    )
-                if self.before_commit_hook:
-                    await self.before_commit_hook(conn, cmd.run_id)
-                if cmd.approval_draft:
-                    approval_id = f"approval_{uuid4().hex}"
-                    await conn.execute(
-                        "INSERT INTO runtime.approvals (tenant_id,approval_id,run_id,principal_id,tool_name,tool_version,target_resource,canonical_args_hash,operation_id,status,expires_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',COALESCE(%s,clock_timestamp()+make_interval(hours => 1)))",
-                        (
-                            cmd.tenant_id,
-                            approval_id,
-                            cmd.run_id,
-                            row["principal_id"],
-                            cmd.approval_draft.tool_name,
-                            cmd.approval_draft.tool_version,
-                            cmd.approval_draft.target_resource,
-                            cmd.approval_draft.canonical_args_hash,
-                            cmd.approval_draft.operation_id,
-                            cmd.approval_draft.expires_at,
-                        ),
-                    )
-                else:
-                    approval_id = None
-                if cmd.consumed_signal_ids:
-                    await conn.execute(
-                        "UPDATE runtime.run_signals SET consumed_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND signal_id = ANY(%s) AND consumed_at IS NULL",
-                        (cmd.tenant_id, cmd.run_id, list(cmd.consumed_signal_ids)),
-                    )
-                return TransitionResult(
-                    cmd.expected_state_version + 1,
-                    cmd.next_status,
-                    effective,
+            last_seq = row["last_seq"] + len(candidates)
+            cur = await conn.execute(
+                """UPDATE runtime.runs
+                   SET status=%s,state_version=%s,checkpoint_id=%s,last_seq=%s,
+                       result_payload=COALESCE(%s,result_payload),lease_owner=NULL,lease_until=NULL,
+                       updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND run_id=%s AND status='running' AND state_version=%s
+                     AND lease_owner=%s AND fencing_token=%s AND lease_until > clock_timestamp()""",
+                (
+                    cmd.next_status.value,
+                    version,
+                    checkpoint_id,
                     last_seq,
-                    tuple(events),
-                    approval_id=approval_id,
-                    enqueued_job_id=job.job_id if job else None,
+                    Jsonb(dict(cmd.result_payload)) if cmd.result_payload is not None else None,
+                    cmd.tenant_id,
+                    cmd.run_id,
+                    cmd.expected_state_version,
+                    cmd.lease_owner,
+                    cmd.fencing_token,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise StaleLease("stale lease")
+            if draft := cmd.approval_draft:
+                await conn.execute(
+                    """INSERT INTO runtime.approvals
+                       (tenant_id,approval_id,run_id,principal_id,tool_name,tool_version,target_resource,
+                        canonical_args_hash,operation_id,status,expires_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',
+                               COALESCE(%s,clock_timestamp()+make_interval(hours => 1)))""",
+                    (
+                        cmd.tenant_id,
+                        approval_id,
+                        cmd.run_id,
+                        row["principal_id"],
+                        draft.tool_name,
+                        draft.tool_version,
+                        draft.target_resource,
+                        draft.canonical_args_hash,
+                        draft.operation_id,
+                        draft.expires_at,
+                    ),
                 )
+            if cmd.consumed_signal_ids:
+                changed = await conn.execute(
+                    """UPDATE runtime.run_signals SET consumed_at=clock_timestamp()
+                       WHERE tenant_id=%s AND run_id=%s AND signal_id=ANY(%s) AND consumed_at IS NULL""",
+                    (cmd.tenant_id, cmd.run_id, list(cmd.consumed_signal_ids)),
+                )
+                if changed.rowcount != len(cmd.consumed_signal_ids):
+                    raise VersionConflict("resume signal already consumed")
+            events = await self._insert_events(
+                conn, cmd.tenant_id, cmd.run_id, row["last_seq"] + 1, version, candidates
+            )
+            job = await self._defer(conn, cmd.next_job) if cmd.next_job else None
+            if self.before_commit_hook:
+                await self.before_commit_hook(conn, cmd.run_id)
+            return TransitionResult(
+                version,
+                cmd.next_status,
+                checkpoint_id,
+                last_seq,
+                events,
+                approval_id=approval_id,
+                enqueued_job_id=job.job_id if job else None,
+            )
 
     async def record_approval_decision(self, cmd: ApprovalDecisionCommand) -> TransitionResult:
         async with self._conn() as conn:
@@ -438,18 +554,28 @@ class PostgresRunRepository:
                     raise VersionConflict("state version mismatch")
                 approval = await (
                     await conn.execute(
-                        "SELECT * FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s AND run_id=%s FOR UPDATE",
+                        "SELECT *, (expires_at > clock_timestamp()) AS valid FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s AND run_id=%s FOR UPDATE",
                         (cmd.tenant_id, cmd.approval_id, cmd.run_id),
                     )
                 ).fetchone()
-                if (
-                    not approval
-                    or approval["status"] != "pending"
-                    or approval["expires_at"] <= datetime.now(approval["expires_at"].tzinfo)
-                ):
+                if not approval or approval["status"] != "pending" or not approval["valid"]:
                     raise VersionConflict("approval is no longer pending")
+                interrupt = await (
+                    await conn.execute(
+                        """SELECT payload_jsonb->>'interrupt_id' AS interrupt_id FROM runtime.run_events
+                       WHERE tenant_id=%s AND run_id=%s AND state_version=%s
+                         AND event_type='approval.requested' AND payload_jsonb->>'approval_id'=%s""",
+                        (cmd.tenant_id, cmd.run_id, cmd.expected_state_version, cmd.approval_id),
+                    )
+                ).fetchone()
+                if (
+                    interrupt is None
+                    or not cmd.interrupt_id
+                    or interrupt["interrupt_id"] != cmd.interrupt_id
+                ):
+                    raise VersionConflict("approval interrupt mismatch")
                 cur = await conn.execute(
-                    "UPDATE runtime.approvals SET status=%s,decided_by=%s,decided_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=%s AND approval_id=%s AND run_id=%s AND status='pending'",
+                    "UPDATE runtime.approvals SET status=%s,decided_by=%s,decided_at=clock_timestamp(),updated_at=clock_timestamp() WHERE tenant_id=%s AND approval_id=%s AND run_id=%s AND status='pending' AND expires_at > clock_timestamp()",
                     (cmd.decision, cmd.actor_id, cmd.tenant_id, cmd.approval_id, cmd.run_id),
                 )
                 if cur.rowcount != 1:
@@ -462,7 +588,13 @@ class PostgresRunRepository:
                         cmd.run_id,
                         signal_id,
                         cmd.interrupt_id,
-                        Jsonb(dict(cmd.payload)),
+                        Jsonb(
+                            {
+                                **cmd.payload,
+                                "approval_id": cmd.approval_id,
+                                "decision": cmd.decision,
+                            }
+                        ),
                     ),
                 )
                 next_version = cmd.expected_state_version + 1
@@ -471,52 +603,50 @@ class PostgresRunRepository:
                     "UPDATE runtime.runs SET status='queued',state_version=%s,last_seq=%s,updated_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s",
                     (next_version, seq, cmd.tenant_id, cmd.run_id),
                 )
-                event = RunEvent(
+                events = await self._insert_events(
+                    conn,
                     cmd.tenant_id,
                     cmd.run_id,
                     seq,
                     next_version,
-                    "approval.decided",
-                    {"approval_id": cmd.approval_id, "decision": cmd.decision},
-                    datetime.now(approval["expires_at"].tzinfo),
-                )
-                await conn.execute(
-                    "INSERT INTO runtime.run_events (tenant_id,run_id,seq,state_version,event_type,payload_jsonb,visibility) VALUES (%s,%s,%s,%s,%s,%s,'client')",
                     (
-                        cmd.tenant_id,
-                        cmd.run_id,
-                        seq,
-                        next_version,
-                        event.event_type,
-                        Jsonb(event.payload),
+                        CandidateEvent(
+                            "approval.decided",
+                            {"approval_id": cmd.approval_id, "decision": cmd.decision},
+                        ),
                     ),
                 )
-                job = None
-                if cmd.next_job and self.job_queue:
-                    job = await self.job_queue.defer_in_tx(
-                        conn,
-                        task_name=cmd.next_job.task_name,
-                        payload=dict(cmd.next_job.payload),
-                        queueing_lock=cmd.next_job.queueing_lock,
-                    )
+                if cmd.next_job is None:
+                    raise ControlStoreUnavailableError("approval resume job missing")
+                job = await self._defer(conn, cmd.next_job)
                 return TransitionResult(
                     next_version,
                     RunStatus.QUEUED,
+                    row["checkpoint_id"],
                     last_seq=seq,
-                    events=(event,),
-                    enqueued_job_id=job.job_id if job else None,
+                    events=events,
+                    enqueued_job_id=job.job_id,
                 )
 
-    async def list_unconsumed_signals(self, tenant_id: str, run_id: str):
+    async def list_unconsumed_signals(
+        self,
+        tenant_id: str,
+        run_id: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[ResumeSignal, ...]:
         async with self._conn() as conn:
-            return await (
+            rows = await (
                 await conn.execute(
-                    "SELECT signal_id,kind,interrupt_id,payload_jsonb AS payload FROM runtime.run_signals WHERE tenant_id=%s AND run_id=%s AND consumed_at IS NULL ORDER BY created_at",
-                    (tenant_id, run_id),
+                    """SELECT signal_id,kind,interrupt_id,payload_jsonb AS payload FROM runtime.run_signals
+                   WHERE tenant_id=%s AND run_id=%s AND consumed_at IS NULL
+                   ORDER BY created_at, signal_id LIMIT %s""",
+                    (tenant_id, run_id, limit),
                 )
             ).fetchall()
+            return tuple(ResumeSignal(**row) for row in rows)
 
-    async def list_expired_running_runs(self):
+    async def list_expired_running_runs(self) -> tuple[StaleRunCandidate, ...]:
         async with self._conn() as conn:
             rows = await (
                 await conn.execute(
@@ -535,9 +665,10 @@ class PostgresRunRepository:
             )
 
     async def recover_stalled_queued_jobs(self, stalled_seconds: float) -> int:
-        if self.job_queue and hasattr(self.job_queue, "retry_stalled"):
-            return await self.job_queue.retry_stalled(stalled_seconds)
-        return 0
+        if self.job_queue is None:
+            raise ControlStoreUnavailableError("run queue unavailable")
+        async with self._conn() as conn, conn.transaction():
+            return await self.job_queue.retry_stalled(conn, stalled_seconds)
 
     async def list_events_after(
         self,
@@ -547,58 +678,33 @@ class PostgresRunRepository:
         *,
         visibility: str = "client",
         limit: int = 100,
-    ):
+        through_seq: int | None = None,
+    ) -> tuple[RunEvent, ...]:
         async with self._conn() as conn:
             rows = await (
                 await conn.execute(
-                    "SELECT * FROM runtime.run_events WHERE tenant_id=%s AND run_id=%s AND seq>%s AND visibility=%s ORDER BY seq LIMIT %s",
-                    (tenant_id, run_id, after_seq, visibility, limit),
+                    "SELECT * FROM runtime.run_events WHERE tenant_id=%s AND run_id=%s AND seq>%s AND visibility=%s AND (%s::int IS NULL OR seq<=%s) ORDER BY seq LIMIT %s",
+                    (tenant_id, run_id, after_seq, visibility, through_seq, through_seq, limit),
                 )
             ).fetchall()
-            return tuple(
-                RunEvent(
-                    r["tenant_id"],
-                    r["run_id"],
-                    r["seq"],
-                    r["state_version"],
-                    r["event_type"],
-                    r["payload_jsonb"],
-                    r["created_at"],
-                    r["visibility"],
-                    r["causality_id"],
-                )
-                for r in rows
-            )
+            return tuple(self._event_from_row(row) for row in rows)
 
-    async def list_unpublished_events(self, limit: int = 100):
+    async def list_unpublished_events(self, limit: int = 100) -> tuple[RunEvent, ...]:
         async with self._conn() as conn:
             rows = await (
                 await conn.execute(
-                    "SELECT * FROM runtime.run_events WHERE published_at IS NULL AND dead_lettered_at IS NULL ORDER BY created_at LIMIT %s",
+                    "SELECT * FROM runtime.run_events WHERE published_at IS NULL AND dead_lettered_at IS NULL ORDER BY created_at, tenant_id, run_id, seq LIMIT %s",
                     (limit,),
                 )
             ).fetchall()
-            return tuple(
-                RunEvent(
-                    r["tenant_id"],
-                    r["run_id"],
-                    r["seq"],
-                    r["state_version"],
-                    r["event_type"],
-                    r["payload_jsonb"],
-                    r["created_at"],
-                    r["visibility"],
-                    r["causality_id"],
-                )
-                for r in rows
-            )
+            return tuple(self._event_from_row(row) for row in rows)
 
     async def mark_events_published(self, notifications: Sequence[EventNotification]) -> int:
         async with self._conn() as conn:
             count = 0
             for n in notifications:
                 cur = await conn.execute(
-                    "UPDATE runtime.run_events SET published_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND seq=%s",
+                    "UPDATE runtime.run_events SET published_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND seq=%s AND published_at IS NULL AND dead_lettered_at IS NULL",
                     (n.tenant_id, n.run_id, n.seq),
                 )
                 count += cur.rowcount
@@ -608,14 +714,14 @@ class PostgresRunRepository:
         self, notification: EventNotification, *, max_attempts: int = 5
     ) -> bool:
         async with self._conn() as conn:
-            await conn.execute(
-                "UPDATE runtime.run_events SET attempt=attempt+1, dead_lettered_at=CASE WHEN attempt+1 >= %s THEN clock_timestamp() ELSE dead_lettered_at END WHERE tenant_id=%s AND run_id=%s AND seq=%s",
-                (max_attempts, notification.tenant_id, notification.run_id, notification.seq),
-            )
             row = await (
                 await conn.execute(
-                    "SELECT dead_lettered_at IS NOT NULL AS dead FROM runtime.run_events WHERE tenant_id=%s AND run_id=%s AND seq=%s",
-                    (notification.tenant_id, notification.run_id, notification.seq),
+                    """UPDATE runtime.run_events SET attempt=attempt+1,
+                       dead_lettered_at=CASE WHEN attempt+1 >= %s THEN clock_timestamp() END
+                   WHERE tenant_id=%s AND run_id=%s AND seq=%s
+                     AND published_at IS NULL AND dead_lettered_at IS NULL
+                   RETURNING dead_lettered_at IS NOT NULL AS dead""",
+                    (max_attempts, notification.tenant_id, notification.run_id, notification.seq),
                 )
             ).fetchone()
             return bool(row and row["dead"])
@@ -628,18 +734,34 @@ class PostgresRunRepository:
                     (json.dumps({"tenant_id": e.tenant_id, "run_id": e.run_id, "seq": e.seq}),),
                 )
 
-    async def listen_run_events(self, tenant_id: str, run_id: str):
-        async with await AsyncConnection.connect(self.database_url, autocommit=True) as conn:
-            await conn.execute("LISTEN nexa_run_events")
-            async for notify in conn.notifies():
+    @asynccontextmanager
+    async def listen_run_events(
+        self,
+        tenant_id: str,
+        run_id: str,
+    ) -> AsyncIterator[AsyncGenerator[EventNotification, None]]:
+        try:
+            async with await AsyncConnection.connect(
+                self.database_url,
+                autocommit=True,
+                application_name="nexa_run_events",
+                connect_timeout=3,
+            ) as conn:
+                await conn.execute("LISTEN nexa_run_events")
+
+                async def notifications():
+                    async for notify in conn.notifies():
+                        try:
+                            payload = json.loads(notify.payload)
+                            if payload["tenant_id"] == tenant_id and payload["run_id"] == run_id:
+                                yield EventNotification(tenant_id, run_id, int(payload["seq"]))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+
                 try:
-                    payload = json.loads(notify.payload)
-                except (TypeError, ValueError):
-                    continue
-                if payload.get("tenant_id") == tenant_id and payload.get("run_id") == run_id:
-                    yield EventNotification(tenant_id, run_id, int(payload["seq"]))
-
-
-async def _empty_notifications():
-    if False:
-        yield None
+                    yield notifications()
+                finally:
+                    if not conn.closed:
+                        await conn.execute("UNLISTEN nexa_run_events")
+        except (PostgresError, OSError) as exc:
+            raise ControlStoreUnavailableError("run event listener unavailable") from exc

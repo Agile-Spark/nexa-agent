@@ -11,7 +11,7 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute(
-        "CREATE INDEX IF NOT EXISTS run_events_unpublished_idx ON runtime.run_events (tenant_id, run_id, seq) WHERE published_at IS NULL AND dead_lettered_at IS NULL"
+        "CREATE INDEX IF NOT EXISTS run_events_unpublished_idx ON runtime.run_events (created_at, tenant_id, run_id, seq) WHERE published_at IS NULL AND dead_lettered_at IS NULL"
     )
 
 

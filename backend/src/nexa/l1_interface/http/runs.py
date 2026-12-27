@@ -1,20 +1,20 @@
-# ruff: noqa: E501,B008,I001,F401
+# ruff: noqa: B008
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from api.admin.deps import require_runs_read, require_runs_write
+from api.admin.deps import require_runs_write
 from nexa.contracts.errors import (
     ControlStoreUnavailableError,
     IdempotencyConflictError,
     ResourceNotFoundError,
 )
+from nexa.l2_application.execution import RunService
 
 router = APIRouter()
 
@@ -51,25 +51,35 @@ class CreateRunResponse(BaseModel):
     created_at: datetime | None
 
 
-def _service(request: Request):
-    container = getattr(request.app.state, "nexa_container", None)
-    service = getattr(container, "run_service", None) if container else None
-    service = service or getattr(request.app.state, "run_service", None)
+def _service(request: Request) -> RunService:
+    service = getattr(request.app.state, "run_service", None)
     if service is None:
         raise HTTPException(503, "运行服务尚未初始化")
     return service
 
 
-@router.post("/runs", response_model=CreateRunResponse, status_code=202)
+@router.post(
+    "/runs",
+    response_model=CreateRunResponse,
+    status_code=202,
+    responses={200: {"model": CreateRunResponse}},
+)
 async def create_run(
     body: CreateRunRequest,
     request: Request,
+    response: Response,
     _auth=Depends(require_runs_write),
     idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    if idempotency_header and body.idempotency_key and idempotency_header != body.idempotency_key:
+    if idempotency_header is not None and not 1 <= len(idempotency_header) <= 128:
+        raise HTTPException(400, "非法幂等键")
+    if (
+        idempotency_header is not None
+        and body.idempotency_key is not None
+        and idempotency_header != body.idempotency_key
+    ):
         raise HTTPException(400, "幂等键不一致")
-    key = idempotency_header or body.idempotency_key
+    key = idempotency_header if idempotency_header is not None else body.idempotency_key
     try:
         result = await _service(request).create_run(
             request.state.security_context,
@@ -86,7 +96,7 @@ async def create_run(
     except ControlStoreUnavailableError as exc:
         raise HTTPException(503, str(exc)) from exc
     if not result.created:
-        request.scope["_run_idempotent"] = True
+        response.status_code = 200
     return CreateRunResponse(
         run_id=result.run.run_id,
         session_id=result.run.session_id,

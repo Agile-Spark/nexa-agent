@@ -28,6 +28,8 @@ def require_alembic_head(conn: Connection) -> None:
            AND to_regclass('control.auth_sessions') IS NOT NULL
            AND to_regclass('control.policies') IS NOT NULL
            AND to_regclass('control.audit_logs') IS NOT NULL
+           AND to_regclass('runtime.runs') IS NOT NULL
+           AND to_regclass('runtime.run_events') IS NOT NULL
         """).fetchone()
     required = required_control_revision()
     if not ready or conn.execute("SELECT version_num FROM control.alembic_version").fetchall() != [
@@ -44,4 +46,4 @@ def alembic_head() -> str | None:
 
 
 def required_control_revision() -> str:
-    return alembic_head() or _EMBEDDED_CONTROL_REVISION
+    return (alembic_head() if _CONFIG.is_file() else None) or _EMBEDDED_CONTROL_REVISION

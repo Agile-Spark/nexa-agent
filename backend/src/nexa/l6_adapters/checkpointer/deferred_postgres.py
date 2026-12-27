@@ -1,10 +1,9 @@
-# ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
-# ruff: noqa: E501
 from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -14,11 +13,14 @@ from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    empty_checkpoint,
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
 from psycopg import AsyncConnection
-from dataclasses import dataclass
+from psycopg_pool import AsyncConnectionPool
+
+from nexa.contracts.errors import ExactCheckpointNotFoundError, ExactCheckpointRequiredError
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,12 @@ class CheckpointBatch:
     def checkpoint_ns(self):
         return self._checkpoint_ns
 
+    def validate_scope(self, thread_id: str, checkpoint_ns: str) -> None:
+        if (self.thread_id, self.checkpoint_ns) != (thread_id, checkpoint_ns):
+            raise ValueError("checkpoint batch scope mismatch")
+        if any(_scope(op.config) != (thread_id, checkpoint_ns) for op in self._operations):
+            raise ValueError("checkpoint operation scope mismatch")
+
     def _iter_operations(self):
         return self._operations
 
@@ -65,24 +73,49 @@ class CheckpointBatch:
         return not self._operations
 
     @property
-    def latest_checkpoint_id(self):
+    def latest_checkpoint_id(self) -> str | None:
         for op in reversed(self._operations):
             if isinstance(op, _CheckpointWrite):
                 return op.checkpoint["id"]
         return None
 
 
-from nexa.contracts.errors import ExactCheckpointNotFoundError, ExactCheckpointRequiredError
+def _scope(config: RunnableConfig) -> tuple[str, str]:
+    configurable = config["configurable"]
+    return configurable["thread_id"], configurable.get("checkpoint_ns", "")
 
 
 class DeferredPostgresSaver(BaseCheckpointSaver):
     def __init__(
-        self, backing: AsyncPostgresSaver, *, require_exact_checkpoint_id: bool = True
+        self,
+        backing: AsyncPostgresSaver | AsyncConnectionPool,
+        *,
+        require_exact_checkpoint_id: bool = True,
     ) -> None:
-        super().__init__(serde=backing.serde)
-        self.backing = backing
+        super().__init__(serde=backing.serde if isinstance(backing, AsyncPostgresSaver) else None)
+        self._backing = backing
         self.require_exact_checkpoint_id = require_exact_checkpoint_id
-        self._operations: list[Any] = []
+        self._operations: dict[tuple[str, str], list[_CheckpointWrite | _Writes]] = {}
+
+    @property
+    def backing(self) -> AsyncPostgresSaver:
+        if isinstance(self._backing, AsyncConnectionPool):
+            self._backing = AsyncPostgresSaver(self._backing, serde=self.serde)
+        return self._backing
+
+    async def stage_checkpoint(
+        self,
+        thread_id: str,
+        parent_checkpoint_id: str | None,
+    ) -> CheckpointBatch:
+        # Each execution owns its deferred buffer, even across retries of the same thread.
+        saver = DeferredPostgresSaver(self.backing)
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        if parent_checkpoint_id is not None:
+            config["configurable"]["checkpoint_id"] = parent_checkpoint_id
+            await saver.aget_tuple(config)
+        await saver.aput(config, empty_checkpoint(), {}, {})
+        return saver.take_batch(thread_id=thread_id)
 
     def get_next_version(self, current: str | None, channel: None) -> str:
         return self.backing.get_next_version(current, channel)
@@ -95,7 +128,7 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         cfg = deepcopy(config)
-        self._operations.append(
+        self._operations.setdefault(_scope(cfg), []).append(
             _CheckpointWrite(cfg, deepcopy(checkpoint), deepcopy(metadata), deepcopy(new_versions))
         )
         return {
@@ -113,23 +146,22 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        self._operations.append(
+        self._operations.setdefault(_scope(config), []).append(
             _Writes(deepcopy(config), tuple(deepcopy(writes)), task_id, task_path)
         )
 
     def take_batch(
         self, *, thread_id: str | None = None, checkpoint_ns: str = ""
     ) -> CheckpointBatch:
-        configurable = (
-            self._operations[0].config.get("configurable", {}) if self._operations else {}
+        if thread_id is None:
+            if len(self._operations) > 1:
+                raise ValueError("select a checkpoint scope explicitly")
+            thread_id, checkpoint_ns = next(iter(self._operations), ("", checkpoint_ns))
+        return CheckpointBatch(
+            thread_id=thread_id,
+            checkpoint_ns=checkpoint_ns,
+            operations=self._operations.pop((thread_id, checkpoint_ns), ()),
         )
-        batch = CheckpointBatch(
-            thread_id=thread_id or configurable.get("thread_id", ""),
-            checkpoint_ns=checkpoint_ns or configurable.get("checkpoint_ns", ""),
-            operations=tuple(self._operations),
-        )
-        self._operations.clear()
-        return batch
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         if self.require_exact_checkpoint_id and not config.get("configurable", {}).get(
@@ -150,17 +182,20 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         return result
 
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
+        batch.validate_scope(batch.thread_id, batch.checkpoint_ns)
         saver = AsyncPostgresSaver(conn, serde=self.serde)
+        checkpoint_id = None
         for operation in batch._iter_operations():
             if isinstance(operation, _CheckpointWrite):
-                await saver.aput(
+                config = await saver.aput(
                     operation.config,
                     operation.checkpoint,
                     operation.metadata,
                     operation.new_versions,
                 )
+                checkpoint_id = config["configurable"]["checkpoint_id"]
             else:
                 await saver.aput_writes(
                     operation.config, list(operation.writes), operation.task_id, operation.task_path
                 )
-        return batch.latest_checkpoint_id
+        return checkpoint_id

@@ -4,14 +4,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from psycopg_pool import AsyncConnectionPool
+
 from ..contracts.errors import ReplayBlocked
 from ..contracts.ports.connector_read import BizReadPort
 from ..contracts.ports.connector_write import BizWritePort, WriteLookupResult, WriteLookupStatus
 from ..contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
 from ..contracts.ports.knowledge import KnowledgeIndexPort
 from ..contracts.ports.model_gateway import ModelGatewayPort
+from ..contracts.ports.queue import JobQueuePort
+from ..contracts.ports.runstore import EventStreamPort, RunStorePort
+from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..x1_governance.api import X1GovernanceFacade
 from .settings import NexaSettings, RuntimeRole
+from .worker_runtime import WorkerRuntime
 
 
 class PlaceholderReadPort:
@@ -60,14 +66,15 @@ class AppContainer:
     policy_engine: PolicyEnginePort | None = None
     audit_log: AuditLogPort | None = None
     governance: X1GovernanceFacade | None = None
-    run_store: Any | None = None
-    event_stream: Any | None = None
-    job_queue: Any | None = None
-    session_service: Any | None = None
-    run_service: Any | None = None
-    event_relay: Any | None = None
-    lease_sweeper: Any | None = None
-    worker_runtime: Any | None = None
+    run_store: RunStorePort | None = None
+    event_stream: EventStreamPort | None = None
+    job_queue: JobQueuePort | None = None
+    session_service: SessionService | None = None
+    run_service: RunService | None = None
+    event_relay: EventRelay | None = None
+    lease_sweeper: LeaseSweeper | None = None
+    worker_runtime: WorkerRuntime | None = None
+    run_pool: AsyncConnectionPool | None = None
 
     def for_scenario(self) -> ScenarioDependencies:
         return ScenarioDependencies(
