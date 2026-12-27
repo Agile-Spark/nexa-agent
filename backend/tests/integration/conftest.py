@@ -70,7 +70,10 @@ def temp_database_url() -> Iterator[str]:
     url = make_url(source)
     target = url.set(database=name).render_as_string(hide_password=False)
     with psycopg.connect(source, autocommit=True) as maintenance:
-        maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        except psycopg.errors.InsufficientPrivilege:
+            pytest.skip("测试账号无 CREATEDB 权限，无法创建独立临时数据库")
         try:
             try:
                 with psycopg.connect(target, autocommit=True) as conn:

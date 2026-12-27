@@ -17,12 +17,26 @@ def upgrade() -> None:
     )
     op.execute("REVOKE UPDATE, DELETE, TRUNCATE ON control.audit_logs FROM PUBLIC")
     role = os.getenv("NEXA_DB_APP_ROLE")
-    if (
-        role
-        and op.get_bind()
-        .exec_driver_sql("SELECT 1 FROM pg_roles WHERE rolname = %(role)s", {"role": role})
-        .scalar()
-    ):
+    if not role:
+        return
+    owner_access = (
+        op.get_bind()
+        .exec_driver_sql(
+            """
+            SELECT r.rolsuper OR pg_has_role(r.oid, c.relowner, 'MEMBER')
+            FROM pg_roles r CROSS JOIN pg_class c
+            WHERE r.rolname = %(role)s AND c.oid = 'control.audit_logs'::regclass
+            """,
+            {"role": role},
+        )
+        .scalar_one_or_none()
+    )
+    if owner_access is not None:
+        if owner_access:
+            raise RuntimeError(
+                f"NEXA_DB_APP_ROLE {role!r} must not be a superuser, the owner of "
+                "control.audit_logs, or a member of the owner role."
+            )
         role_ident = op.get_bind().dialect.identifier_preparer.quote_identifier(role)
         for statement in (
             "GRANT USAGE ON SCHEMA control, knowledge, runtime TO {}",

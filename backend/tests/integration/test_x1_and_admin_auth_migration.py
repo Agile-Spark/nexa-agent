@@ -20,7 +20,7 @@ from tests.support.fake_agent import FakeChat
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
-from nexa.composition.wiring import build_legacy_governance
+from nexa.composition.wiring import build_legacy_governance, wire_api
 from nexa.contracts.errors import AccountConflictError, AuthenticationError
 from nexa.l6_adapters.db.alembic_runner import alembic_config, upgrade_db
 from nexa.x1_governance.api import token_digest
@@ -376,6 +376,95 @@ def test_chat_routes_enforce_tenant_policy(client: BrowserClient, kb_settings: S
         assert client.get("/api/chat/usage/stats").status_code == 200
 
 
+async def test_legacy_chat_is_bound_to_its_data_tenant(
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(
+        kb_settings,
+        embedder_factory=lambda _: FakeEmbedder(),
+        chat_factory=lambda _: FakeChat(intent="chitchat"),
+    )
+    with TestClient(app) as inner:
+        browser = BrowserClient(inner)
+        signed_in = browser.login(ADMIN_USER, ADMIN_PASSWORD)
+        assert signed_in.status_code == 200
+        assert browser.post("/chat", json={"question": "旧会话内容"}).status_code == 200
+        (session,) = browser.get("/chat/sessions").json()["sessions"]
+
+    with psycopg.connect(kb_settings.database_url) as conn:
+        conn.execute("INSERT INTO control.tenants (tenant_id, name) VALUES ('other', 'Other')")
+        conn.execute("""
+            INSERT INTO control.principals
+                (tenant_id, principal_id, username, username_key, password_hash, roles)
+            SELECT 'other', principal_id, 'other-admin', 'other-admin', password_hash, roles
+            FROM control.principals WHERE tenant_id = 'default'
+            """)
+        conn.execute("""
+            INSERT INTO control.policies (tenant_id, policy_version, rules_jsonb, active)
+            SELECT 'other', policy_version, rules_jsonb, active
+            FROM control.policies WHERE tenant_id = 'default'
+            """)
+
+    monkeypatch.setenv("DATABASE_URL", kb_settings.database_url)
+    monkeypatch.setenv("NEXA_DEFAULT_TENANT_ID", "other")
+    governance = wire_api().governance
+    assert governance is not None
+    assert governance.default_tenant_id == "other"
+    issued = await governance.authenticate("other", "other-admin", ADMIN_PASSWORD)
+    assert issued.security_context.principal_id == signed_in.json()["id"]
+
+    path = f"/chat/sessions/{session['session_id']}"
+    with TestClient(app) as inner:
+        browser = BrowserClient(inner)
+        assert browser.login("other-admin", ADMIN_PASSWORD).status_code == 401
+        inner.cookies.set(kb_settings.cookie_name, issued.token)
+        browser.csrf_token = issued.csrf_token
+        assert browser.get("/chat/sessions").status_code == 401
+        assert browser.get(f"/api{path}/messages").status_code == 401
+        assert browser.delete(path).status_code == 401
+
+    with TestClient(app) as inner:
+        browser = BrowserClient(inner)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        assert browser.get("/chat/sessions").json()["sessions"] == [session]
+        history = browser.get(f"{path}/messages")
+        assert history.status_code == 200
+        assert "旧会话内容" in history.text
+
+
+def test_health_rechecks_the_control_schema_after_startup(
+    client: BrowserClient, kb_settings: Settings, database_url: str
+) -> None:
+    paths = ("/health", "/api/health")
+    with psycopg.connect(kb_settings.database_url, autocommit=True) as conn:
+        for path in paths:
+            assert client.get(path).json() == {"status": "ok"}
+        conn.execute("UPDATE control.alembic_version SET version_num = '0002'")
+        for path in paths:
+            response = client.get(path)
+            assert response.status_code == 503
+            assert response.json() == {"status": "not_ready"}
+        conn.execute("UPDATE control.alembic_version SET version_num = '0003'")
+        for path in paths:
+            assert client.get(path).status_code == 200
+        allow_connections = sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS ").format(
+            sql.Identifier(conn.info.dbname)
+        )
+        with psycopg.connect(database_url, autocommit=True) as maintenance:
+            maintenance.execute(allow_connections + sql.SQL("false"))
+            try:
+                for path in paths:
+                    assert client.get(path).status_code == 503
+            finally:
+                maintenance.execute(allow_connections + sql.SQL("true"))
+        for path in paths:
+            assert client.get(path).status_code == 200
+        conn.execute("DROP TABLE control.alembic_version")
+        for path in paths:
+            assert client.get(path).status_code == 503
+
+
 @pytest.mark.parametrize(
     ("path", "status", "headers", "at_31_minutes"),
     [
@@ -405,6 +494,58 @@ def test_idle_renewal_follows_response(
         )
         clock.advance(timedelta(minutes=2))
         assert browser.get("/auth/me").status_code == at_31_minutes
+
+
+def test_idle_renewal_storage_failure_returns_redacted_503(
+    kb_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(
+        kb_settings,
+        embedder_factory=lambda _: FakeEmbedder(),
+        chat_factory=lambda _: FakeChat(intent="chitchat"),
+    )
+    clock = FrozenClock()
+    app.state.clock = clock
+    initial = clock.now()
+    with (
+        TestClient(app) as inner,
+        psycopg.connect(kb_settings.database_url, autocommit=True) as conn,
+    ):
+        browser = BrowserClient(inner)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        (digest,) = conn.execute("SELECT token_digest FROM control.auth_sessions").fetchone()
+        conn.execute("""
+            CREATE FUNCTION control.reject_touch() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'session row detail' USING DETAIL = NEW::text;
+            END;
+            $$;
+            CREATE TRIGGER reject_touch BEFORE UPDATE OF last_seen_at ON control.auth_sessions
+            FOR EACH ROW EXECUTE FUNCTION control.reject_touch();
+            """)
+        clock.advance(timedelta(minutes=29))
+        for response in (
+            browser.get("/users"),
+            browser.post("/chat", json={"question": "你好"}),
+        ):
+            assert response.status_code == 503
+            assert response.json() == {"detail": "认证服务暂不可用。"}
+            assert response.headers["cache-control"] == "no-store"
+        assert browser.get("/chat/sessions", headers={"X-Nexa-Poll": "1"}).json() == {
+            "sessions": []
+        }
+        assert conn.execute("SELECT last_seen_at FROM control.auth_sessions").fetchone() == (
+            initial,
+        )
+        clock.advance(timedelta(minutes=2))
+        assert browser.get("/auth/me").status_code == 401
+        assert inner.cookies.get(kb_settings.cookie_name) not in caplog.text
+        assert browser.csrf_token not in caplog.text
+    assert "会话存储暂不可用" in caplog.text
+    assert "session row detail" not in caplog.text
+    assert digest not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_last_admin_uses_effective_policy(client: BrowserClient, kb_settings: Settings) -> None:

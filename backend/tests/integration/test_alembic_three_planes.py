@@ -13,6 +13,8 @@ from psycopg.errors import (
     RaiseException,
     UniqueViolation,
 )
+from sqlalchemy.engine import make_url
+from tests.integration.conftest import temp_database_url as database_fixture
 
 from nexa.l6_adapters.db.alembic_runner import alembic_head, upgrade_db
 from nexa.l6_adapters.db.baseline import verify_db_baseline
@@ -252,3 +254,50 @@ def test_upgrade_rejects_inherited_audit_mutation_grants(
             conn.execute(sql.SQL("DROP OWNED BY {}").format(parent))
             conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(child_ident))
             conn.execute(sql.SQL("DROP ROLE {}").format(parent))
+
+
+@pytest.mark.parametrize("app_is_owner", [True, False], ids=["owner", "owner-member"])
+def test_upgrade_rejects_audit_owner_access(
+    temp_database_url: str, monkeypatch: pytest.MonkeyPatch, app_is_owner: bool
+) -> None:
+    suffix = uuid4().hex
+    owner = f"nexa_owner_{suffix}"
+    member = f"nexa_member_{suffix}"
+    owner_ident = sql.Identifier(owner)
+    member_ident = sql.Identifier(member)
+    url = make_url(temp_database_url)
+    owner_url = url.update_query_dict({"options": f"-crole={owner}"}).render_as_string(
+        hide_password=False
+    )
+    with psycopg.connect(temp_database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} NOSUPERUSER").format(owner_ident))
+        try:
+            conn.execute(
+                sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                    sql.Identifier(url.database), owner_ident
+                )
+            )
+            if not app_is_owner:
+                conn.execute(sql.SQL("CREATE ROLE {} IN ROLE {}").format(member_ident, owner_ident))
+            monkeypatch.setenv("NEXA_DB_APP_ROLE", owner if app_is_owner else member)
+            with pytest.raises(RuntimeError, match="owner of control.audit_logs"):
+                upgrade_db(owner_url)
+            assert conn.execute("SELECT to_regclass('control.audit_logs')").fetchone() == (None,)
+        finally:
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(member_ident))
+            conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(owner_ident))
+            conn.execute(sql.SQL("DROP ROLE {}").format(owner_ident))
+
+
+def test_temp_database_fixture_skips_without_createdb(database_url, monkeypatch) -> None:
+    role = f"nexa_no_createdb_{uuid4().hex}"
+    role_ident = sql.Identifier(role)
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} NOSUPERUSER NOCREATEDB").format(role_ident))
+        try:
+            restricted = make_url(database_url).update_query_dict({"options": f"-crole={role}"})
+            monkeypatch.setenv("DATABASE_URL", restricted.render_as_string(hide_password=False))
+            with pytest.raises(pytest.skip.Exception, match="无 CREATEDB 权限"):
+                next(database_fixture.__wrapped__())
+        finally:
+            conn.execute(sql.SQL("DROP ROLE {}").format(role_ident))

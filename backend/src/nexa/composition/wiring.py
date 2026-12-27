@@ -16,6 +16,8 @@ from .container import (
 )
 from .settings import NexaSettings, RuntimeRole
 
+_LEGACY_DATA_TENANT_ID = "default"  # Alembic 0003 imports unscoped legacy rows here.
+
 
 def build_container(
     role: RuntimeRole,
@@ -25,6 +27,8 @@ def build_container(
     legacy_schema: str | None = None,
 ) -> AppContainer:
     settings = settings or NexaSettings.from_env()
+    if legacy_schema is not None:
+        settings = replace(settings, default_tenant_id=_LEGACY_DATA_TENANT_ID)
     store = policy = governance = None
     if settings.database_url:
         store = PostgresControlRepository(

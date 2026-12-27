@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -71,18 +72,25 @@ class _NoStoreProtected:
                     and getattr(request.state, "authenticated_business_request", False)
                     and should_touch(request)
                 ):
-                    try:
-                        await auth_service(request).touch_session(
-                            request.state.security_context, request.state.principal.token_digest
-                        )
-                    except ControlStoreUnavailableError:
-                        logger.exception("会话续期失败")
+                    await auth_service(request).touch_session(
+                        request.state.security_context, request.state.principal.token_digest
+                    )
                 MutableHeaders(scope=message)["Cache-Control"] = "no-store"
                 response_started = True
             await send(message)
 
         try:
             await self.app(scope, receive, send_no_store)
+        except ControlStoreUnavailableError:
+            if response_started:
+                raise
+            logger.warning("会话存储暂不可用")
+            response = JSONResponse(
+                status_code=503,
+                content={"detail": "认证服务暂不可用。"},
+                headers={"Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
         except HTTPException:
             raise
         except Exception:
@@ -275,12 +283,21 @@ def create_app(
     app.add_middleware(_NoStoreProtected)
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
-
     @app.get("/api/health")
-    def health_with_api_prefix() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> JSONResponse:
+        loaded: Settings | None = app.state.settings
+        if loaded is not None:
+            try:
+                with psycopg.connect(loaded.database_url, connect_timeout=2) as conn:
+                    conn.execute("SET LOCAL statement_timeout = '1s'")
+                    require_alembic_head(conn)
+            except (psycopg.Error, RuntimeError):
+                pass
+            else:
+                return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {"status": "not_ready"}, status_code=503, headers={"Cache-Control": "no-store"}
+        )
 
     include_business_routers(app)
     assert_routes_classified(app)
