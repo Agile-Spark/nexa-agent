@@ -864,3 +864,162 @@ async def test_local_embedding_abandoned_waiters_never_encode(tmp_path, monkeypa
         release.set()
     assert (await asyncio.wait_for(following, timeout=2)).vectors[0] == pytest.approx((0.6, 0.8))
     assert submitted == encoded == ["running", "following"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("constraint", [{"minLength": 5}, {}])
+async def test_anthropic_strict_response_schema_checks_array_item_constraints(
+    config_path, monkeypatch, stream, constraint
+):
+    config = yaml.safe_load(config_path.read_text())
+    entry = config["model_list"][0]
+    entry["model_info"] = {"supports_structured_output": True}
+    entry["litellm_params"]["model"] = "anthropic/claude-sonnet-4-5-20250929"
+    config_path.write_text(yaml.safe_dump(config))
+    send = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = load_model_config(config_path)
+    provider = LiteLLMModelProvider(runtime)
+    client = ModelGateway(provider, ModelRouter(runtime.router))
+    request = ChatRequest(
+        "chat",
+        ({"role": "user", "content": "hello"},),
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Result",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "values": {"type": "array", "items": {"type": "string", **constraint}}
+                    },
+                    "required": ["values"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    )
+    if constraint:
+        with pytest.raises(StructuredOutputUnsupportedError, match="weaken response constraints"):
+            if stream:
+                await anext(client.astream(request))
+            else:
+                await client.acomplete(request)
+    else:
+        provider.validate_chat_request(request)
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_native_tools_skip_ollama_generate_for_openai_peer(config_path, monkeypatch, stream):
+    config = yaml.safe_load(config_path.read_text())
+    config["router_settings"].update(num_retries=0, routing_strategy="round-robin")
+    entry = config["model_list"][0]
+    entry["model_info"] = {"supports_tools": True}
+    config["model_list"].insert(
+        0, {**entry, "litellm_params": {**entry["litellm_params"], "model": "ollama/llama3"}}
+    )
+    config_path.write_text(yaml.safe_dump(config))
+    sent = []
+    records = []
+
+    class Ledger:
+        async def record(self, *entry):
+            records.append(entry)
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        sent.append(json.loads(request.content))
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"},
+        }
+        if stream:
+            call["index"] = 0
+        payload = {
+            "id": "test-completion",
+            "object": "chat.completion.chunk" if stream else "chat.completion",
+            "model": "actual-snapshot",
+            "created": 1,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "delta" if stream else "message": {"role": "assistant", "tool_calls": [call]},
+                }
+            ],
+        }
+        if stream:
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n",
+            )
+        return httpx.Response(200, request=request, json=payload)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = load_model_config(config_path)
+    client = ModelGateway(
+        LiteLLMModelProvider(runtime), ModelRouter(runtime.router), ledger_hook=Ledger()
+    )
+    tools = ({"type": "function", "function": {"name": "lookup"}},)
+    request = ChatRequest(
+        "chat", ({"role": "user", "content": "hello"},), tools=tools, tool_choice="required"
+    )
+    if stream:
+        result = [event async for event in client.astream(request)][-1]
+    else:
+        result = await client.acomplete(request)
+    assert result.tool_calls == (ToolCall("call_1", "lookup", {}),)
+    (body,) = sent
+    assert body["model"] == "gpt-4o-mini"
+    assert body["tools"] == list(tools) and body["tool_choice"] == "required"
+    assert [(entry[2], entry[3], entry[-1]) for entry in records] == [(1, "openai", "success")]
+
+
+@pytest.mark.parametrize("choice", [None, {"index": 0, "delta": 42}, {"index": 0}])
+async def test_openai_malformed_sse_choice_is_nonretryable(config_path, monkeypatch, choice):
+    config = yaml.safe_load(config_path.read_text())
+    config["router_settings"]["num_retries"] = 2
+    config_path.write_text(yaml.safe_dump(config))
+    sent = []
+    records = []
+
+    class Ledger:
+        async def record(self, *entry):
+            records.append(entry)
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        sent.append(request)
+        payload = {
+            "id": "test-completion",
+            "object": "chat.completion.chunk",
+            "model": "actual-snapshot",
+            "created": 1,
+            "choices": [choice],
+        }
+        final = {**payload, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {json.dumps(payload)}\n\ndata: {json.dumps(final)}\n\ndata: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = load_model_config(config_path)
+    client = ModelGateway(
+        LiteLLMModelProvider(runtime), ModelRouter(runtime.router), ledger_hook=Ledger()
+    )
+    request = ChatRequest("chat", ({"role": "user", "content": "hello"},))
+    events = []
+    with pytest.raises(ModelResponseError):
+        async for event in client.astream(request):
+            events.append(event)
+    assert not events
+    assert len(sent) == 1
+    assert [(entry[2], entry[-1]) for entry in records] == [(1, "error")]

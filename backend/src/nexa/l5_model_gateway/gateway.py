@@ -228,8 +228,10 @@ def _strict_revalidate(value: Any, annotation: Any) -> None:
             except (TypeError, ValueError):
                 continue
         raise TypeError("strict union validation failed")
-    if value is None:
-        raise TypeError("strict value cannot be None")
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        nested = TypeAdapter(annotation).validate_python(value, strict=True)
+        _strict_revalidate_model(nested, annotation)
+        return
     if dataclasses.is_dataclass(annotation):
         if not isinstance(value, annotation):
             raise TypeError("strict dataclass validation failed")
@@ -312,7 +314,6 @@ def _validate_tool_finish(
     *,
     tool_choice: str | Mapping[str, Any] | None,
     requested: bool,
-    stream: bool = False,
 ) -> None:
     choice = tool_choice
     required = choice == "required"
@@ -329,8 +330,6 @@ def _validate_tool_finish(
         raise ToolArgumentsValidationError("Tool call finish reason without any tool calls")
     if (calls or requested) and finish not in (None, "stop", *_TOOL_FINISH_REASONS):
         raise ToolArgumentsValidationError("Incomplete tool calls")
-    if stream and calls and finish is None:
-        raise ToolArgumentsValidationError("Incomplete stream tool calls")
 
 
 @dataclass
@@ -551,7 +550,7 @@ class ModelGateway:
                 calls = tool_calls.calls()
                 requested = bool(request.tools or request.tool_choice)
                 _validate_tool_finish(
-                    finish, calls, tool_choice=request.tool_choice, requested=requested, stream=True
+                    finish, calls, tool_choice=request.tool_choice, requested=requested
                 )
                 attempt.retry_allowed = False
                 response = await self._finalize_response(
@@ -572,7 +571,6 @@ class ModelGateway:
                     response.tool_calls,
                     tool_choice=request.tool_choice,
                     requested=requested,
-                    stream=True,
                 )
             if attempt.error is not None:
                 continue

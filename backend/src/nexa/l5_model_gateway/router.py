@@ -100,14 +100,12 @@ class ModelRouter:
             return start % len(group)
         return 0
 
-    def _admit(self, spec: ModelDeploymentSpec) -> _Circuit | None:
-        circuit = self._circuits[spec.deployment_id]
-        if circuit.opened_at is not None:
-            elapsed = self._clock() - circuit.opened_at
-            if circuit.probing or elapsed < self.config.circuit_breaker.recovery_timeout_seconds:
-                return None
-            circuit.probing = True
-        return circuit
+    def _available(self, circuit: _Circuit) -> bool:
+        return circuit.opened_at is None or (
+            not circuit.probing
+            and self._clock() - circuit.opened_at
+            >= self.config.circuit_breaker.recovery_timeout_seconds
+        )
 
     def _finish(self, attempt: _Attempt) -> None:
         circuit = attempt.circuit
@@ -161,29 +159,28 @@ class ModelRouter:
                 for _ in group:
                     spec = group[position]
                     position = (position + 1) % len(group)
-                    circuit = self._admit(spec)
-                    if circuit is not None:
+                    circuit = self._circuits[spec.deployment_id]
+                    if not self._available(circuit):
+                        continue
+                    if preflight is not None:
+                        try:
+                            result = preflight(spec)
+                            if inspect.isawaitable(result):
+                                await result
+                        except (
+                            StructuredOutputUnsupportedError,
+                            ToolCallingUnsupportedError,
+                        ) as error:
+                            preflight_error = error
+                            continue
+                    # A concurrent call can open the circuit during async preflight.
+                    if self._available(circuit):
+                        circuit.probing = circuit.opened_at is not None
                         break
                 else:
                     break
-                generation = circuit.generation
-                if preflight is not None:
-                    try:
-                        result = preflight(spec)
-                        if inspect.isawaitable(result):
-                            await result
-                    except BaseException as error:
-                        # A rejected preflight did not probe the provider.
-                        if generation == circuit.generation:
-                            circuit.probing = False
-                        if isinstance(
-                            error, (StructuredOutputUnsupportedError, ToolCallingUnsupportedError)
-                        ):
-                            preflight_error = error
-                            continue
-                        raise
                 number += 1
-                attempt = _Attempt(spec, circuit, generation, number)
+                attempt = _Attempt(spec, circuit, circuit.generation, number)
                 yield attempt
                 if attempt.error is None:
                     return

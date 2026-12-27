@@ -175,8 +175,19 @@ async def test_astream_aggregates_fragmented_and_interleaved_tool_calls_by_call_
     assert provider.closed == 1
 
 
-@pytest.mark.parametrize("invalid", ['{"count":', "[]", "{}", '{"count":"1"}', '{"count":NaN}'])
-async def test_tool_arguments_strict_validation_rejects_malformed_or_coerced_types(invalid):
+@pytest.mark.parametrize(
+    ("invalid", "stream_error"),
+    [
+        ('{"count":', "Invalid stream tool arguments"),
+        ("[]", "Stream tool arguments must be a JSON object"),
+        ("{}", "Invalid arguments for tool 'lookup'"),
+        ('{"count":"1"}', "Invalid arguments for tool 'lookup'"),
+        ('{"count":NaN}', "Invalid stream tool arguments"),
+    ],
+)
+async def test_tool_arguments_strict_validation_rejects_malformed_or_coerced_types(
+    invalid, stream_error
+):
     provider = Provider(
         ChatResponse(
             tool_calls=(ToolCall("a", "lookup", {"count": 1}), ToolCall("b", "lookup", invalid))
@@ -192,10 +203,10 @@ async def test_tool_arguments_strict_validation_rejects_malformed_or_coerced_typ
     )
     client = gateway(provider, num_retries=2)
     request = replace(REQUEST, tools=TOOLS)
-    with pytest.raises(ToolArgumentsValidationError):
+    with pytest.raises(ToolArgumentsValidationError, match="Invalid arguments for tool 'lookup'"):
         await client.acomplete(request, tool_models={"lookup": Payload})
     events = []
-    with pytest.raises(ToolArgumentsValidationError):
+    with pytest.raises(ToolArgumentsValidationError, match=stream_error):
         async for event in client.astream(request, tool_models={"lookup": Payload}):
             events.append(event)
     assert not events and len(provider.calls) == 2 and provider.closed == 1
@@ -554,20 +565,34 @@ async def test_inbound_hooks_cannot_weaken_final_native_payload(stream, change):
     assert not provider.calls
 
 
-@pytest.mark.parametrize(
-    ("reason", "has_fragments"),
-    [("tool_calls", False), ("length", False), ("content_filter", False), (None, True)],
-)
-async def test_stream_rejects_missing_tool_fragments_or_terminal_state(reason, has_fragments):
+@pytest.mark.parametrize("reason", ["tool_calls", "length", "content_filter"])
+async def test_stream_rejects_tool_finish_without_required_fragments(reason):
     ledger = Ledger()
-    deltas = (ToolCallDelta(0, "a", "lookup", "{}"),) if has_fragments else ()
-    provider = Provider([ChatStreamChunk(tool_call_deltas=deltas, finish_reason=reason)])
+    provider = Provider([ChatStreamChunk(finish_reason=reason)])
     events = []
     with pytest.raises(ToolArgumentsValidationError):
         async for event in gateway(provider, ledger=ledger).astream(replace(REQUEST, tools=TOOLS)):
             events.append(event)
     assert not events
     assert len(ledger.records) == 1 and ledger.records[0][-1] == "error"
+
+
+async def test_stream_validates_tool_calls_at_normal_exhaustion_without_finish_reason():
+    ledger = Ledger()
+    provider = Provider(
+        [
+            ChatStreamChunk(tool_call_deltas=(ToolCallDelta(0, "a", "lookup", '{"count":'),)),
+            ChatStreamChunk(tool_call_deltas=(ToolCallDelta(0, arguments_delta="2}"),)),
+        ]
+    )
+    events = await collect(
+        gateway(provider, ledger=ledger).astream(
+            replace(REQUEST, tools=TOOLS), tool_models={"lookup": Payload}
+        )
+    )
+    assert [event.kind for event in events] == ["tool_calls", "completed"]
+    assert events[0].tool_calls == events[1].tool_calls == (ToolCall("a", "lookup", {"count": 2}),)
+    assert len(ledger.records) == 1 and ledger.records[0][-1] == "success"
 
 
 @pytest.mark.parametrize("reason", ["length", "content_filter"])
@@ -736,6 +761,57 @@ async def test_outbound_hook_strictly_revalidates_heterogeneous_tuple(stream, pa
         assert [record[-1] for record in ledger.records] == ["error"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("count", [2, "2"])
+async def test_outbound_hook_revalidates_dataclass_inside_tuple_model(stream, count):
+    class Result(BaseModel):
+        pair: tuple[int, NestedPayload]
+
+    class Hook(NoopModelHook):
+        async def after_response(self, request, response):
+            object.__setattr__(response.parsed.pair[1].child, "count", count)
+            return response
+
+    content = '{"pair":[1,{"child":{"count":1}}]}'
+    provider = Provider([ChatStreamChunk(text_delta=content)] if stream else ChatResponse(content))
+    ledger = Ledger()
+    client = gateway(provider, hooks=(Hook(),), ledger=ledger)
+
+    async def invoke():
+        if stream:
+            return (await collect(client.astream(REQUEST, response_model=Result)))[-1]
+        return await client.acomplete(REQUEST, response_model=Result)
+
+    if type(count) is int:
+        assert (await invoke()).parsed.pair[1].child.count == 2
+        assert [record[-1] for record in ledger.records] == ["success"]
+    else:
+        with pytest.raises(StructuredOutputValidationError, match="model hook"):
+            await invoke()
+        assert [record[-1] for record in ledger.records] == ["error"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_outbound_hook_accepts_none_at_a_fixed_tuple_position(stream):
+    class Result(BaseModel):
+        pair: tuple[int, None]
+
+    class Hook(NoopModelHook):
+        async def after_response(self, request, response):
+            return replace(response, parsed=Result.model_validate({"pair": (2, None)}, strict=True))
+
+    content = '{"pair":[1,null]}'
+    provider = Provider([ChatStreamChunk(text_delta=content)] if stream else ChatResponse(content))
+    ledger = Ledger()
+    client = gateway(provider, hooks=(Hook(),), ledger=ledger)
+    if stream:
+        result = (await collect(client.astream(REQUEST, response_model=Result)))[-1]
+    else:
+        result = await client.acomplete(REQUEST, response_model=Result)
+    assert result.parsed.pair == (2, None)
+    assert [record[-1] for record in ledger.records] == ["success"]
+
+
 async def test_generated_strict_schema_rejects_open_objects_before_calling_provider():
     class AllowsExtra(BaseModel):
         model_config = ConfigDict(extra="allow")
@@ -873,3 +949,77 @@ async def test_failed_half_open_preflight_leaves_probe_available(stream, error_t
     assert await invoke(REQUEST) == "recovered"
     assert len(provider.calls) == 2
     assert [record[-1] for record in ledger.records] == ["error", "success"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_structured_preflight_rejection_leaves_peer_available_without_retries(stream):
+    peer = replace(BACKUP, logical_model=PRIMARY.logical_model)
+    checked = []
+
+    class PreflightProvider(Provider):
+        async def validate_chat_request(self, request, *, deployment):
+            assert request.response_format["json_schema"]["strict"] is True
+            checked.append(deployment)
+            if deployment == PRIMARY.deployment_id:
+                raise StructuredOutputUnsupportedError("unsupported")
+
+    content = '{"count":2}'
+    provider = PreflightProvider(
+        [ChatStreamChunk(text_delta=content)] if stream else ChatResponse(content)
+    )
+    ledger = Ledger()
+    client = gateway(provider, deployments=(PRIMARY, peer), ledger=ledger, num_retries=0)
+    if stream:
+        result = (await collect(client.astream(REQUEST, response_model=Payload)))[-1]
+    else:
+        result = await client.acomplete(REQUEST, response_model=Payload)
+    assert result.parsed == Payload(count=2)
+    assert checked == [PRIMARY.deployment_id, peer.deployment_id]
+    assert [deployment for _, deployment in provider.calls] == [peer.deployment_id]
+    assert [(entry[2], entry[-1]) for entry in ledger.records] == [(1, "success")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_suspended_preflight_cannot_call_a_deployment_that_opened(stream):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PreflightProvider(Provider):
+        async def validate_chat_request(self, request, *, deployment):
+            if request.run_id == "paused":
+                entered.set()
+                await release.wait()
+
+    failure = ModelUnavailableError("open")
+    provider = PreflightProvider(
+        *(
+            [[failure], [ChatStreamChunk(text_delta="unexpected")]]
+            if stream
+            else [failure, ChatResponse("unexpected")]
+        )
+    )
+    ledger = Ledger()
+    client = gateway(
+        provider, ledger=ledger, clock=lambda: 0, circuit_breaker=CircuitBreakerConfig(1, 5)
+    )
+
+    async def invoke(request):
+        if stream:
+            return await collect(client.astream(request))
+        return await client.acomplete(request)
+
+    pending = asyncio.create_task(invoke(replace(REQUEST, run_id="paused")))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        with pytest.raises(ModelUnavailableError, match="open"):
+            await invoke(REQUEST)
+        with pytest.raises(CircuitBreakerOpenError):
+            await invoke(REQUEST)
+        release.set()
+        with pytest.raises(CircuitBreakerOpenError):
+            await pending
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+    assert len(provider.calls) == 1
+    assert [(entry[0], entry[-1]) for entry in ledger.records] == [(REQUEST.run_id, "error")]

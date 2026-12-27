@@ -8,7 +8,9 @@ from dataclasses import replace
 from typing import Any
 
 import litellm
+import openai
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from pydantic import BaseModel
 
 from ...contracts.errors import (
     ModelNotRegisteredError,
@@ -213,6 +215,28 @@ def _stream_chunk(
     )
 
 
+async def _checked_openai_stream(stream: openai.AsyncStream) -> AsyncIterator[Any]:
+    # LiteLLM may discard or misclassify malformed choices during normalization.
+    async with stream:
+        async for chunk in stream:
+            choices = _get(chunk, "choices")
+            if not isinstance(choices, (list, tuple)) or len(choices) > 1:
+                raise openai.APIResponseValidationError(stream.response, body=None)
+            for choice in choices:
+                index = _get(choice, "index")
+                delta = _get(choice, "delta")
+                finish = _get(choice, "finish_reason")
+                if (
+                    type(index) is not int
+                    or index != 0
+                    or (delta is not None and not isinstance(delta, (Mapping, BaseModel)))
+                    or (finish is not None and not isinstance(finish, str))
+                    or (delta is None and not finish)
+                ):
+                    raise openai.APIResponseValidationError(stream.response, body=None)
+            yield chunk
+
+
 def _bedrock_native_output(fields: Any) -> bool:
     match fields:
         case (
@@ -245,20 +269,14 @@ def _schema_has_nontrivial_constraints(schema: Any) -> bool:
     }
     if constraint_keys & schema.keys():
         return True
-    for key in (
-        "properties",
-        "$defs",
-        "definitions",
-        "items",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-    ):
-        value = schema.get(key)
-        values = value.values() if isinstance(value, Mapping) else (value,)
-        if any(_schema_has_nontrivial_constraints(item) for item in values):
+    for key in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
+        children = schema.get(key)
+        if isinstance(children, Mapping) and any(
+            _schema_has_nontrivial_constraints(item) for item in children.values()
+        ):
+            return True
+    for key in ("items", "contains", "not", "if", "then", "else", "additionalProperties"):
+        if _schema_has_nontrivial_constraints(schema.get(key)):
             return True
     for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
         if any(_schema_has_nontrivial_constraints(item) for item in schema.get(key, ())):
@@ -443,6 +461,10 @@ class LiteLLMModelProvider:
                 raise ModelResponseError("Provider did not return an async stream")
             close = getattr(stream, "aclose", None)
             sdk_stream = stream if isinstance(stream, CustomStreamWrapper) else None
+            if sdk_stream is not None and isinstance(
+                sdk_stream.completion_stream, openai.AsyncStream
+            ):
+                sdk_stream.completion_stream = _checked_openai_stream(sdk_stream.completion_stream)
             observed_usage = None
             observed_model = target.provider_model
             try:

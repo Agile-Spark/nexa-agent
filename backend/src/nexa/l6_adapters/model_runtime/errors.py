@@ -15,6 +15,9 @@ from ...contracts.errors import (
 def translate_provider_error(error: BaseException) -> BaseException:
     if isinstance(error, (ModelGatewayError, CancelledError, GeneratorExit)):
         return error
+    # LiteLLM can remap a stream decoder's validation error before wrapping it.
+    if isinstance(error.__context__, openai.APIResponseValidationError):
+        return ModelResponseError("Model provider returned an invalid response")
     if isinstance(error, MidStreamFallbackError) and error.original_exception is not None:
         original = error.original_exception
         cause = original.__context__
