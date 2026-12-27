@@ -183,7 +183,7 @@ def test_architecture_negative_probes_are_isolated_and_executable(tmp_path):
         "x1_governance",
         "x2_observability",
     ):
-        for driver in ("psycopg", "litellm", "llama_index", "procrastinate"):
+        for driver in ("psycopg", "litellm", "openai", "llama_index", "procrastinate"):
             isolated = _sandbox(tmp_path / f"{layer}_{driver}")
             target = _probe(isolated, f"nexa/{layer}/_driver_probe.py", f"import {driver}\n")
             result = _run(

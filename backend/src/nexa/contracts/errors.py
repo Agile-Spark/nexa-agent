@@ -70,3 +70,47 @@ class IdempotencyConflictError(DomainError):
 
 class InvalidCursorError(DomainError):
     code = "invalid_cursor"
+
+
+class ModelGatewayError(DomainError):
+    code = "model_gateway_error"
+
+
+class ModelNotRegisteredError(ModelGatewayError):
+    code = "model_not_registered"
+
+
+class ModelUnavailableError(ModelGatewayError):
+    code = "model_unavailable"
+
+
+class ModelTimeoutError(ModelUnavailableError):
+    code = "model_timeout"
+
+
+class ModelRequestError(ModelGatewayError):
+    code = "model_request_error"
+
+
+class ModelResponseError(ModelGatewayError):
+    code = "model_response_error"
+
+
+class StructuredOutputUnsupportedError(ModelRequestError):
+    code = "structured_output_unsupported"
+
+
+class ToolCallingUnsupportedError(ModelRequestError):
+    code = "tool_calling_unsupported"
+
+
+class StructuredOutputValidationError(ModelResponseError):
+    code = "structured_output_validation_error"
+
+
+class ToolArgumentsValidationError(ModelResponseError):
+    code = "tool_arguments_validation_error"
+
+
+class CircuitBreakerOpenError(ModelUnavailableError):
+    code = "circuit_breaker_open"

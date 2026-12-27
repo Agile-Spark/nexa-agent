@@ -10,6 +10,7 @@ dependencies = [
     "uvicorn>=0.32",
     "psycopg[binary]>=3.2",
     "pgvector>=0.3",
+    "pydantic>=2",
     "pydantic-settings>=2.6",
     "pymupdf>=1.24",
     "pdfplumber>=0.11",
@@ -73,6 +74,7 @@ select = ["E", "F", "I", "UP", "B", "TID251"]
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "psycopg".msg = "Use nexa contracts ports for database access."
 "psycopg_pool".msg = "Use nexa contracts ports for database access."
+"openai".msg = "Use ModelProviderPort through l6_adapters."
 "litellm".msg = "Use ModelProviderPort through l6_adapters."
 "llama_index".msg = "Use contracts ports through l6_adapters."
 "procrastinate".msg = "Use JobQueuePort through l6_adapters."
@@ -93,7 +95,7 @@ include_external_packages = true
 name = "contracts-zero-internal-and-driver-deps"
 type = "forbidden"
 source_modules = ["nexa.contracts"]
-forbidden_modules = ["entrypoints", "nexa.composition", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability", "psycopg", "psycopg_pool", "litellm", "llama_index", "procrastinate"]
+forbidden_modules = ["entrypoints", "nexa.composition", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability", "psycopg", "psycopg_pool", "litellm", "openai", "llama_index", "procrastinate"]
 allow_indirect_imports = false
 
 [[tool.importlinter.contracts]]
@@ -199,5 +201,5 @@ allow_indirect_imports = false
 name = "no-external-drivers-outside-l6"
 type = "forbidden"
 source_modules = ["nexa.contracts", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.x1_governance", "nexa.x2_observability"]
-forbidden_modules = ["psycopg", "psycopg_pool", "litellm", "llama_index", "procrastinate"]
+forbidden_modules = ["psycopg", "psycopg_pool", "litellm", "openai", "llama_index", "procrastinate"]
 allow_indirect_imports = false

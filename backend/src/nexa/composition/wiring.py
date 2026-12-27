@@ -1,13 +1,18 @@
 # ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from ..contracts.errors import ModelRequestError
+from ..contracts.model import ModelDeploymentSpec
+from ..contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
 from ..contracts.run import Scenario
+from ..l5_model_gateway import ModelGateway, ModelHook, ModelRouter
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
 from ..l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
@@ -32,6 +37,59 @@ from .settings import NexaSettings, RuntimeRole
 _LEGACY_DATA_TENANT_ID = "default"  # Alembic 0003 imports unscoped legacy rows here.
 
 
+def build_model_gateway(
+    settings: NexaSettings,
+    *,
+    ledger_hook: RunLedgerHook | None = None,
+    hooks: Sequence[ModelHook] = (),
+) -> ModelGatewayPort | None:
+    if not settings.model_config_path:
+        return None
+    from ..l6_adapters.model_runtime import (
+        LiteLLMModelProvider,
+        LocalBgeM3Config,
+        LocalBgeM3Embedder,
+        load_model_config,
+    )
+
+    config = load_model_config(settings.model_config_path)
+    local_embedder = None
+    deployments = config.router.deployments
+    if settings.embedding_provider not in {"local", "litellm"}:
+        raise ModelRequestError("Unsupported embedding provider")
+    if settings.embedding_provider == "local" or any(
+        spec.provider == "local" and spec.capability == "embedding" for spec in deployments
+    ):
+        local_embedder = LocalBgeM3Embedder(
+            LocalBgeM3Config(
+                model_name=settings.embedding_model,
+                model_dir=Path(settings.local_embedding_model_dir)
+                if settings.local_embedding_model_dir
+                else None,
+                device=settings.local_embedding_device,
+                dim=settings.local_embedding_dim,
+                batch_size=settings.local_embedding_batch_size,
+            )
+        )
+    if settings.embedding_provider == "local" and not any(
+        spec.logical_model == settings.embedding_model and spec.capability == "embedding"
+        for spec in deployments
+    ):
+        deployment_id = f"{settings.embedding_model}#local"
+        if any(spec.deployment_id == deployment_id for spec in deployments):
+            raise ModelRequestError("Local embedding deployment_id is already registered")
+        local = ModelDeploymentSpec(
+            deployment_id, settings.embedding_model, "local", settings.embedding_model, "embedding"
+        )
+        config = replace(config, router=replace(config.router, deployments=(*deployments, local)))
+    return ModelGateway(
+        LiteLLMModelProvider(config, local_embedder=local_embedder),
+        ModelRouter(config.router),
+        ledger_hook=ledger_hook,
+        hooks=hooks,
+    )
+
+
 def build_container(
     role: RuntimeRole,
     settings: NexaSettings | None = None,
@@ -43,6 +101,7 @@ def build_container(
     settings = settings or NexaSettings.from_env()
     if legacy_schema is not None:
         settings = replace(settings, default_tenant_id=_LEGACY_DATA_TENANT_ID)
+    model_gateway = build_model_gateway(settings)
     store = policy = governance = None
     if settings.database_url:
         store = PostgresControlRepository(
@@ -104,6 +163,7 @@ def build_container(
         settings,
         PlaceholderReadPort(),
         ReplayBlockedWritePort() if role == "offline_replay" else PlaceholderWritePort(),
+        model_gateway=model_gateway,
         control_store=store,
         policy_engine=policy,
         audit_log=store,
