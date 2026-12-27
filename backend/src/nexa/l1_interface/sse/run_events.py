@@ -70,7 +70,7 @@ async def run_events(
                     sent = event.seq
                     yield _frame(event)
                 current = await store.get_run(request.state.security_context.tenant_id, run_id)
-                if current and current.status in TERMINAL_RUN_STATUSES and sent >= current.last_seq:
+                if current and current.status in TERMINAL_RUN_STATUSES:
                     break
                 if await request.is_disconnected():
                     break

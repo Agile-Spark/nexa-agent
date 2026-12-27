@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio, hashlib, json
 from uuid import uuid4
 from nexa.contracts.errors import StaleLease, ResourceNotFoundError
+from nexa.contracts.security import SecurityContext
+from datetime import UTC, datetime, timedelta
 from nexa.contracts.run import *
 
 
@@ -45,7 +47,6 @@ class RunService:
             scene_id,
             scene_version or "default",
             manifest_digest=digest,
-            created_at=None,
         )
         result = await self.run_store.create_run_with_snapshot(
             tenant_id=ctx.tenant_id,
@@ -90,17 +91,35 @@ class RunService:
         hb = asyncio.create_task(heartbeat())
         task = asyncio.create_task(
             scenario.advance(
-                ScenarioRunContext("live", None, snapshot, run_id, run.session_id),
+                ScenarioRunContext(
+                    "live",
+                    SecurityContext(
+                        tenant_id=tenant_id,
+                        principal_id=run.principal_id,
+                        actor_id=run.principal_id,
+                        roles=frozenset(),
+                        scopes=frozenset(),
+                        allowed_kb_ids=frozenset(),
+                        request_id=f"run:{run_id}",
+                        issued_at=datetime.now(UTC),
+                        expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    ),
+                    snapshot,
+                    run_id,
+                    run.session_id,
+                ),
                 run.checkpoint_id,
                 None,
             )
         )
-        done, _ = await asyncio.wait({task}, timeout=None)
+        done, _ = await asyncio.wait({task, hb}, return_when=asyncio.FIRST_COMPLETED)
+        if hb in done and lost.is_set() and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise StaleLease("lease lost")
         hb.cancel()
         await asyncio.gather(hb, return_exceptions=True)
         if lost.is_set():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
             raise StaleLease("lease lost")
         outcome = task.result()
         statuses = {
@@ -134,5 +153,36 @@ class RunService:
             else None,
         )
         result = await self.run_store.commit_transition(cmd)
+        await self.event_relay.notify_committed(result.events)
+        return result
+
+    async def submit_approval_decision(
+        self,
+        ctx,
+        *,
+        run_id,
+        approval_id,
+        decision,
+        expected_state_version,
+        interrupt_id,
+        payload=None,
+    ):
+        cmd = ApprovalDecisionCommand(
+            tenant_id=ctx.tenant_id,
+            run_id=run_id,
+            approval_id=approval_id,
+            actor_id=ctx.principal_id,
+            decision=decision,
+            expected_state_version=expected_state_version,
+            interrupt_id=interrupt_id,
+            payload=payload or {},
+            next_job=EnqueueSpec(
+                "interactive",
+                "nexa.advance_run",
+                {"tenant_id": ctx.tenant_id, "run_id": run_id},
+                f"advance:{ctx.tenant_id}:{run_id}:v{expected_state_version + 1}",
+            ),
+        )
+        result = await self.run_store.record_approval_decision(cmd)
         await self.event_relay.notify_committed(result.events)
         return result

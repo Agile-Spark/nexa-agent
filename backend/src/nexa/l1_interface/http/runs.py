@@ -88,10 +88,10 @@ async def create_run(
     if not result.created:
         request.scope["_run_idempotent"] = True
     return CreateRunResponse(
-        result.run.run_id,
-        result.run.session_id,
-        result.run.status.value,
-        result.run.state_version,
-        result.run.snapshot_id,
-        result.run.created_at,
+        run_id=result.run.run_id,
+        session_id=result.run.session_id,
+        status=result.run.status.value,
+        state_version=result.run.state_version,
+        snapshot_id=result.run.snapshot_id,
+        created_at=result.run.created_at,
     )

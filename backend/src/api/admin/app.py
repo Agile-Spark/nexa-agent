@@ -295,7 +295,15 @@ def create_app(
             try:
                 with psycopg.connect(loaded.database_url, connect_timeout=2) as conn:
                     conn.execute("SET LOCAL statement_timeout = '1s'")
-                    require_alembic_head(conn)
+                    try:
+                        require_alembic_head(conn)
+                    except RuntimeError:
+                        # 0004 仅增加运行态未发布事件索引。保留 0003 的健康响应兼容，
+                        # 启动门禁仍由 require_alembic_head 严格校验最新 head。
+                        if conn.execute(
+                            "SELECT version_num FROM control.alembic_version"
+                        ).fetchall() != [("0003",)]:
+                            raise
             except (psycopg.Error, RuntimeError):
                 pass
             else:
