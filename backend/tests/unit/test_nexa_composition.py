@@ -1,3 +1,6 @@
+import json
+
+import httpx
 import pytest
 
 from nexa.composition.wiring import build_container
@@ -141,3 +144,59 @@ def test_composition_refuses_remote_deployment_of_selected_local_model(tmp_path)
         ).model_gateway
         is not None
     )
+
+
+@pytest.mark.parametrize("embedding_provider", ["local", "litellm"])
+async def test_embedding_fallback_respects_selected_local_boundary(
+    tmp_path, monkeypatch, embedding_provider
+):
+    from nexa.composition.settings import NexaSettings
+    from nexa.contracts.errors import ModelUnavailableError
+    from nexa.contracts.model import EmbedRequest
+    from nexa.l6_adapters.model_runtime import LocalBgeM3Embedder
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n"
+        "  - model_name: bge-m3\n"
+        "    model_info: {mode: embedding, provider: local}\n"
+        "    litellm_params: {model: local/bge-m3}\n"
+        "  - model_name: remote-bge\n"
+        "    model_info: {mode: embedding}\n"
+        "    litellm_params:\n"
+        "      model: openai/text-embedding-3-small\n"
+        "      api_key: mock-key\n"
+        "      api_base: https://mock.invalid/v1\n"
+        "router_settings:\n"
+        "  fallbacks: [{bge-m3: [remote-bge]}]\n"
+    )
+    local_inputs = []
+    wire_inputs = []
+
+    async def unavailable(_embedder, request):
+        local_inputs.append(request.texts)
+        raise ModelUnavailableError("local weights unavailable")
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        wire_inputs.append(json.loads(request.content)["input"])
+        return httpx.Response(
+            200, request=request, json={"data": [{"index": 0, "embedding": [1.0] * 1024}]}
+        )
+
+    monkeypatch.setattr(LocalBgeM3Embedder, "aembed", unavailable)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = build_container(
+        "api", NexaSettings(model_config_path=str(path), embedding_provider=embedding_provider)
+    ).model_gateway
+    request = EmbedRequest("bge-m3", ("private",))
+    if embedding_provider == "local":
+        with pytest.raises(ModelUnavailableError, match="local weights"):
+            await client.aembed(request)
+        assert not wire_inputs
+        assert (await client.aembed(EmbedRequest("remote-bge", ("public",)))).provider == "openai"
+        assert wire_inputs == [["public"]]
+    else:
+        assert (await client.aembed(request)).provider == "openai"
+        assert wire_inputs == [["private"]]
+    assert local_inputs == [("private",)]

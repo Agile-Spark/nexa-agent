@@ -295,7 +295,15 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "run_id",
             "timeout",
         },
-        ChatResponse: {"content", "tool_calls", "parsed", "usage", "provider", "model"},
+        ChatResponse: {
+            "content",
+            "tool_calls",
+            "parsed",
+            "usage",
+            "provider",
+            "model",
+            "finish_reason",
+        },
         WriteLookupResult: {"status", "provider_ref", "result_payload"},
     }
     samples = _sample_values()
@@ -460,6 +468,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "usage": Usage,
             "provider": str | None,
             "model": str | None,
+            "finish_reason": str | None,
         },
         WriteLookupResult: {
             "status": WriteLookupStatus,

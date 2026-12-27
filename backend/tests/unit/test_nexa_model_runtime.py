@@ -20,8 +20,17 @@ from nexa.contracts.errors import (
     ModelUnavailableError,
     StructuredOutputUnsupportedError,
     ToolArgumentsValidationError,
+    ToolCallingUnsupportedError,
 )
-from nexa.contracts.model import ChatRequest, EmbedRequest, RerankRequest, ToolCallDelta, Usage
+from nexa.contracts.model import (
+    ChatRequest,
+    EmbedRequest,
+    RerankRequest,
+    ToolCall,
+    ToolCallDelta,
+    Usage,
+)
+from nexa.l5_model_gateway import ModelGateway, ModelRouter
 from nexa.l6_adapters.model_runtime import (
     LiteLLMModelProvider,
     LocalBgeM3Config,
@@ -546,8 +555,9 @@ async def test_openai_native_payload_and_referenced_key_reach_wire(
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("explicit_provider", [False, True])
+@pytest.mark.parametrize("output_source", ["request", "deployment", "extra_body", "strict_tools"])
 async def test_bedrock_native_output_does_not_reach_retrying_http_path(
-    tmp_path, monkeypatch, stream, explicit_provider
+    tmp_path, monkeypatch, stream, explicit_provider, output_source
 ):
     model = "converse/anthropic.claude-sonnet-4-5-20250929-v1:0"
     path = tmp_path / "bedrock.yaml"
@@ -565,12 +575,26 @@ async def test_bedrock_native_output_does_not_reach_retrying_http_path(
               aws_secret_access_key: mock
         """)
     )
+    config = yaml.safe_load(path.read_text())
+    params = config["model_list"][0]["litellm_params"]
+    output_config = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+    if output_source == "deployment":
+        params["output_config"] = output_config
+    elif output_source == "extra_body":
+        params["extra_body"] = {"output_config": output_config}
+    path.write_text(yaml.safe_dump(config))
     provider = LiteLLMModelProvider(load_model_config(path))
     requests = []
 
     async def send(_client, request, **kwargs):
         assert request.url.host == "bedrock.mock.invalid"
         requests.append(json.loads(request.content))
+        if stream and request.url.path.endswith("/converse-stream"):
+            return httpx.Response(
+                403,
+                request=request,
+                json={"message": "Unauthorized for bedrock:InvokeModelWithResponseStream"},
+            )
         return httpx.Response(
             400,
             request=request,
@@ -581,10 +605,15 @@ async def test_bedrock_native_output_does_not_reach_retrying_http_path(
     request = ChatRequest(
         "chat",
         ({"role": "user", "content": "hello"},),
+        tools=({"type": "function", "function": {"name": "lookup", "strict": True}},)
+        if output_source == "strict_tools"
+        else (),
         response_format={
             "type": "json_schema",
             "json_schema": {"name": "Result", "schema": {"type": "object"}, "strict": True},
-        },
+        }
+        if output_source == "request"
+        else None,
     )
 
     async def invoke(req):
@@ -592,14 +621,146 @@ async def test_bedrock_native_output_does_not_reach_retrying_http_path(
             return [chunk async for chunk in provider.astream(req)]
         return await provider.acomplete(req)
 
-    with pytest.raises(StructuredOutputUnsupportedError, match="single native request"):
+    error = (
+        ToolCallingUnsupportedError
+        if output_source == "strict_tools"
+        else StructuredOutputUnsupportedError
+    )
+    with pytest.raises(error, match="single native request"):
         await invoke(request)
     assert not requests
 
+    params.pop("output_config", None)
+    params.pop("extra_body", None)
+    path.write_text(yaml.safe_dump(config))
+    provider = LiteLLMModelProvider(load_model_config(path))
     with pytest.raises(ModelRequestError):
         await invoke(ChatRequest("chat", request.messages))
     (body,) = requests
     assert "outputConfig" not in body and "toolConfig" not in body
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("model", "explicit_provider"),
+    [("ollama/llama3", None), ("llama3", "ollama"), ("ollama_chat/llama3", None)],
+)
+async def test_ollama_routes_that_drop_native_tool_params_never_reach_http(
+    config_path, monkeypatch, stream, model, explicit_provider
+):
+    config = yaml.safe_load(config_path.read_text())
+    entry = config["model_list"][0]
+    entry["model_info"] = {"provider": "accounting-alias", "supports_tools": True}
+    entry["litellm_params"]["model"] = model
+    if explicit_provider:
+        entry["litellm_params"]["custom_llm_provider"] = explicit_provider
+    config_path.write_text(yaml.safe_dump(config))
+    send = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = load_model_config(config_path)
+    client = ModelGateway(LiteLLMModelProvider(runtime), ModelRouter(runtime.router))
+    request = ChatRequest(
+        "chat",
+        ({"role": "user", "content": "hello"},),
+        tools=({"type": "function", "function": {"name": "lookup"}},),
+        tool_choice="required",
+    )
+    with pytest.raises(ToolCallingUnsupportedError, match="native tool"):
+        if stream:
+            assert not [event async for event in client.astream(request)]
+        else:
+            await client.acomplete(request)
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("stream", "reason", "arguments", "index", "expected"),
+    [
+        (False, "length", "{}", 0, ToolArgumentsValidationError),
+        (False, "content_filter", "{}", 0, ToolArgumentsValidationError),
+        (False, "tool_calls", None, 0, ToolArgumentsValidationError),
+        (True, "tool_calls", None, 0, ToolArgumentsValidationError),
+        (False, "tool_calls", "{", 0, ToolArgumentsValidationError),
+        (True, "tool_calls", "{}", -1, ModelResponseError),
+        (False, "tool_calls", "{}", 0, None),
+        (True, "tool_calls", "{}", 0, None),
+    ],
+)
+async def test_openai_tool_response_errors_keep_http_metadata(
+    config_path, monkeypatch, stream, reason, arguments, index, expected
+):
+    config = yaml.safe_load(config_path.read_text())
+    config["model_list"][0]["model_info"] = {"supports_tools": True}
+    config_path.write_text(yaml.safe_dump(config))
+    sent = []
+    recorded = []
+
+    class Ledger:
+        async def record(self, *entry):
+            recorded.append(entry)
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        sent.append(request)
+        content = {"role": "assistant"}
+        if arguments is not None:
+            call = {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": arguments},
+            }
+            if stream:
+                call["index"] = index
+            content["tool_calls"] = [call]
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        payload = {
+            "id": "test-completion",
+            "object": "chat.completion.chunk" if stream else "chat.completion",
+            "model": "actual-snapshot",
+            "created": 1,
+            "choices": [
+                {"index": 0, "finish_reason": reason, "delta" if stream else "message": content}
+            ],
+            "usage": usage,
+        }
+        if stream:
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n",
+            )
+        return httpx.Response(200, request=request, json=payload)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    runtime = load_model_config(config_path)
+    client = ModelGateway(
+        LiteLLMModelProvider(runtime), ModelRouter(runtime.router), ledger_hook=Ledger()
+    )
+    request = ChatRequest(
+        "chat",
+        ({"role": "user", "content": "hello"},),
+        tools=({"type": "function", "function": {"name": "lookup"}},),
+    )
+
+    async def invoke():
+        if stream:
+            return [event async for event in client.astream(request)][-1].tool_calls
+        return (await client.acomplete(request)).tool_calls
+
+    if expected:
+        with pytest.raises(expected):
+            await invoke()
+    else:
+        assert await invoke() == (ToolCall("call_1", "lookup", {}),)
+    assert len(sent) == len(recorded) == 1
+    assert recorded[0][2:] == (
+        1,
+        "openai",
+        "actual-snapshot",
+        Usage(10, 5, 15),
+        "error" if expected else "success",
+    )
 
 
 @pytest.mark.parametrize("queued_abort", ["timeout", "cancel"])

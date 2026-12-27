@@ -93,7 +93,12 @@ def build_model_gateway(
         config = replace(config, router=replace(config.router, deployments=(*deployments, local)))
     return ModelGateway(
         LiteLLMModelProvider(config, local_embedder=local_embedder),
-        ModelRouter(config.router),
+        ModelRouter(
+            config.router,
+            local_embedding_model=settings.embedding_model
+            if settings.embedding_provider == "local"
+            else None,
+        ),
         ledger_hook=ledger_hook,
         hooks=hooks,
     )

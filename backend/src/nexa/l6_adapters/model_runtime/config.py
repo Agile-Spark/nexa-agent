@@ -159,8 +159,9 @@ def load_model_config(path: str | Path, *, env_file: Path | None = None) -> Mode
         logical = _name(entry.get("model_name"), "model_name")
         config = _mapping(entry.get("litellm_params"), "litellm_params")
         physical = _name(config.get("model"), "litellm_params.model")
-        info = _mapping(entry.get("model_info", {}), "model_info")
-        mode = info.get("mode", "chat")
+        raw_info = entry.get("model_info")
+        info = _mapping({} if raw_info is None else raw_info, "model_info")
+        mode = str(info.get("mode") or "chat").lower()
         if mode == "completion":
             mode = "chat"
         if mode not in ("chat", "embedding", "rerank"):

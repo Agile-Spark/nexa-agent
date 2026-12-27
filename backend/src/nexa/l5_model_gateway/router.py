@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from ..contracts.errors import (
     CircuitBreakerOpenError,
     ModelNotRegisteredError,
+    ModelResponseError,
     ModelUnavailableError,
     StructuredOutputUnsupportedError,
     ToolCallingUnsupportedError,
@@ -48,10 +49,15 @@ class _Attempt:
 
 class ModelRouter:
     def __init__(
-        self, config: ModelRouterConfig, *, clock: Callable[[], float] = time.monotonic
+        self,
+        config: ModelRouterConfig,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        local_embedding_model: str | None = None,
     ) -> None:
         self.config = config
         self._clock = clock
+        self._local_embedding_model = local_embedding_model
         self._deployments: dict[tuple[ModelCapability, str], list[ModelDeploymentSpec]] = (
             defaultdict(list)
         )
@@ -66,11 +72,13 @@ class ModelRouter:
     ) -> list[list[ModelDeploymentSpec]]:
         if (capability, model) not in self._deployments:
             raise ModelNotRegisteredError(f"No {capability} deployments for {model!r}")
+        local_only = capability == "embedding" and model == self._local_embedding_model
         groups = [
             [
                 spec
                 for spec in self._deployments.get((capability, name), ())
-                if not structured or spec.supports_structured_output is True
+                if (not local_only or spec.provider == "local")
+                and (not structured or spec.supports_structured_output is True)
             ]
             for name in (model, *self.config.fallbacks.get(model, ()))
         ]
@@ -169,6 +177,10 @@ class ModelRouter:
                 yield
             except (Exception, asyncio.CancelledError, GeneratorExit) as error:
                 attempt.error = error
+                if isinstance(error, ModelResponseError):
+                    attempt.provider = error.observed_provider or attempt.provider
+                    attempt.model = error.observed_model or attempt.model
+                    attempt.usage = error.observed_usage or attempt.usage
                 if not (attempt.retry_allowed and _retryable(error)):
                     raise
         finally:

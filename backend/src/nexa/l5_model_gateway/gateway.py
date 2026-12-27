@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
 from ..contracts.errors import (
     ModelRequestError,
@@ -35,29 +36,48 @@ from .router import ModelRouter, _Attempt
 
 type ToolModels = Mapping[str, type[BaseModel]]
 
+_TOOL_FINISH_REASONS = ("tool_calls", "function_call")
 
-def _strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(schema, dict):
-        return schema
+
+def _strict_schema(schema: Mapping[str, Any], *, generated: bool) -> None:
     # OpenAI strict mode requires closed objects and every property to be required.
-    for key in ("properties", "$defs"):
-        for value in schema.get(key, {}).values():
-            _strict_schema(value)
-    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
-        for value in schema.get(key, ()):
-            _strict_schema(value)
-    if isinstance(schema.get("items"), dict):
-        _strict_schema(schema["items"])
-    if schema.get("type") == "object":
-        if schema.setdefault("additionalProperties", False) is not False:
+    if schema.get("patternProperties"):
+        raise ModelRequestError("Strict response models cannot use patternProperties")
+    schema_type = schema.get("type")
+    object_type = schema_type == "object" or (
+        isinstance(schema_type, list) and "object" in schema_type
+    )
+    if object_type or {"properties", "additionalProperties"} & schema.keys():
+        closed = schema.get("additionalProperties", False if generated else None) is False
+        if not closed:
             raise ModelRequestError(
                 "Strict response models cannot allow additional object properties"
             )
-        if "properties" in schema:
-            schema["required"] = list(schema["properties"])
-    if schema.get("default") is None:
+        if generated and isinstance(schema, dict):
+            schema["additionalProperties"] = False
+            if "properties" in schema:
+                schema["required"] = list(schema["properties"])
+    if generated and isinstance(schema, dict) and schema.get("default") is None:
         schema.pop("default", None)
-    return schema
+    children = []
+    for key in ("properties", "$defs", "definitions", "dependentSchemas"):
+        bucket = schema.get(key)
+        if isinstance(bucket, Mapping):
+            children.extend(bucket.values())
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        bucket = schema.get(key)
+        if isinstance(bucket, (list, tuple)):
+            children.extend(bucket)
+    children.extend(schema.get(key) for key in ("items", "contains", "not", "if", "then", "else"))
+    for child in children:
+        if isinstance(child, Mapping):
+            _strict_schema(child, generated=generated)
+
+
+def _strict_root(schema: Mapping[str, Any], *, generated: bool) -> None:
+    if schema.get("type") != "object" or "anyOf" in schema:
+        raise ModelRequestError("Strict response schema root must be an object")
+    _strict_schema(schema, generated=generated)
 
 
 def _prepare_response_format(request: ChatRequest, response_model: type[BaseModel] | None):
@@ -65,13 +85,22 @@ def _prepare_response_format(request: ChatRequest, response_model: type[BaseMode
     if fmt is None:
         if response_model is None:
             return request
+        generated = response_model.model_json_schema()
+        ref = generated.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            definition = generated.get("$defs", {}).get(ref.removeprefix("#/$defs/"), {})
+            generated = {
+                **definition,
+                **{key: val for key, val in generated.items() if key != "$ref"},
+            }
+        _strict_root(generated, generated=True)
         return replace(
             request,
             response_format={
                 "type": "json_schema",
                 "json_schema": {
                     "name": response_model.__name__,
-                    "schema": _strict_schema(response_model.model_json_schema()),
+                    "schema": generated,
                     "strict": True,
                 },
             },
@@ -86,6 +115,7 @@ def _prepare_response_format(request: ChatRequest, response_model: type[BaseMode
         or schema.get("strict") is not True
     ):
         raise ModelRequestError("response_format must be a strict json_schema")
+    _strict_root(schema["schema"], generated=False)
     return request
 
 
@@ -138,20 +168,66 @@ def _validate_response(response: ChatResponse, model: type[BaseModel] | None, to
     )
 
 
+def _validation_input(value: Any) -> Any:
+    # Use Python field values, including excluded and aliased fields. Serializers
+    # describe output and can discard data required for validating input.
+    if isinstance(value, RootModel):
+        return _validation_input(value.root)
+    if isinstance(value, BaseModel):
+        return {key: _validation_input(item) for key, item in dict(value).items()}
+    if isinstance(value, dict):
+        return {key: _validation_input(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_validation_input(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_validation_input(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return type(value)(
+            type(item).model_validate(
+                _validation_input(item), strict=True, by_alias=False, by_name=True
+            )
+            if isinstance(item, BaseModel)
+            else item
+            for item in value
+        )
+    return value
+
+
+def _field_snapshot(value: Any) -> tuple[type, Any]:
+    # Include types so changing an int to an equal-valued bool still triggers validation.
+    if isinstance(value, BaseModel):
+        fields = value.root if isinstance(value, RootModel) else dict(value)
+        return type(value), _field_snapshot(fields)
+    if isinstance(value, Mapping):
+        return dict, tuple(
+            (_field_snapshot(key), _field_snapshot(item)) for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value), tuple(_field_snapshot(item) for item in value)
+    return type(value), value
+
+
 def _validate_hook_response(
-    response: ChatResponse, original: ChatResponse, model: type[BaseModel] | None, tools: ToolModels
+    response: ChatResponse,
+    original: ChatResponse,
+    original_fields: Any,
+    model: type[BaseModel] | None,
+    tools: ToolModels,
 ) -> ChatResponse:
     parsed = response.parsed
     if model is not None:
-        if response.content != original.content:
+        if response.content != original.content or parsed is None:
             content_parsed = _validate_structured_output(response.content, model)
         else:
             content_parsed = original.parsed
         try:
             if isinstance(parsed, BaseModel):
                 # model_validate can trust an existing instance without checking its fields.
-                parsed = parsed.model_dump(round_trip=True, warnings=False)
-            if parsed is not None:
+                if parsed is not original.parsed or _field_snapshot(parsed) != original_fields:
+                    parsed = model.model_validate(
+                        _validation_input(parsed), strict=True, by_alias=False, by_name=True
+                    )
+            elif parsed is not None:
                 parsed = model.model_validate(parsed, strict=True, by_name=True)
         except (ValueError, TypeError, RecursionError):
             raise StructuredOutputValidationError(
@@ -164,6 +240,17 @@ def _validate_hook_response(
     return replace(
         response, tool_calls=_validate_tool_calls(response.tool_calls, tools), parsed=parsed
     )
+
+
+def _validate_tool_finish(
+    finish: str | None, calls: tuple[ToolCall, ...], *, requested: bool, stream: bool = False
+) -> None:
+    if finish in _TOOL_FINISH_REASONS and not calls:
+        raise ToolArgumentsValidationError("Tool call finish reason without any tool calls")
+    if (calls or requested) and finish not in (None, "stop", *_TOOL_FINISH_REASONS):
+        raise ToolArgumentsValidationError("Incomplete tool calls")
+    if stream and calls and finish is None:
+        raise ToolArgumentsValidationError("Incomplete stream tool calls")
 
 
 @dataclass
@@ -245,19 +332,25 @@ class ModelGateway:
     ) -> tuple[ChatRequest, AsyncIterator[_Attempt]]:
         request = _prepare_response_format(request, model)
         attempts = self._chat_attempts(request)
-        original = request
+        if not self._hooks:
+            return request, attempts
+        required_format = request.response_format is not None
+        tools = deepcopy(_field_snapshot(request.tools)) if request.tools else None
+        tool_choice = (
+            deepcopy(_field_snapshot(request.tool_choice))
+            if request.tool_choice is not None
+            else None
+        )
         for hook in self._hooks:
             request = await hook.before_request(request)
-        if request is not original:
-            request = _prepare_response_format(request, model)
-            if original.response_format is not None and request.response_format is None:
-                raise ModelRequestError("A model hook removed the required response_format")
-            if (original.tools or original.tool_choice) and not (
-                request.tools or request.tool_choice
-            ):
-                raise ModelRequestError("A model hook removed the required tool calling parameters")
-            attempts = self._chat_attempts(request)
-        return request, attempts
+        if required_format and request.response_format is None:
+            raise ModelRequestError("A model hook removed the required response_format")
+        if (tools is not None and _field_snapshot(request.tools) != tools) or (
+            tool_choice is not None and _field_snapshot(request.tool_choice) != tool_choice
+        ):
+            raise ModelRequestError("A model hook changed the required tool calling parameters")
+        request = _prepare_response_format(request, model)
+        return request, self._chat_attempts(request)
 
     async def _finalize_response(
         self,
@@ -269,9 +362,10 @@ class ModelGateway:
         original = response = _validate_response(response, model, tools)
         if not self._hooks:
             return response
+        original_fields = deepcopy(_field_snapshot(original.parsed)) if model else None
         for hook in self._hooks:
             response = await hook.after_response(request, response)
-        return _validate_hook_response(response, original, model, tools)
+        return _validate_hook_response(response, original, original_fields, model, tools)
 
     def _chat_attempts(self, request: ChatRequest) -> AsyncIterator[_Attempt]:
         return self._router.attempts(
@@ -299,9 +393,13 @@ class ModelGateway:
                 attempt.usage = response.usage
                 attempt.provider, attempt.model = response.provider, response.model
                 attempt.retry_allowed = False
+                finish = response.finish_reason
+                requested = bool(request.tools or request.tool_choice)
+                _validate_tool_finish(finish, response.tool_calls, requested=requested)
                 response = await self._finalize_response(
                     request, response, response_model, tool_models or {}
                 )
+                _validate_tool_finish(finish, response.tool_calls, requested=requested)
             if attempt.error is None:
                 return response
         raise AssertionError("Router completed without a model response")
@@ -321,7 +419,6 @@ class ModelGateway:
                 text_parts = []
                 tool_calls = _StreamToolCallAccumulator()
                 finish = None
-                incomplete = False
                 received_chunk = False
                 stream = self._provider.astream(
                     request, deployment=attempt.deployment.deployment_id
@@ -335,9 +432,13 @@ class ModelGateway:
                             attempt.provider = chunk.provider
                         if chunk.model is not None:
                             attempt.model = chunk.model
-                        finish = chunk.finish_reason or finish
-                        if chunk.finish_reason not in (None, "stop", "tool_calls", "function_call"):
-                            incomplete = True
+                        reason = chunk.finish_reason
+                        if (
+                            reason is not None
+                            and finish in (None, "stop", *_TOOL_FINISH_REASONS)
+                            and (reason != "stop" or finish not in _TOOL_FINISH_REASONS)
+                        ):
+                            finish = reason
                         for delta in chunk.tool_call_deltas:
                             tool_calls.add(delta)
                         if chunk.text_delta:
@@ -347,8 +448,8 @@ class ModelGateway:
                 if not received_chunk:
                     raise ModelResponseError("Model returned an empty stream")
                 calls = tool_calls.calls()
-                if calls and incomplete:
-                    raise ToolArgumentsValidationError("Incomplete stream tool calls")
+                requested = bool(request.tools or request.tool_choice)
+                _validate_tool_finish(finish, calls, requested=requested, stream=True)
                 attempt.retry_allowed = False
                 response = await self._finalize_response(
                     request,
@@ -358,12 +459,12 @@ class ModelGateway:
                         usage=attempt.usage,
                         provider=attempt.provider,
                         model=attempt.model,
+                        finish_reason=finish,
                     ),
                     response_model,
                     tool_models or {},
                 )
-                if response.tool_calls and incomplete:
-                    raise ToolArgumentsValidationError("Incomplete stream tool calls")
+                _validate_tool_finish(finish, response.tool_calls, requested=requested, stream=True)
             if attempt.error is not None:
                 continue
             if response.tool_calls:

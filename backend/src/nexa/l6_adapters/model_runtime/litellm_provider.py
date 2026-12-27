@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from typing import Any
 
 import litellm
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
 from ...contracts.errors import (
     ModelNotRegisteredError,
@@ -16,6 +17,7 @@ from ...contracts.errors import (
     ModelUnavailableError,
     StructuredOutputUnsupportedError,
     ToolArgumentsValidationError,
+    ToolCallingUnsupportedError,
 )
 from ...contracts.model import (
     ChatRequest,
@@ -117,7 +119,34 @@ def _tool_delta(raw: Any) -> ToolCallDelta:
     )
 
 
-def _chat_response(raw: Any, deployment: ModelDeploymentSpec) -> ChatResponse:
+@contextmanager
+def _response_metadata(
+    raw: Any, deployment: ModelDeploymentSpec, *, stream: CustomStreamWrapper | None = None
+):
+    model = None
+    usage = None
+    try:
+        model = _optional_text(_get(raw, "model"), "model")
+        if stream is not None:
+            # LiteLLM puts the requested model on its synthesized chunks.
+            reported = _optional_text(
+                _get(_get(raw, "_hidden_params"), "provider_response_model"), "model"
+            )
+            model = reported or (None if model == stream.model else model)
+        usage = _usage(_get(raw, "usage"))
+        yield model, usage
+    except ModelResponseError as error:
+        error.observed_provider = deployment.provider
+        error.observed_model = model
+        error.observed_usage = usage
+        if stream is not None and usage is None:
+            # LiteLLM keeps usage on choice chunks internally until the final usage event.
+            with suppress(ModelResponseError):
+                error.observed_usage = _usage(stream.final_usage())
+        raise
+
+
+def _chat_response(raw: Any, *, provider: str, model: str, usage: Usage) -> ChatResponse:
     choices = _items(_get(raw, "choices"), "choices")
     message = _get(choices[0], "message") if choices else None
     if message is None:
@@ -131,13 +160,16 @@ def _chat_response(raw: Any, deployment: ModelDeploymentSpec) -> ChatResponse:
         tool_calls=tuple(_tool_call(item) for item in _items(calls, "tool_calls"))
         if calls is not None
         else (),
-        usage=_usage(_get(raw, "usage")) or Usage(),
-        provider=deployment.provider,
-        model=_optional_text(_get(raw, "model"), "model") or deployment.provider_model,
+        usage=usage,
+        provider=provider,
+        model=model,
+        finish_reason=_optional_text(_get(choices[0], "finish_reason"), "finish_reason"),
     )
 
 
-def _stream_chunk(raw: Any, deployment: ModelDeploymentSpec) -> ChatStreamChunk:
+def _stream_chunk(
+    raw: Any, *, provider: str, model: str | None, usage: Usage | None
+) -> ChatStreamChunk:
     choices = _items(_get(raw, "choices"), "choices")
     choice = choices[0] if choices else None
     delta = _get(choice, "delta")
@@ -150,11 +182,69 @@ def _stream_chunk(raw: Any, deployment: ModelDeploymentSpec) -> ChatStreamChunk:
         tool_call_deltas=tuple(_tool_delta(item) for item in _items(tools, "delta.tool_calls"))
         if tools is not None
         else (),
-        usage=_usage(_get(raw, "usage")),
-        provider=deployment.provider,
-        model=_optional_text(_get(raw, "model"), "model"),
+        usage=usage,
+        provider=provider,
+        model=model,
         finish_reason=finish,
     )
+
+
+def _bedrock_native_output(fields: Any) -> bool:
+    match fields:
+        case (
+            {"output_format": Mapping()}
+            | {"output_config": {"format": _}}
+            | {"outputConfig": {"textFormat": Mapping()}}
+        ):
+            return True
+    return False
+
+
+def _validate_native_chat_params(params: dict[str, Any]) -> None:
+    extra_body = params.get("extra_body")
+    extra_body = extra_body if isinstance(extra_body, Mapping) else {}
+    native_tools = {key for key in ("tools", "tool_choice") if key in params}
+    if {"tools", "tool_choice", "response_format"} & extra_body.keys():
+        raise ModelRequestError("extra_body cannot set native tool or response format parameters")
+
+    model, provider, _, _ = litellm.get_llm_provider(
+        params["model"],
+        custom_llm_provider=params.get("custom_llm_provider"),
+        api_base=params.get("api_base"),
+    )
+    if provider in ("bedrock", "bedrock_converse"):
+        # The SDK can retry with a synthetic tool, without the output schema,
+        # or over the non-streaming endpoint. Inspect deployment and body fields, too.
+        if "response_format" in params or any(
+            _bedrock_native_output(fields)
+            for fields in (
+                params,
+                extra_body,
+                params.get("additionalModelRequestFields"),
+                extra_body.get("additionalModelRequestFields"),
+            )
+        ):
+            raise StructuredOutputUnsupportedError(
+                "Bedrock structured output cannot guarantee a single native request"
+            )
+        if any(
+            _get(_get(tool, "function"), "strict") is True
+            or "strict" in (_get(tool, "toolSpec") or {})
+            for tool in params.get("tools", ())
+        ):
+            raise ToolCallingUnsupportedError(
+                "Bedrock strict tools cannot guarantee a single native request"
+            )
+    if native_tools:
+        # Ollama generate emulates tools in the prompt. Ollama chat sends tools
+        # natively but its transformation drops tool_choice.
+        if provider == "ollama" or (provider == "ollama_chat" and "tool_choice" in native_tools):
+            raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
+        supported = litellm.get_supported_openai_params(
+            model, custom_llm_provider=provider, base_model=params.get("base_model")
+        )
+        if not native_tools.issubset(supported or ()):
+            raise ToolCallingUnsupportedError("LiteLLM route cannot send native tool parameters")
 
 
 class LiteLLMModelProvider:
@@ -219,23 +309,8 @@ class LiteLLMModelProvider:
         if any(key in params for key in native_fields):
             # additional_drop_params can remove nested fields even with drop_params=False.
             params.pop("additional_drop_params", None)
-        extra_body = params.get("extra_body")
-        if isinstance(extra_body, Mapping) and any(key in extra_body for key in native_fields):
-            raise ModelRequestError(
-                "extra_body cannot set native tool or response format parameters"
-            )
-        if request.response_format is not None:
-            _, provider, _, _ = litellm.get_llm_provider(
-                params["model"],
-                custom_llm_provider=params.get("custom_llm_provider"),
-                api_base=params.get("api_base"),
-            )
-            # Bedrock can retry with a synthetic tool or switch off streaming after an HTTP error.
-            if provider in ("bedrock", "bedrock_converse"):
-                raise StructuredOutputUnsupportedError(
-                    "Bedrock structured output cannot guarantee a single native request"
-                )
-        for key in ("functions", "function_call"):
+        _validate_native_chat_params(params)
+        for key in ("functions", "function_call", "functions_unsupported_model"):
             params.pop(key, None)
         if stream:
             params["stream_options"] = {"include_usage": True}
@@ -247,7 +322,13 @@ class LiteLLMModelProvider:
         target = self._target(request.model, "chat", deployment)
         async with _translate_errors():
             raw = await litellm.acompletion(**self._chat_params(target, request, stream=False))
-            return _chat_response(raw, target)
+            with _response_metadata(raw, target) as (model, usage):
+                return _chat_response(
+                    raw,
+                    provider=target.provider,
+                    model=model or target.provider_model,
+                    usage=usage or Usage(),
+                )
 
     async def astream(
         self, request: ChatRequest, *, deployment: str | None = None
@@ -258,9 +339,14 @@ class LiteLLMModelProvider:
             if not hasattr(stream, "__aiter__"):
                 raise ModelResponseError("Provider did not return an async stream")
             close = getattr(stream, "aclose", None)
+            sdk_stream = stream if isinstance(stream, CustomStreamWrapper) else None
             try:
                 async for chunk in stream:
-                    yield _stream_chunk(chunk, target)
+                    with _response_metadata(chunk, target, stream=sdk_stream) as (model, usage):
+                        decoded = _stream_chunk(
+                            chunk, provider=target.provider, model=model, usage=usage
+                        )
+                    yield decoded
             except BaseException:
                 if close is not None:
                     with suppress(Exception):

@@ -64,11 +64,12 @@ class NexaSettings:
         model_dir = model_setting("RAG_EMBEDDING_MODEL_DIR") or model_setting("RAG_MODEL_DIR")
         if not model_dir and (cache := model_setting("RAG_MODEL_CACHE")):
             model_dir = str(Path(cache) / "BAAI" / "bge-m3")
+        model_config = (model_setting("RAG_MODEL_CONFIG") or "").strip()
         return cls(
             environment=os.getenv("NEXA_ENV", "dev"),
             database_url=os.getenv("DATABASE_URL"),
             default_tenant_id=os.getenv("NEXA_DEFAULT_TENANT_ID", "default"),
-            model_config_path=(model_setting("RAG_MODEL_CONFIG") or "").strip() or None,
+            model_config_path=str(Path(model_config).expanduser()) if model_config else None,
             embedding_provider=(model_setting("RAG_EMBEDDING_PROVIDER") or "").strip().lower()
             or "local",
             embedding_model=(model_setting("RAG_EMBEDDING_MODEL") or "").strip() or "bge-m3",

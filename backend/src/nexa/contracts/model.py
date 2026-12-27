@@ -47,6 +47,7 @@ class ChatResponse:
     usage: Usage = Usage()
     provider: str | None = None
     model: str | None = None
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

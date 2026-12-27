@@ -1,9 +1,10 @@
 import asyncio
 from collections import deque
 from dataclasses import replace
+from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints
 
 from nexa.contracts.errors import (
     CircuitBreakerOpenError,
@@ -334,7 +335,12 @@ async def test_stream_retries_only_before_text_and_discards_previous_tool_fragme
             ChatStreamChunk(tool_call_deltas=(ToolCallDelta(0, "old", "lookup", "{"),)),
             ModelUnavailableError("early"),
         ],
-        [ChatStreamChunk(tool_call_deltas=(ToolCallDelta(0, "new", "lookup", '{"count":2}'),))],
+        [
+            ChatStreamChunk(
+                tool_call_deltas=(ToolCallDelta(0, "new", "lookup", '{"count":2}'),),
+                finish_reason="tool_calls",
+            )
+        ],
     )
     client = gateway(provider, num_retries=1)
     events = await collect(
@@ -462,6 +468,54 @@ async def test_unsupported_request_is_rejected_before_hooks():
     assert not provider.calls
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "change", ["strict", "open_schema", "tools", "tool_choice", "mutate_choice"]
+)
+async def test_inbound_hooks_cannot_weaken_final_native_payload(stream, change):
+    class Hook(NoopModelHook):
+        async def before_request(self, request):
+            if change == "strict":
+                request.response_format["json_schema"]["strict"] = False
+            elif change == "open_schema":
+                request.response_format["json_schema"]["schema"]["additionalProperties"] = True
+            elif change == "tools":
+                return replace(request, tools=())
+            elif change == "tool_choice":
+                return replace(request, tool_choice=None)
+            else:
+                request.tool_choice["function"]["name"] = "other"
+            return request
+
+    provider = Provider()
+    client = gateway(provider, hooks=(Hook(),))
+    request = replace(
+        REQUEST, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "lookup"}}
+    )
+    with pytest.raises(ModelRequestError):
+        if stream:
+            await collect(client.astream(request, response_model=Payload))
+        else:
+            await client.acomplete(request, response_model=Payload)
+    assert not provider.calls
+
+
+@pytest.mark.parametrize(
+    ("reason", "has_fragments"),
+    [("tool_calls", False), ("length", False), ("content_filter", False), (None, True)],
+)
+async def test_stream_rejects_missing_tool_fragments_or_terminal_state(reason, has_fragments):
+    ledger = Ledger()
+    deltas = (ToolCallDelta(0, "a", "lookup", "{}"),) if has_fragments else ()
+    provider = Provider([ChatStreamChunk(tool_call_deltas=deltas, finish_reason=reason)])
+    events = []
+    with pytest.raises(ToolArgumentsValidationError):
+        async for event in gateway(provider, ledger=ledger).astream(replace(REQUEST, tools=TOOLS)):
+            events.append(event)
+    assert not events
+    assert len(ledger.records) == 1 and ledger.records[0][-1] == "error"
+
+
 @pytest.mark.parametrize("reason", ["length", "content_filter"])
 async def test_stream_rejects_complete_json_when_tool_calls_were_truncated(reason):
     ledger = Ledger()
@@ -551,6 +605,52 @@ async def test_outbound_hook_result_is_validated(stream, change):
     assert len(provider.calls) == len(ledger.records) == 1
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "change", ["noop", "mutate", "replace", "clear", "invalid_mutation", "invalid_replacement"]
+)
+async def test_outbound_hooks_revalidate_excluded_aliased_nested_field(stream, change):
+    class Excluded(BaseModel):
+        count: int = Field(exclude=True, validation_alias="input_count")
+
+    class Result(BaseModel):
+        item: Excluded
+
+    class Hook(NoopModelHook):
+        async def after_response(self, request, response):
+            assert response.parsed.item.count == 1
+            if change == "noop":
+                return response
+            value = True if change.startswith("invalid") else 2
+            if change in ("replace", "invalid_replacement"):
+                return replace(
+                    response,
+                    parsed=Result.model_construct(item=Excluded.model_construct(count=value)),
+                )
+            response.parsed.item.count = value
+            if change == "clear":
+                return replace(response, parsed=None)
+            return response
+
+    content = '{"item":{"input_count":1}}'
+    provider = Provider([ChatStreamChunk(text_delta=content)] if stream else ChatResponse(content))
+    ledger = Ledger()
+    client = gateway(provider, hooks=(NoopModelHook(), Hook()), ledger=ledger)
+
+    async def invoke():
+        if stream:
+            return (await collect(client.astream(REQUEST, response_model=Result)))[-1]
+        return await client.acomplete(REQUEST, response_model=Result)
+
+    if change.startswith("invalid"):
+        with pytest.raises(StructuredOutputValidationError):
+            await invoke()
+        assert ledger.records[0][-1] == "error"
+    else:
+        assert (await invoke()).parsed.item.count == (1 if change in ("noop", "clear") else 2)
+        assert ledger.records[0][-1] == "success"
+
+
 async def test_generated_strict_schema_rejects_open_objects_before_calling_provider():
     class AllowsExtra(BaseModel):
         model_config = ConfigDict(extra="allow")
@@ -562,6 +662,9 @@ async def test_generated_strict_schema_rejects_open_objects_before_calling_provi
     class NestedAllowsExtra(BaseModel):
         item: AllowsExtra
 
+    class PatternKeys(BaseModel):
+        items: list[dict[Annotated[str, StringConstraints(pattern="^k")], int]]
+
     class Closed(BaseModel):
         model_config = ConfigDict(extra="forbid")
         item: Payload
@@ -572,6 +675,11 @@ async def test_generated_strict_schema_rejects_open_objects_before_calling_provi
         with pytest.raises(ModelRequestError, match="additional object properties"):
             await client.acomplete(REQUEST, response_model=invalid)
         with pytest.raises(ModelRequestError, match="additional object properties"):
+            await collect(client.astream(REQUEST, response_model=invalid))
+    for invalid, error in ((PatternKeys, "patternProperties"), (RootModel[list[int]], "root")):
+        with pytest.raises(ModelRequestError, match=error):
+            await client.acomplete(REQUEST, response_model=invalid)
+        with pytest.raises(ModelRequestError, match=error):
             await collect(client.astream(REQUEST, response_model=invalid))
     assert not provider.calls
     await client.acomplete(REQUEST, response_model=Closed)

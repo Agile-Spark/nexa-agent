@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .model import Usage
 
 
 class DomainError(Exception):
@@ -94,6 +97,9 @@ class ModelRequestError(ModelGatewayError):
 
 class ModelResponseError(ModelGatewayError):
     code = "model_response_error"
+    observed_provider: str | None = None
+    observed_model: str | None = None
+    observed_usage: Usage | None = None
 
 
 class StructuredOutputUnsupportedError(ModelRequestError):
