@@ -33,7 +33,8 @@ def test_migrate_idempotent(database_url: str, temp_schema: str) -> None:
         conn.close()
 
 
-def test_v5_migrates_existing_running_v4_session(database_url, monkeypatch) -> None:
+def test_v5_migrates_existing_running_v4_session(migrated_temp_db, monkeypatch) -> None:
+    database_url = migrated_temp_db
     schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
     table = f'"{schema}".chat_sessions'
     constraint_name = f"{schema}_chat_sessions_running_lock"

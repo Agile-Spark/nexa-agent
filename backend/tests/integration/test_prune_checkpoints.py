@@ -16,6 +16,7 @@ from tests.integration.conftest import ADMIN_PASSWORD, ADMIN_USER
 from rag_agent.agent.chat_sessions import ChatSessionService
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.prune_checkpoints import aprune_batches, collect_prune_candidates
+from rag_agent.config import Settings
 from rag_agent.identity.bootstrap import bootstrap_admin
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.db.migrate import migrate
@@ -64,8 +65,9 @@ def _checkpoint_counts(database_url, schema):
 
 
 async def test_prune_rechecks_running_and_locks_ready_session(
-    database_url: str, temp_schema: str, monkeypatch: pytest.MonkeyPatch
+    kb_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    database_url, temp_schema = kb_settings.database_url, kb_settings.schema
     owner = UUID(
         bootstrap_admin(database_url, temp_schema, username=ADMIN_USER, password=ADMIN_PASSWORD)
     )

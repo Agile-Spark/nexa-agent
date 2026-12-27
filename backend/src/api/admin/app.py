@@ -12,13 +12,16 @@ import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.admin.deps import (
@@ -31,7 +34,8 @@ from api.admin.deps import (
 from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter, auth_service, should_touch
 from api.admin.workers import spawn_ingestion_worker
-from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head
+from nexa.composition.settings import NexaSettings
+from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head, wire_api
 from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.checkpoints import aopen_checkpointer
@@ -166,7 +170,20 @@ def create_app(
         app.state.governance = await prepare_legacy_governance(
             loaded.database_url, loaded.schema, clock=app.state.clock
         )
+        app.state.nexa_container = wire_api(
+            replace(
+                NexaSettings.from_env(),
+                database_url=loaded.database_url,
+                default_tenant_id="default",
+            )
+        )
+        container = app.state.nexa_container
+        app.state.run_service = container.run_service
+        app.state.run_event_stream = container.event_stream
+        app.state.run_sse_poll = container.settings.sse_poll_interval_seconds
+        app.state.run_sse_heartbeat = container.settings.sse_heartbeat_interval_seconds
         async with AsyncExitStack() as resources:
+            await resources.enter_async_context(container.run_pool)
             vector_store = None
 
             async def close_vector_store() -> None:
@@ -263,6 +280,7 @@ def create_app(
     app.state.checkpoint_pool = None
     app.state.lease_keeper = None
     app.state.db_pool = None
+    app.state.nexa_container = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -271,6 +289,23 @@ def create_app(
             content={"detail": jsonable_encoder(_sanitize_validation(exc.errors()))},
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException):
+        # FastAPI wraps decoder recursion in a body parsing HTTP 400.
+        if (
+            request.method == "POST"
+            and request.url.path in {"/runs", "/api/runs"}
+            and exc.status_code == 400
+            and isinstance(exc.__cause__, RecursionError)
+        ):
+            error = {
+                "type": "json_recursion",
+                "loc": ("body", "input"),
+                "msg": "JSON input nesting exceeds the decoder limit",
+            }
+            return await validation_handler(request, RequestValidationError([error]))
+        return await http_exception_handler(request, exc)
 
     @app.exception_handler(Exception)
     async def unhandled_handler(_request: Request, _exc: Exception) -> JSONResponse:

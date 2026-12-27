@@ -3,11 +3,12 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from psycopg import Connection
 
 _CONFIG = Path(__file__).resolve().parents[4] / "alembic.ini"
 # The deployed API image ships src/ only. Keep this in sync with the migration head.
-_REQUIRED_CONTROL_REVISION = "0003"
+_EMBEDDED_CONTROL_REVISION = "0004"
 
 
 def alembic_config() -> Config:
@@ -28,9 +29,12 @@ def require_alembic_head(conn: Connection) -> None:
            AND to_regclass('control.auth_sessions') IS NOT NULL
            AND to_regclass('control.policies') IS NOT NULL
            AND to_regclass('control.audit_logs') IS NOT NULL
+           AND to_regclass('runtime.runs') IS NOT NULL
+           AND to_regclass('runtime.run_events') IS NOT NULL
         """).fetchone()
+    required = required_control_revision()
     if not ready or conn.execute("SELECT version_num FROM control.alembic_version").fetchall() != [
-        (_REQUIRED_CONTROL_REVISION,)
+        (required,)
     ]:
         raise RuntimeError(
             "Control schema is not ready. Stop the legacy API and run "
@@ -40,3 +44,15 @@ def require_alembic_head(conn: Connection) -> None:
 
 def alembic_head() -> str | None:
     return ScriptDirectory.from_config(alembic_config()).get_current_head()
+
+
+def required_control_revision() -> str:
+    if not _CONFIG.is_file():
+        return _EMBEDDED_CONTROL_REVISION
+    try:
+        head = alembic_head()
+    except CommandError as exc:
+        raise RuntimeError("Unable to resolve the configured Alembic migration head") from exc
+    if not head:
+        raise RuntimeError("Alembic configuration has no migration head")
+    return head

@@ -447,6 +447,13 @@ def test_health_rechecks_the_control_schema_after_startup(
             assert response.json() == {"status": "not_ready"}
         conn.execute("UPDATE control.alembic_version SET version_num = '0003'")
         for path in paths:
+            assert client.get(path).status_code == 503
+        from nexa.l6_adapters.db.alembic_runner import required_control_revision
+
+        conn.execute(
+            "UPDATE control.alembic_version SET version_num = %s", (required_control_revision(),)
+        )
+        for path in paths:
             assert client.get(path).status_code == 200
         allow_connections = sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS ").format(
             sql.Identifier(conn.info.dbname)

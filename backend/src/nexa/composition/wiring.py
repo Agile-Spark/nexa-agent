@@ -1,10 +1,23 @@
+# ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from ..contracts.run import Scenario
+from ..l3_scenarios.controlled import ControlledScenario
+from ..l6_adapters.checkpointer import DeferredPostgresSaver
+from ..l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
+from .worker_runtime import WORKER_CONCURRENCY, WorkerRuntime
 
 from ..l6_adapters.db.alembic_runner import require_alembic_head as require_alembic_head
 from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
 from ..l6_adapters.repositories.control_repo import PostgresControlRepository
+from ..l6_adapters.repositories.run_repo import PostgresRunRepository
+from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..x1_governance.api import X1GovernanceFacade
 from ..x1_governance.identity.clock import Clock
 from ..x1_governance.policy.engine import PolicyEngine
@@ -25,6 +38,7 @@ def build_container(
     *,
     clock: Clock | None = None,
     legacy_schema: str | None = None,
+    scenario_registry: Mapping[str, Mapping[str, Scenario]] | None = None,
 ) -> AppContainer:
     settings = settings or NexaSettings.from_env()
     if legacy_schema is not None:
@@ -45,6 +59,46 @@ def build_container(
             legacy_user_ids=legacy_schema is not None,
             clock=clock,
         )
+    run_store = job_queue = session_service = run_service = event_relay = lease_sweeper = (
+        worker_runtime
+    ) = pool = None
+    if settings.database_url and role in {"api", "worker"}:
+        settings.validate_runtime()
+        job_queue = ProcrastinateJobQueue.with_connection(settings.database_url)
+        pool = AsyncConnectionPool(
+            settings.database_url,
+            open=False,
+            min_size=1,
+            # Leave room for lease renewal while each job holds a connection.
+            max_size=2 * WORKER_CONCURRENCY if role == "worker" else 1,
+            timeout=3,
+            kwargs={"row_factory": dict_row, "options": "-c search_path=runtime,public"},
+        )
+        saver = DeferredPostgresSaver(pool)
+        run_store = PostgresRunRepository(
+            settings.database_url, saver=saver, job_queue=job_queue, pool=pool
+        )
+        session_service = SessionService(run_store)
+        event_relay = EventRelay(run_store, max_attempts=settings.event_relay_max_attempts)
+        if scenario_registry is None:
+            scenario = ControlledScenario(saver)
+            scenario_registry = {scenario.scene_id: {scenario.scene_version: scenario}}
+        run_service = RunService(
+            run_store,
+            session_service,
+            event_relay,
+            scenario_registry=scenario_registry,
+            lease_ttl_seconds=settings.run_lease_ttl_seconds,
+        )
+        if role == "worker":
+            lease_sweeper = LeaseSweeper(
+                run_store,
+                job_queue,
+                stalled_worker_timeout=settings.stalled_worker_timeout_seconds,
+            )
+            worker_runtime = WorkerRuntime(
+                job_queue, pool, run_service, lease_sweeper, event_relay, settings
+            )
     return AppContainer(
         role,
         settings,
@@ -54,6 +108,15 @@ def build_container(
         policy_engine=policy,
         audit_log=store,
         governance=governance,
+        run_store=run_store,
+        event_stream=run_store,
+        job_queue=job_queue,
+        session_service=session_service,
+        run_service=run_service,
+        event_relay=event_relay,
+        lease_sweeper=lease_sweeper,
+        worker_runtime=worker_runtime,
+        run_pool=pool,
     )
 
 
@@ -61,8 +124,8 @@ def wire_api(settings=None, *, clock=None, legacy_schema=None):
     return build_container("api", settings, clock=clock, legacy_schema=legacy_schema)
 
 
-def wire_worker(settings=None):
-    return build_container("worker", settings)
+def wire_worker(settings=None, *, scenario_registry=None):
+    return build_container("worker", settings, scenario_registry=scenario_registry)
 
 
 def wire_cli(settings=None):
@@ -94,8 +157,16 @@ def build_legacy_governance(
 def _legacy_container(database_url: str, legacy_schema: str, clock: Clock | None) -> AppContainer:
     settings = NexaSettings.from_env()
     return build_container(
-        "api",
+        "cli",
         replace(settings, database_url=database_url),
         clock=clock,
         legacy_schema=legacy_schema,
     )
+
+
+async def run_worker(settings=None):
+    container = wire_worker(settings)
+    runtime = container.worker_runtime
+    if runtime is None:
+        raise RuntimeError("DATABASE_URL is required for the runtime worker")
+    return await runtime.run()

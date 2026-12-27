@@ -2,7 +2,8 @@ import ast
 import importlib
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import FrozenInstanceError, fields, is_dataclass
 from datetime import UTC, datetime
 from importlib.util import resolve_name
@@ -22,6 +23,8 @@ from nexa.contracts.model import ChatRequest, ChatResponse, ToolCall, Usage
 from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
 from nexa.contracts.run import (
     ApprovalDraft,
+    CandidateEvent,
+    CheckpointBatchPort,
     EventCursor,
     ResumeSignal,
     RunEvent,
@@ -170,6 +173,9 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "index_versions",
             "manifest_digest",
             "created_at",
+            "input_payload",
+            "request_digest",
+            "snapshot_refs",
         },
         RunEvent: {
             "tenant_id",
@@ -193,6 +199,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "arguments",
             "reason",
             "expires_at",
+            "interrupt_id",
         },
         ResumeSignal: {"signal_id", "kind", "interrupt_id", "payload"},
         ScenarioRunContext: {"mode", "security", "snapshot", "run_id", "session_id"},
@@ -299,6 +306,9 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "index_versions": Mapping[str, str],
             "manifest_digest": str,
             "created_at": datetime,
+            "input_payload": Mapping[str, Any],
+            "request_digest": str,
+            "snapshot_refs": tuple[tuple[str, str, str], ...],
         },
         RunEvent: {
             "tenant_id": str,
@@ -322,6 +332,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "arguments": Mapping[str, Any],
             "reason": str | None,
             "expires_at": datetime | None,
+            "interrupt_id": str | None,
         },
         ResumeSignal: {
             "signal_id": str,
@@ -346,9 +357,9 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
                 "failed",
                 "blocked_version",
             ],
-            "checkpoint_batch": Any | None,
+            "checkpoint_batch": CheckpointBatchPort | None,
             "checkpoint_id": str | None,
-            "candidate_events": tuple[Mapping[str, Any], ...],
+            "candidate_events": tuple[CandidateEvent | Mapping[str, Any], ...],
             "approval_draft": ApprovalDraft | None,
             "result_payload": Mapping[str, Any] | None,
             "error_code": str | None,
@@ -485,10 +496,24 @@ def test_protocol_ports_and_scenario_signatures():
         ApprovalStorePort,
         EventStreamPort,
         OperationLedgerPort,
+        RunReaderPort,
         RunStorePort,
     )
     from nexa.contracts.ports.storage import ObjectStoragePort
-    from nexa.contracts.run import Scenario
+    from nexa.contracts.run import (
+        ApprovalDecisionCommand,
+        ChatSessionRecord,
+        CreateRunResult,
+        EnqueueResult,
+        EnqueueSpec,
+        EventNotification,
+        RunRecord,
+        Scenario,
+        ScenarioManifest,
+        StaleRunCandidate,
+        TransitionCommand,
+        TransitionResult,
+    )
     from nexa.contracts.security import AuthSessionRecord, PolicyRecord, PrincipalRecord
 
     expected = {
@@ -523,8 +548,27 @@ def test_protocol_ports_and_scenario_signatures():
             "AuditLogPort": {"append": ["self", "ctx", "event"]},
         },
         "runstore": {
+            "RunReaderPort": {"get_run": ["self", "tenant_id", "run_id"]},
             "RunStorePort": {
-                "acquire_lease": ["self", "tenant_id", "run_id", "owner_id", "ttl_seconds"],
+                "get_session": ["self", "tenant_id", "session_id"],
+                "replay_run": ["self", "tenant_id", "principal_id", "key", "request_digest"],
+                "create_run_with_snapshot": [
+                    "self",
+                    "snapshot",
+                    "session",
+                    "create_session",
+                    "idempotency_key",
+                    "next_job",
+                ],
+                "get_snapshot": ["self", "tenant_id", "run_id"],
+                "acquire_lease": [
+                    "self",
+                    "tenant_id",
+                    "run_id",
+                    "owner_id",
+                    "ttl_seconds",
+                    "expected_state_version",
+                ],
                 "renew_lease": [
                     "self",
                     "tenant_id",
@@ -533,26 +577,33 @@ def test_protocol_ports_and_scenario_signatures():
                     "fencing_token",
                     "ttl_seconds",
                 ],
-                "commit_transition": [
-                    "self",
-                    "tenant_id",
-                    "run_id",
-                    "fencing_token",
-                    "events",
-                    "snapshot",
-                ],
-                "get_snapshot": ["self", "tenant_id", "run_id"],
+                "commit_transition": ["self", "cmd"],
+                "record_approval_decision": ["self", "cmd"],
+                "list_unconsumed_signals": ["self", "tenant_id", "run_id", "limit"],
+                "list_expired_running_runs": ["self"],
+                "recover_stalled_queued_jobs": ["self", "stalled_seconds"],
             },
-            "ApprovalStorePort": {
-                "get_approval": ["self", "tenant_id", "approval_id"],
-                "consume_approval": ["self", "tenant_id", "approval_id"],
-            },
+            "ApprovalStorePort": {"record_approval_decision": ["self", "cmd"]},
             "OperationLedgerPort": {
                 "get_operation": ["self", "tenant_id", "operation_id"],
                 "reserve_once": ["self", "record"],
                 "update_status": ["self", "record"],
             },
-            "EventStreamPort": {"list_events_after": ["self", "tenant_id", "cursor"]},
+            "EventStreamPort": {
+                "list_events_after": [
+                    "self",
+                    "tenant_id",
+                    "run_id",
+                    "after_seq",
+                    "visibility",
+                    "limit",
+                    "through_seq",
+                ],
+                "listen_run_events": ["self", "tenant_id", "run_id"],
+                "publish_event": ["self", "notification"],
+                "list_unpublished_events": ["self", "limit"],
+                "record_publish_failure": ["self", "notification", "max_attempts"],
+            },
         },
         "knowledge": {
             "KnowledgeIndexPort": {
@@ -578,9 +629,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "arerank": ["self", "args", "kwargs"],
             }
         },
-        "queue": {
-            "JobQueuePort": {"enqueue": ["self", "queue", "task_name", "payload", "connection"]}
-        },
+        "queue": {"JobQueuePort": {"enqueue": ["self", "spec"]}},
         "storage": {
             "ObjectStoragePort": {
                 "put_object": ["self", "key", "data"],
@@ -684,13 +733,35 @@ def test_protocol_ports_and_scenario_signatures():
                 "return": type(None),
             }
         },
+        RunReaderPort: {"get_run": {"tenant_id": str, "run_id": str, "return": RunRecord | None}},
         RunStorePort: {
+            "get_session": {
+                "tenant_id": str,
+                "session_id": str,
+                "return": ChatSessionRecord | None,
+            },
+            "replay_run": {
+                "tenant_id": str,
+                "principal_id": str,
+                "key": str,
+                "request_digest": str,
+                "return": CreateRunResult | None,
+            },
+            "create_run_with_snapshot": {
+                "snapshot": RunSnapshot,
+                "session": ChatSessionRecord,
+                "create_session": bool,
+                "idempotency_key": str | None,
+                "next_job": EnqueueSpec,
+                "return": CreateRunResult,
+            },
             "acquire_lease": {
                 "tenant_id": str,
                 "run_id": str,
                 "owner_id": str,
                 "ttl_seconds": float,
-                "return": int,
+                "expected_state_version": int | None,
+                "return": RunRecord,
             },
             "renew_lease": {
                 "tenant_id": str,
@@ -700,30 +771,55 @@ def test_protocol_ports_and_scenario_signatures():
                 "ttl_seconds": float,
                 "return": bool,
             },
-            "commit_transition": {
+            "commit_transition": {"cmd": TransitionCommand, "return": TransitionResult},
+            "record_approval_decision": {
+                "cmd": ApprovalDecisionCommand,
+                "return": TransitionResult,
+            },
+            "get_snapshot": {"tenant_id": str, "run_id": str, "return": RunSnapshot | None},
+            "list_unconsumed_signals": {
                 "tenant_id": str,
                 "run_id": str,
-                "fencing_token": int,
-                "events": Sequence[Mapping[str, Any]],
-                "snapshot": RunSnapshot,
-                "return": type(None),
+                "limit": int,
+                "return": tuple[ResumeSignal, ...],
             },
-            "get_snapshot": {
-                "tenant_id": str,
-                "run_id": str,
-                "return": RunSnapshot | None,
-            },
+            "list_expired_running_runs": {"return": tuple[StaleRunCandidate, ...]},
+            "recover_stalled_queued_jobs": {"stalled_seconds": float, "return": int},
         },
         ApprovalStorePort: {
-            "get_approval": {"tenant_id": str, "approval_id": str},
-            "consume_approval": {"tenant_id": str, "approval_id": str},
+            "record_approval_decision": {
+                "cmd": ApprovalDecisionCommand,
+                "return": TransitionResult,
+            },
         },
         OperationLedgerPort: {
             "get_operation": {"tenant_id": str, "operation_id": str},
             "reserve_once": {"record": Any},
             "update_status": {"record": Any},
         },
-        EventStreamPort: {"list_events_after": {"tenant_id": str, "cursor": EventCursor}},
+        EventStreamPort: {
+            "list_events_after": {
+                "tenant_id": str,
+                "run_id": str,
+                "after_seq": int,
+                "visibility": str,
+                "limit": int,
+                "through_seq": int | None,
+                "return": tuple[RunEvent, ...],
+            },
+            "listen_run_events": {
+                "tenant_id": str,
+                "run_id": str,
+                "return": AbstractAsyncContextManager[AsyncGenerator[EventNotification, None]],
+            },
+            "publish_event": {"notification": EventNotification, "return": bool},
+            "list_unpublished_events": {"limit": int, "return": tuple[RunEvent, ...]},
+            "record_publish_failure": {
+                "notification": EventNotification,
+                "max_attempts": int,
+                "return": bool,
+            },
+        },
         KnowledgeIndexPort: {
             "search": {
                 "ctx": SecurityContext,
@@ -766,15 +862,7 @@ def test_protocol_ports_and_scenario_signatures():
             "aembed": {"args": Any, "kwargs": Any},
             "arerank": {"args": Any, "kwargs": Any},
         },
-        JobQueuePort: {
-            "enqueue": {
-                "queue": str,
-                "task_name": str,
-                "payload": Mapping[str, Any],
-                "connection": Any | None,
-                "return": str,
-            },
-        },
+        JobQueuePort: {"enqueue": {"spec": EnqueueSpec, "return": EnqueueResult}},
         ObjectStoragePort: {
             "put_object": {"key": str, "data": bytes, "return": type(None)},
             "get_object": {"key": str, "return": bytes},
@@ -809,7 +897,16 @@ def test_protocol_ports_and_scenario_signatures():
             "password_hash",
             "updated_at",
         },
-        ("JobQueuePort", "enqueue"): {"connection"},
+        ("RunStorePort", "create_run_with_snapshot"): {
+            "snapshot",
+            "session",
+            "create_session",
+            "idempotency_key",
+            "next_job",
+        },
+        ("RunStorePort", "list_unconsumed_signals"): {"limit"},
+        ("EventStreamPort", "list_events_after"): {"visibility", "limit", "through_seq"},
+        ("EventStreamPort", "record_publish_failure"): {"max_attempts"},
     }
     variadic_parameters = {
         ("ModelProviderPort", "acomplete"): {
@@ -838,7 +935,15 @@ def test_protocol_ports_and_scenario_signatures():
         },
         ("PolicyEnginePort", "authorize"): {"attrs": None},
         ("KnowledgeIndexPort", "search"): {"index_versions": None, "top_k": 10},
-        ("JobQueuePort", "enqueue"): {"connection": None},
+        ("RunStorePort", "acquire_lease"): {"expected_state_version": None},
+        ("RunStorePort", "list_unconsumed_signals"): {"limit": 100},
+        ("EventStreamPort", "list_events_after"): {
+            "visibility": "client",
+            "limit": 100,
+            "through_seq": None,
+        },
+        ("EventStreamPort", "list_unpublished_events"): {"limit": 100},
+        ("EventStreamPort", "record_publish_failure"): {"max_attempts": 5},
     }
 
     for module_name, protocols in expected.items():
@@ -880,9 +985,13 @@ def test_protocol_ports_and_scenario_signatures():
                     assert parameter.default == expected_default
                     assert type(parameter.default) is type(expected_default)
                 assert get_type_hints(method) == protocol_annotations[protocol][method_name]
-                assert inspect.iscoroutinefunction(method) is True
+                assert inspect.iscoroutinefunction(method) is (method_name != "listen_run_events")
     assert getattr(Scenario, "_is_protocol", False)
-    assert get_type_hints(Scenario) == {"scene_id": str, "scene_version": str}
+    assert get_type_hints(Scenario) == {
+        "scene_id": str,
+        "scene_version": str,
+        "manifest": ScenarioManifest,
+    }
     assert {
         name
         for name, value in Scenario.__dict__.items()

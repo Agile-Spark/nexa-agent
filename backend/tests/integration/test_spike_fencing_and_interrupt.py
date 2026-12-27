@@ -108,7 +108,12 @@ async def test_lease_expiring_while_waiting_for_run_lock_rolls_back(database_url
             return run_id
 
         queue = ProcrastinateJobQueue(app, {"resume": task})
-        async with pool.connection() as locker, pool.connection() as writer:
+        async with (
+            pool.connection() as locker,
+            pool.connection() as writer,
+            pool.connection() as observer,
+        ):
+            await observer.set_autocommit(True)
             await locker.execute(
                 "INSERT INTO runs (tenant_id, run_id, status, lease_owner, fencing_token, lease_until) VALUES ('t','r','running','worker',1,clock_timestamp()+interval '0.5 seconds')"
             )
@@ -141,20 +146,25 @@ async def test_lease_expiring_while_waiting_for_run_lock_rolls_back(database_url
                     payload={"run_id": "r"},
                 )
             )
-            for _ in range(100):
-                blocked = await (
-                    await locker.execute(
-                        "SELECT count(*) AS count FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'SELECT state_version,%'"
-                    )
-                ).fetchone()
-                if blocked["count"]:
-                    break
-                await asyncio.sleep(0.01)
-            assert blocked["count"] == 1
-            await locker.execute(
-                "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_until-clock_timestamp()))+0.05) FROM runs WHERE run_id='r'"
-            )
-            await locker.commit()
+            try:
+                async with asyncio.timeout(3):
+                    while True:
+                        blocked = await (
+                            await observer.execute(
+                                """SELECT %s=ANY(pg_blocking_pids(pid)) AS blocked
+                                   FROM pg_stat_activity WHERE pid=%s""",
+                                (locker.info.backend_pid, writer.info.backend_pid),
+                            )
+                        ).fetchone()
+                        if blocked["blocked"]:
+                            break
+                        await asyncio.sleep(0.01)
+                await locker.execute(
+                    "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_until-clock_timestamp()))+0.05) FROM runs WHERE run_id='r'"
+                )
+            finally:
+                await locker.rollback()
+                await asyncio.gather(commit, return_exceptions=True)
             with pytest.raises(StaleLeaseError):
                 await commit
             counts = await (

@@ -54,3 +54,19 @@ class ResourceNotFoundError(DomainError):
 
 class ControlStoreUnavailableError(DomainError):
     code = "control_store_unavailable"
+
+
+class ExactCheckpointRequiredError(DomainError):
+    code = "exact_checkpoint_required"
+
+
+class ExactCheckpointNotFoundError(ExactCheckpointRequiredError):
+    code = "exact_checkpoint_not_found"
+
+
+class IdempotencyConflictError(DomainError):
+    code = "idempotency_conflict"
+
+
+class InvalidCursorError(DomainError):
+    code = "invalid_cursor"
