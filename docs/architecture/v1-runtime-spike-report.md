@@ -4,7 +4,7 @@
 
 Spike 模块隔离在 `rag_agent.runtime_spike`，冻结了延迟 Checkpoint 批次、外部连接入队和租约条件提交接口。集成测试复用 `tests/integration/conftest.py` 的 `database_url` fixture 检查数据库连通性和 `vector` 扩展，在 `ingest_test_spike_*` schema 中建表并清理。
 
-2026-12-27 第 2 轮修复实测使用 `DATABASE_URL=postgresql:///enterprise-rag`。AC-1 至 AC-3 的 Spike 集成测试 11 passed，移除 `DATABASE_URL` 后 11 skipped。后端全量 pytest 790 passed、4 skipped、6 deselected。后端 Ruff 检查与格式检查、前端 lint、typecheck 和 build 均退出 0。
+2026-12-27 第 3 轮边界修复实测使用 `DATABASE_URL=postgresql:///enterprise-rag`，本机 PostgreSQL 18.6 的 `vector` 扩展为 1.0.0。AC-1 至 AC-3 的 Spike 集成测试 14 passed，移除 `DATABASE_URL` 后 14 skipped。后端全量 pytest 793 passed、4 skipped、6 deselected。后端 Ruff 检查与格式检查、前端 lint、typecheck 和 build 均退出 0。
 
 ## 实测环境与依赖版本矩阵
 
@@ -125,9 +125,11 @@ class JobQueuePort(Protocol):
         pass
 ```
 
-`aput` 与 `aput_writes` 只把有序操作缓冲到批次。`aput` 保留输入配置中的父快照 ID 供落盘时写入父子关系，返回配置、`CheckpointBatch.latest_checkpoint_id` 和 `flush` 返回值使用新快照的 `checkpoint["id"]`。`get_next_version` 委托给底层 saver，`take_batch` 移交并清空当前批次。`aget_tuple` 在严格模式下要求恢复入口携带精确 `configurable.checkpoint_id`，缺失时抛出 `ExactCheckpointRequiredError`。`flush` 按顺序在调用方事务内重放操作。队列适配器通过同一外部连接入队，并使用 SAVEPOINT 处理 `queueing_lock` 冲突。
+`aput` 与 `aput_writes` 只把有序操作缓冲到批次。`aput` 保留输入配置中的父快照 ID 供落盘时写入父子关系，返回配置、`CheckpointBatch.latest_checkpoint_id` 和 `flush` 返回值使用新快照的 `checkpoint["id"]`。`get_next_version` 委托给底层 saver，`take_batch` 移交并清空当前批次。严格模式下恢复入口缺少精确 `configurable.checkpoint_id` 时抛出 `ExactCheckpointRequiredError`，精确查询未命中时抛出其子类 `ExactCheckpointNotFoundError`，两者都发生在图执行和产生新批次之前。`flush` 按顺序在调用方事务内重放操作。队列适配器通过同一外部连接入队，并使用 SAVEPOINT 处理 `queueing_lock` 冲突。
 
-运行转换在缓冲写入和入队后执行 `runs` 的租约、fence 与版本 CAS。CAS 成功后在同一事务中用递增后的 `state_version` 登记 `run_checkpoint_refs`，使桥接记录和 `runs` 的指针对应同一次转换。迟到的提交经过 CAS 拒绝，避免提前写桥接记录时被版本唯一约束拦下。
+`ExactCheckpointNotFoundError(ExactCheckpointRequiredError)` 是新增领域异常，冻结签名沿用基类构造形式并提供明确的未命中 ID 信息。
+
+运行转换在事务内先用 `SELECT ... FOR UPDATE` 锁定 `runs`，再以数据库 `clock_timestamp()` 验证租约仍有效，并验证 `state_version`、`lease_owner` 和 `fencing_token`。任何一项失配都抛出 `StaleLeaseError`，使批次、桥接行、队列和运行状态全部回滚。非空批次的 `thread_id` 必须匹配 `tenant_id:run_id`。同事务使用 `flush` 返回的新 checkpoint ID 更新 `runs` 与 `run_checkpoint_refs`，调用方传入不同 ID 时拒绝并回滚。
 
 ## Procrastinate 实测行为、踩坑清单与 stalled job 调研
 
@@ -136,6 +138,7 @@ class JobQueuePort(Protocol):
 - `defer_async` 放在外部事务内时，提交和回滚服从外层事务。`queueing_lock` 唯一冲突被 Procrastinate 转换为 `procrastinate.exceptions.AlreadyEnqueued`，而不是原生 psycopg 异常。异常会中止当前事务，因此端口实现用嵌套事务建立 SAVEPOINT，捕获 `AlreadyEnqueued` 后外层事务仍可提交，且 pending job 保持一条。
 - 带 `RetryStrategy(max_attempts=2, wait=0)` 的任务第一次异常后由 Worker 立即再次领取，第二次成功，数据库记录 `attempts=2`、`status='succeeded'`。
 - Worker 构造参数默认 `stalled_worker_timeout=30` 秒、`update_heartbeat_interval=10` 秒。实测将正在执行的 job 对应 worker 心跳改为过期后，`get_stalled_jobs(seconds_since_heartbeat=...)` 返回该 job；`prune_stalled_workers` 移除失联 worker 并清空 job 的 `worker_id`，job 状态仍为 `doing`。这条机制识别和清理失联 worker 记录，没有将该业务任务重排为 `todo`。I-3 仍需负责业务租约扫描、幂等重入队与 fencing token 旧写拒绝。
+- 本轮真库测试覆盖 Worker 在 `fetch_job` 后、租约获取前崩溃的窗口。对 `queued` 且无租约、关联 job 为 `doing` 且 worker 已被 stalled-worker 清理的 Run，测试 sweeper 在同一事务调用 Procrastinate 的 `procrastinate_retry_job_v2`，原 job 再次进入 `todo` 并由 Worker 2 成功领取，fencing token 与执行次数均验证通过。生产 I-3 需要用等价的租约恢复事务与幂等条件承接该路径。
 - PostgreSQL 18.6、psycopg 3.3.10 与 LangGraph checkpoint-postgres 3.3.0 的组合通过了同连接 checkpoint 与 writes 持久化、外层事务回滚以及多个精确 checkpoint_id 的历史恢复测试。
 - LangGraph 1.3.5 在 `Command(resume=...)` 中先按显式 ID 读取恢复快照，随后由内部 `acheckpoint_superseded` 清空 ID 再查询一次，比较目标快照与最新快照。该比较影响回放及 pending writes 的处理，图初始化仍使用第一次读取的精确快照。Spike 仅对锁定版本中该函数直接发起的探测放行，其他无 ID 的严格读取照常报错。两个 Worker 用例都预置内容不同的更新快照，断言缺 ID 恢复失败，再按 `runs.checkpoint_id` 恢复并回读完成状态和审批结果。I-3 升级 LangGraph 时需复验该内部调用与 pending writes 行为。
 

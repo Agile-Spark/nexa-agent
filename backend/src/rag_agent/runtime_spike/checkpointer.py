@@ -18,7 +18,13 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
 from psycopg import AsyncConnection
 
-from .contracts import CheckpointBatch, ExactCheckpointRequiredError, _CheckpointWrite, _Writes
+from .contracts import (
+    CheckpointBatch,
+    ExactCheckpointNotFoundError,
+    ExactCheckpointRequiredError,
+    _CheckpointWrite,
+    _Writes,
+)
 
 
 class DeferredPostgresSaver(BaseCheckpointSaver):
@@ -84,7 +90,16 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
             # LangGraph 1.3.5 compares the already loaded exact snapshot with the head.
             if sys._getframe(1).f_code is not acheckpoint_superseded.__code__:
                 raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
-        return await self.backing.aget_tuple(config)
+        result = await self.backing.aget_tuple(config)
+        if (
+            self.require_exact_checkpoint_id
+            and config.get("configurable", {}).get("checkpoint_id")
+            and result is None
+        ):
+            raise ExactCheckpointNotFoundError(
+                f"checkpoint_id was not found: {config['configurable']['checkpoint_id']}"
+            )
+        return result
 
     async def flush(self, conn: AsyncConnection[Any], batch: CheckpointBatch) -> str | None:
         saver = AsyncPostgresSaver(conn, serde=self.serde)

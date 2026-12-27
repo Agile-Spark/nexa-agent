@@ -86,3 +86,7 @@ class StaleLeaseError(RuntimeError):
 
 class ExactCheckpointRequiredError(ValueError):
     pass
+
+
+class ExactCheckpointNotFoundError(ExactCheckpointRequiredError):
+    pass

@@ -1,4 +1,5 @@
 # ruff: noqa: E501
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -12,6 +13,7 @@ from tests.integration.spike_helpers import queue_app, spike_schema
 
 from rag_agent.runtime_spike import (
     DeferredPostgresSaver,
+    ExactCheckpointNotFoundError,
     ExactCheckpointRequiredError,
     ProcrastinateJobQueue,
     StaleLeaseError,
@@ -95,6 +97,73 @@ async def test_stale_fencing_token_rolls_back_entire_transaction(database_url):
                     )
                 ).fetchone()
                 assert run == {"lease_owner": "worker-b", "fencing_token": 2}
+
+
+@pytest.mark.asyncio
+async def test_lease_expiring_while_waiting_for_run_lock_rolls_back(database_url):
+    async with spike_schema(database_url) as (schema, pool), queue_app(database_url, schema) as app:
+
+        @app.task(name="spike.lock_wait")
+        async def task(run_id: str):
+            return run_id
+
+        queue = ProcrastinateJobQueue(app, {"resume": task})
+        async with pool.connection() as locker, pool.connection() as writer:
+            await locker.execute(
+                "INSERT INTO runs (tenant_id, run_id, status, lease_owner, fencing_token, lease_until) VALUES ('t','r','running','worker',1,clock_timestamp()+interval '0.5 seconds')"
+            )
+            await locker.commit()
+            await locker.execute("BEGIN")
+            await locker.execute(
+                "SELECT run_id FROM runs WHERE tenant_id='t' AND run_id='r' FOR UPDATE"
+            )
+            saver = DeferredPostgresSaver(AsyncPostgresSaver(writer))
+            await saver.aput(
+                checkpoint_config("t:r", "cp-lock-wait"),
+                checkpoint("cp-lock-wait"),
+                {},
+                {"value": 1},
+            )
+            commit = asyncio.create_task(
+                commit_run_transition(
+                    writer,
+                    saver=saver,
+                    batch=saver.take_batch(),
+                    tenant_id="t",
+                    run_id="r",
+                    state_version=0,
+                    lease_owner="worker",
+                    fencing_token=1,
+                    status="SUCCEEDED",
+                    checkpoint_id="cp-lock-wait",
+                    job_queue=queue,
+                    task_name="resume",
+                    payload={"run_id": "r"},
+                )
+            )
+            for _ in range(100):
+                blocked = await (
+                    await locker.execute(
+                        "SELECT count(*) AS count FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'SELECT state_version,%'"
+                    )
+                ).fetchone()
+                if blocked["count"]:
+                    break
+                await asyncio.sleep(0.01)
+            assert blocked["count"] == 1
+            await locker.execute(
+                "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM lease_until-clock_timestamp()))+0.05) FROM runs WHERE run_id='r'"
+            )
+            await locker.commit()
+            with pytest.raises(StaleLeaseError):
+                await commit
+            counts = await (
+                await writer.execute(
+                    "SELECT (SELECT count(*) FROM checkpoints WHERE checkpoint_id='cp-lock-wait') AS checkpoints, (SELECT count(*) FROM checkpoint_writes WHERE checkpoint_id='cp-lock-wait') AS writes, (SELECT count(*) FROM run_checkpoint_refs) AS refs, (SELECT count(*) FROM procrastinate_jobs) AS jobs"
+                )
+            ).fetchone()
+            assert counts == {"checkpoints": 0, "writes": 0, "refs": 0, "jobs": 0}
+            assert (await run_row(writer))["status"] == "running"
 
 
 RESULT = {"status": "SUCCEEDED", "decision": {"decision": "yes"}, "source": "paused"}
@@ -340,6 +409,12 @@ async def test_interrupt_and_idempotent_approval_resume(database_url):
                 )
             job_id = await approve(conn, queue)
             assert await approve(conn, queue) is None
+            missing_saver = DeferredPostgresSaver(AsyncPostgresSaver(conn))
+            with pytest.raises(ExactCheckpointNotFoundError, match="missing"):
+                await builder.compile(checkpointer=missing_saver).ainvoke(
+                    Command(resume={"decision": "yes"}), checkpoint_config("t:r", "missing")
+                )
+            assert missing_saver.take_batch().is_empty
 
         async with pool.connection() as reader:
             run = await run_row(reader)
@@ -362,13 +437,72 @@ async def test_interrupt_and_idempotent_approval_resume(database_url):
                 "queueing_lock": "approval:a1",
             }
             assert await jobs(reader) == [pending]
-
         await Worker(app, wait=False).run()
         assert consumed == [job_id]
         assert resumes == [{"decision": "yes"}]
         async with pool.connection() as reader:
             assert await jobs(reader) == [pending | {"status": "succeeded"}]
             await assert_finished(reader, builder, paused_id, owner="resume-worker", fence=2)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_conflict_rolls_back_new_batch(database_url):
+    async with spike_schema(database_url) as (_, pool):
+        async with pool.connection() as conn:
+            saver = DeferredPostgresSaver(AsyncPostgresSaver(conn))
+            builder = approval_graph([])
+            paused_id = await pause_for_approval(conn, builder)
+            run = await run_row(conn)
+            await saver.aput(
+                checkpoint_config("t:r", paused_id),
+                checkpoint("cp-conflict"),
+                {},
+                {"value": 1},
+            )
+            with pytest.raises(ValueError, match="conflicts"):
+                await commit_run_transition(
+                    conn,
+                    saver=saver,
+                    batch=saver.take_batch(),
+                    tenant_id="t",
+                    run_id="r",
+                    state_version=run["state_version"],
+                    lease_owner="pauser",
+                    fencing_token=run["fencing_token"],
+                    status="SUCCEEDED",
+                    checkpoint_id=paused_id,
+                )
+            assert (await run_row(conn))["status"] == "WAITING_APPROVAL"
+            assert await (
+                await conn.execute(
+                    "SELECT (SELECT count(*) FROM checkpoints WHERE checkpoint_id='cp-conflict') AS checkpoints, (SELECT count(*) FROM run_checkpoint_refs) AS refs"
+                )
+            ).fetchone() == {"checkpoints": 0, "refs": 1}
+            await saver.aput(
+                checkpoint_config("other:r", paused_id),
+                checkpoint("cp-wrong-thread"),
+                {},
+                {"value": 1},
+            )
+            with pytest.raises(ValueError, match="thread_id"):
+                await commit_run_transition(
+                    conn,
+                    saver=saver,
+                    batch=saver.take_batch(),
+                    tenant_id="t",
+                    run_id="r",
+                    state_version=run["state_version"],
+                    lease_owner="pauser",
+                    fencing_token=run["fencing_token"],
+                    status="SUCCEEDED",
+                    checkpoint_id=None,
+                )
+            assert (await run_row(conn))["status"] == "WAITING_APPROVAL"
+            assert await (
+                await conn.execute(
+                    "SELECT count(*) AS count FROM checkpoints WHERE checkpoint_id='cp-wrong-thread'"
+                )
+            ).fetchone() == {"count": 0}
 
 
 async def sweep_expired_leases(conn, queue):
@@ -390,7 +524,73 @@ async def sweep_expired_leases(conn, queue):
             )
             assert result.job_id is not None
             enqueued.append((result.job_id, lock))
+        orphaned = await (
+            await conn.execute(
+                """
+                SELECT r.tenant_id, r.run_id, j.id
+                FROM runs r JOIN procrastinate_jobs j ON j.args->>'run_id'=r.run_id
+                WHERE r.status='queued' AND r.lease_until IS NULL
+                  AND j.status='doing' AND j.worker_id IS NULL
+                FOR UPDATE OF r, j
+                """
+            )
+        ).fetchall()
+        for run in orphaned:
+            await conn.execute(
+                "SELECT procrastinate_retry_job_v2(%s, clock_timestamp(), NULL, NULL, NULL)",
+                (run["id"],),
+            )
+            enqueued.append((run["id"], "stalled-retry"))
         return enqueued
+
+
+@pytest.mark.asyncio
+async def test_crash_after_fetch_before_lease_is_retried_without_client(database_url):
+    async with spike_schema(database_url) as (schema, pool), queue_app(database_url, schema) as app:
+        resumes = []
+        builder = approval_graph(resumes)
+        consumed = []
+        expected_fence = 2
+
+        @app.task(name="spike.fetch_gap", pass_context=True)
+        async def resume_task(context: JobContext, run_id: str):
+            consumed.append(context.job.id)
+            await resume_run(pool, builder, run_id, owner="worker-2", expected_fence=expected_fence)
+
+        queue = ProcrastinateJobQueue(app, {"resume": resume_task})
+        async with pool.connection() as conn:
+            paused_id = await pause_for_approval(conn, builder)
+            first_job = await approve(conn, queue)
+            worker_id = await app.job_manager.register_worker()
+            claimed = await app.job_manager.fetch_job(["default"], worker_id)
+            assert claimed is not None and claimed.id == first_job
+            assert (await run_row(conn))["status"] == "queued"
+            assert (await run_row(conn))["lease_until"] is None
+            async with pool.connection() as admin:
+                await admin.execute(
+                    "UPDATE procrastinate_workers SET last_heartbeat=clock_timestamp()-interval '1 minute' WHERE id=%s",
+                    (worker_id,),
+                )
+                await admin.commit()
+            assert await app.job_manager.prune_stalled_workers(0.01) == [worker_id]
+            assert await sweep_expired_leases(conn, queue) == [(first_job, "stalled-retry")]
+        await Worker(app, wait=False).run()
+        assert consumed == [first_job]
+        assert resumes == [{"decision": "yes"}]
+        async with pool.connection() as conn:
+            run = await run_row(conn)
+            assert run["status"] == "SUCCEEDED"
+            assert run["fencing_token"] == expected_fence
+            assert await jobs(conn) == [
+                {
+                    "id": first_job,
+                    "task_name": "spike.fetch_gap",
+                    "args": {"run_id": "r"},
+                    "status": "succeeded",
+                    "queueing_lock": "approval:a1",
+                }
+            ]
+            assert run["checkpoint_id"] != paused_id
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@ from .checkpointer import DeferredPostgresSaver
 from .contracts import (
     CheckpointBatch,
     EnqueueResult,
+    ExactCheckpointNotFoundError,
     ExactCheckpointRequiredError,
     JobQueuePort,
     StaleLeaseError,
@@ -14,6 +15,7 @@ __all__ = [
     "DeferredPostgresSaver",
     "EnqueueResult",
     "ExactCheckpointRequiredError",
+    "ExactCheckpointNotFoundError",
     "JobQueuePort",
     "ProcrastinateJobQueue",
     "StaleLeaseError",
