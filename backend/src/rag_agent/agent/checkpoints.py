@@ -98,9 +98,22 @@ async def aopen_checkpointer(
     )
     try:
         await pool.open()
-        saver = SlimCheckpointSaver(pool)
-        await saver.setup()
-        return pool, saver
+        # Only the legacy chat schema is initialized here. Alembic owns runtime.
+        async with pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('legacy:checkpoints:' || %s, 0))",
+                (schema,),
+            )
+            migrations = SlimCheckpointSaver.MIGRATIONS
+            await conn.execute(migrations[0])
+            version = await (
+                await conn.execute("SELECT max(v) AS v FROM checkpoint_migrations")
+            ).fetchone()
+            first = 0 if version["v"] is None else version["v"] + 1
+            for index in range(first, len(migrations)):
+                await conn.execute(migrations[index].replace(" CONCURRENTLY", ""))
+                await conn.execute("INSERT INTO checkpoint_migrations (v) VALUES (%s)", (index,))
+        return pool, SlimCheckpointSaver(pool)
     except BaseException:
         await pool.close()
         raise

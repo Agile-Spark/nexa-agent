@@ -1,0 +1,294 @@
+import asyncio
+from dataclasses import FrozenInstanceError
+from datetime import timedelta
+from uuid import UUID
+
+import psycopg
+import pytest
+from alembic import command
+from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.types.json import Jsonb
+from tests.integration.conftest import (
+    ADMIN_PASSWORD,
+    ADMIN_USER,
+    BrowserClient,
+    InlineWorker,
+    ensure_admin,
+)
+from tests.support.fake_embedder import FakeEmbedder
+
+from api.admin.app import create_app
+from nexa.composition.wiring import build_legacy_governance
+from nexa.contracts.errors import AccountConflictError, AuthenticationError
+from nexa.l6_adapters.db.alembic_runner import alembic_config, upgrade_db
+from nexa.x1_governance.api import token_digest
+from nexa.x1_governance.identity.clock import FrozenClock
+from nexa.x1_governance.identity.roles import DEFAULT_ROLE_SCOPES
+from rag_agent.config import Settings
+from rag_agent.identity.bootstrap import bootstrap_admin
+from rag_agent.identity.store import IdentityStore
+from rag_agent.infrastructure.db.connect import connect
+from rag_agent.infrastructure.db.migrate import migrate
+
+pytestmark = pytest.mark.integration
+
+
+async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
+    temp_database_url: str,
+) -> None:
+    schema = "ingest_bge_m3_1024"
+    clock = FrozenClock()
+    now = clock.now()
+    with connect(temp_database_url) as conn:
+        migrate(conn, schema)
+    admin_id = UUID(
+        bootstrap_admin(
+            temp_database_url,
+            schema,
+            username=ADMIN_USER,
+            password=ADMIN_PASSWORD,
+            clock=clock,
+        )
+    )
+    employee_id = UUID("00000000-0000-0000-0000-000000000076")
+    token = "legacy-token-for-migration-test"
+    digest = token_digest(token)
+    with connect(temp_database_url) as conn:
+        store = IdentityStore(conn, schema)
+        store.insert_user(
+            user_id=employee_id,
+            username="Employee",
+            username_key="employee",
+            password_hash="old-hash",
+            role="employee",
+            now=now,
+        )
+        store.update_user(employee_id, enabled=False, now=now)
+        store.insert_auth_session(
+            token_digest=digest,
+            user_id=admin_id,
+            csrf_token="legacy-csrf",
+            created_at=now,
+            expires_at=now + timedelta(hours=8),
+        )
+        store.touch_auth_session(digest, now + timedelta(seconds=1))
+        store.insert_auth_session(
+            token_digest="revoked-digest",
+            user_id=employee_id,
+            csrf_token="revoked-csrf",
+            created_at=now,
+            expires_at=now + timedelta(hours=8),
+        )
+        store.revoke_auth_session("revoked-digest", now)
+
+    upgrade_db(temp_database_url)
+    with psycopg.connect(temp_database_url, autocommit=True) as conn:
+        principals = conn.execute("""
+            SELECT principal_id, roles, scopes, status FROM control.principals ORDER BY username_key
+            """).fetchall()
+        assert [(row[0], row[1], frozenset(row[2]), row[3]) for row in principals] == [
+            (str(admin_id), ["admin"], DEFAULT_ROLE_SCOPES["admin"], "active"),
+            (str(employee_id), ["employee"], DEFAULT_ROLE_SCOPES["employee"], "disabled"),
+        ]
+        sessions = conn.execute("""
+            SELECT token_digest, principal_id, csrf_token, created_at, last_seen_at, expires_at,
+                   revoked_at FROM control.auth_sessions ORDER BY token_digest
+            """).fetchall()
+        assert set(sessions) == {
+            (
+                digest,
+                str(admin_id),
+                "legacy-csrf",
+                now,
+                now + timedelta(seconds=1),
+                now + timedelta(hours=8),
+                None,
+            ),
+            (
+                "revoked-digest",
+                str(employee_id),
+                "revoked-csrf",
+                now,
+                now,
+                now + timedelta(hours=8),
+                now,
+            ),
+        }
+        conn.execute(
+            "UPDATE control.principals SET password_hash = 'new-hash' WHERE principal_id = %s",
+            (str(employee_id),),
+        )
+
+        # Re-run the data revision itself, in addition to repeating upgrade at head.
+        config = alembic_config()
+        config.attributes["database_url"] = temp_database_url
+        command.stamp(config, "0002")
+        upgrade_db(temp_database_url)
+        upgrade_db(temp_database_url)
+        assert conn.execute("SELECT count(*) FROM control.principals").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM control.auth_sessions").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM control.policies").fetchone() == (1,)
+        assert conn.execute(
+            "SELECT password_hash FROM control.principals WHERE principal_id = %s",
+            (str(employee_id),),
+        ).fetchone() == ("new-hash",)
+
+    x1 = build_legacy_governance(temp_database_url, schema, clock=clock)
+    assert (await x1.issue_context(token)).principal_id == str(admin_id)
+
+
+async def test_x1_concurrent_bootstrap_context_and_append(migrated_temp_db: str) -> None:
+    clock = FrozenClock()
+    x1 = build_legacy_governance(migrated_temp_db, "ingest_bge_m3_1024", clock=clock)
+    results = await asyncio.gather(
+        x1.bootstrap_admin(username=" admin ", password=ADMIN_PASSWORD),
+        x1.bootstrap_admin(username="another", password=ADMIN_PASSWORD),
+        return_exceptions=True,
+    )
+    (admin_id,) = [result for result in results if isinstance(result, str)]
+    (conflict,) = [result for result in results if isinstance(result, AccountConflictError)]
+    assert "已初始化" in str(conflict)
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        (username,) = conn.execute(
+            "SELECT username FROM control.principals WHERE principal_id = %s", (admin_id,)
+        ).fetchone()
+        issued = await x1.authenticate("default", username, ADMIN_PASSWORD, request_id="login-76")
+        ctx = await x1.issue_context(issued.token, request_id="operation-76")
+        assert ctx.principal_id == admin_id
+        assert ctx.roles == frozenset({"admin"})
+        assert ctx.scopes == DEFAULT_ROLE_SCOPES["admin"]
+        with pytest.raises(FrozenInstanceError):
+            ctx.principal_id = "changed"
+        assert "password" not in repr(ctx) and issued.token not in repr(ctx)
+        assert issued.csrf_token not in repr(ctx)
+        assert await x1.authorize(ctx, "admin:access", "api:admin")
+        assert not await x1.authorize(
+            ctx, "admin:access", "api:admin", {"target_tenant_id": "other"}
+        )
+        employee = await x1.create_principal(
+            ctx, username="operator", role="employee", password=ADMIN_PASSWORD
+        )
+        employee_ctx = (
+            await x1.authenticate("default", employee.username, ADMIN_PASSWORD)
+        ).security_context
+        assert await x1.authorize(
+            employee_ctx,
+            "runs:read",
+            "run:76",
+            {"owner_id": employee.principal_id},
+        )
+        assert not await x1.authorize(
+            employee_ctx,
+            "runs:read",
+            "run:76",
+            {"owner_id": admin_id},
+        )
+        await x1.audit(ctx, "test:append", "test:target", "ok", {"value": 76})
+        assert conn.execute(
+            """
+            SELECT principal_id, actor_id, request_id, payload_jsonb
+            FROM control.audit_logs WHERE action = 'test:append'
+            """
+        ).fetchone() == (admin_id, admin_id, "operation-76", {"value": 76})
+
+        clock.advance(timedelta(minutes=29))
+        await x1.issue_context(issued.token, touch=True)
+        clock.advance(timedelta(minutes=2))
+        assert (await x1.issue_context(issued.token)).principal_id == admin_id
+        conn.execute("UPDATE control.tenants SET status = 'suspended' WHERE tenant_id = 'default'")
+        with pytest.raises(AuthenticationError):
+            await x1.issue_context(issued.token)
+
+
+def test_admin_routes_use_x1_policy_and_control_store(
+    kb_settings: Settings,
+    worker: InlineWorker,
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(kb_settings, spawn_worker=worker, embedder_factory=lambda _: FakeEmbedder())
+    clock = FrozenClock()
+    app.state.clock = clock
+    observed = {}
+
+    @app.middleware("http")
+    async def observe_context(request, call_next):
+        response = await call_next(request)
+        if hasattr(request.state, "security_context"):
+            observed[(request.method, request.url.path)] = request.state.security_context
+        return response
+
+    with (
+        TestClient(app) as inner,
+        psycopg.connect(kb_settings.database_url, autocommit=True) as conn,
+    ):
+        browser = BrowserClient(inner)
+        assert browser.login(ADMIN_USER, "incorrect-password").status_code == 401
+        signed_in = browser.login(ADMIN_USER, ADMIN_PASSWORD)
+        assert signed_in.status_code == 200
+        admin_id = signed_in.json()["id"]
+        assert browser.get("/auth/me").json() == signed_in.json()
+        assert browser.get("/users").status_code == 200
+        assert browser.get("/chat/sessions").status_code == 200
+        assert conn.execute(
+            sql.SQL("SELECT count(*) FROM {}.auth_sessions").format(
+                sql.Identifier(kb_settings.schema)
+            )
+        ).fetchone() == (0,)
+
+        users = sql.Identifier(kb_settings.schema, "users")
+        new = browser.post(
+            "/users", json={"username": "Employee", "password": ADMIN_PASSWORD, "role": "employee"}
+        )
+        assert new.status_code == 201
+        employee_id = new.json()["id"]
+        assert conn.execute(
+            sql.SQL("SELECT role, enabled FROM {} WHERE id = %s").format(users), (employee_id,)
+        ).fetchone() == ("employee", True)
+        assert browser.patch(f"/users/{employee_id}", json={"enabled": False}).status_code == 200
+        assert (
+            browser.post(
+                f"/users/{employee_id}/reset-password", json={"new_password": "new-password-76"}
+            ).status_code
+            == 204
+        )
+        assert conn.execute(
+            sql.SQL("""
+                SELECT p.status, u.enabled, p.password_hash = u.password_hash
+                FROM control.principals p JOIN {} u ON p.principal_id = u.id::text
+                WHERE p.principal_id = %s
+                """).format(users),
+            (employee_id,),
+        ).fetchone() == ("disabled", False, True)
+
+        clock.advance(timedelta(minutes=29))
+        conn.execute(
+            "UPDATE control.policies SET rules_jsonb = %s WHERE tenant_id = 'default'",
+            (Jsonb({"default_effect": "deny"}),),
+        )
+        assert browser.get("/users").status_code == 403
+        clock.advance(timedelta(minutes=2))
+        assert browser.get("/auth/me").status_code == 401
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        assert browser.post("/auth/logout").status_code == 204
+        assert browser.get("/auth/me").status_code == 401
+
+        for route in [
+            ("POST", "/auth/login"),
+            ("GET", "/auth/me"),
+            ("GET", "/users"),
+            ("GET", "/chat/sessions"),
+            ("POST", "/auth/logout"),
+        ]:
+            assert observed[route].principal_id == admin_id
+            assert observed[route].tenant_id == "default"
+
+        assert set(conn.execute("SELECT action, result FROM control.audit_logs").fetchall()) >= {
+            ("bootstrap_admin", "ok"),
+            ("login", "denied"),
+            ("login", "ok"),
+            ("create_user", "ok"),
+            ("patch_user", "ok"),
+            ("reset_password", "ok"),
+            ("logout", "ok"),
+        }

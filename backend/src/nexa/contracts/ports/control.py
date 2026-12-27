@@ -1,13 +1,64 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime
 from typing import Any, Protocol
 
-from ..security import SecurityContext
+from ..security import AuthSessionRecord, PolicyRecord, PrincipalRecord, SecurityContext
 
 
 class ControlStorePort(Protocol):
-    async def get_tenant(self, tenant_id: str) -> Mapping[str, Any]: ...
+    async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None: ...
+
+    async def count_principals(self, tenant_id: str) -> int: ...
+
+    async def count_active_admins(self, tenant_id: str) -> int: ...
+
+    async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None: ...
+
+    async def get_principal_by_username_key(
+        self, tenant_id: str, username_key: str
+    ) -> PrincipalRecord | None: ...
+
+    async def list_principals(
+        self, tenant_id: str, *, limit: int, offset: int
+    ) -> tuple[tuple[PrincipalRecord, ...], int]: ...
+
+    async def create_principal(self, record: PrincipalRecord) -> PrincipalRecord: ...
+
+    async def update_principal(
+        self,
+        tenant_id: str,
+        principal_id: str,
+        *,
+        status: str | None = None,
+        roles: frozenset[str] | None = None,
+        scopes: frozenset[str] | None = None,
+        password_hash: str | None = None,
+        updated_at: datetime,
+    ) -> PrincipalRecord | None: ...
+
+    async def create_auth_session(self, session: AuthSessionRecord) -> None: ...
+
+    async def get_auth_session_by_digest(self, token_digest: str) -> AuthSessionRecord | None: ...
+
+    async def touch_auth_session(
+        self, tenant_id: str, token_digest: str, last_seen_at: datetime
+    ) -> None: ...
+
+    async def revoke_auth_session(
+        self, tenant_id: str, token_digest: str, revoked_at: datetime
+    ) -> None: ...
+
+    async def revoke_principal_sessions(
+        self, tenant_id: str, principal_id: str, revoked_at: datetime
+    ) -> None: ...
+
+    async def get_active_policy(self, tenant_id: str) -> PolicyRecord | None: ...
+
+    async def run_in_account_lock[T](
+        self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
+    ) -> T: ...
 
 
 class PolicyEnginePort(Protocol):
@@ -21,4 +72,4 @@ class PolicyEnginePort(Protocol):
 
 
 class AuditLogPort(Protocol):
-    async def append(self, ctx: SecurityContext, event: Mapping[str, Any]) -> None: ...
+    async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None: ...

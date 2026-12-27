@@ -7,8 +7,10 @@ from typing import Any
 from ..contracts.errors import ReplayBlocked
 from ..contracts.ports.connector_read import BizReadPort
 from ..contracts.ports.connector_write import BizWritePort, WriteLookupResult, WriteLookupStatus
+from ..contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
 from ..contracts.ports.knowledge import KnowledgeIndexPort
 from ..contracts.ports.model_gateway import ModelGatewayPort
+from ..x1_governance.api import X1GovernanceFacade
 from .settings import NexaSettings, RuntimeRole
 
 
@@ -53,6 +55,11 @@ class AppContainer:
     biz_write: BizWritePort | None = None
     knowledge: KnowledgeIndexPort | None = None
     model_gateway: ModelGatewayPort | None = None
+
+    control_store: ControlStorePort | None = None
+    policy_engine: PolicyEnginePort | None = None
+    audit_log: AuditLogPort | None = None
+    governance: X1GovernanceFacade | None = None
 
     def for_scenario(self) -> ScenarioDependencies:
         return ScenarioDependencies(

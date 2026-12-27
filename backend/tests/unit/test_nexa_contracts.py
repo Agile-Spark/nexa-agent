@@ -2,7 +2,7 @@ import ast
 import importlib
 import inspect
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import FrozenInstanceError, fields, is_dataclass
 from datetime import UTC, datetime
 from importlib.util import resolve_name
@@ -489,10 +489,36 @@ def test_protocol_ports_and_scenario_signatures():
     )
     from nexa.contracts.ports.storage import ObjectStoragePort
     from nexa.contracts.run import Scenario
+    from nexa.contracts.security import AuthSessionRecord, PolicyRecord, PrincipalRecord
 
     expected = {
         "control": {
-            "ControlStorePort": {"get_tenant": ["self", "tenant_id"]},
+            "ControlStorePort": {
+                "get_tenant": ["self", "tenant_id"],
+                "count_principals": ["self", "tenant_id"],
+                "count_active_admins": ["self", "tenant_id"],
+                "get_principal": ["self", "tenant_id", "principal_id"],
+                "get_principal_by_username_key": ["self", "tenant_id", "username_key"],
+                "list_principals": ["self", "tenant_id", "limit", "offset"],
+                "create_principal": ["self", "record"],
+                "update_principal": [
+                    "self",
+                    "tenant_id",
+                    "principal_id",
+                    "status",
+                    "roles",
+                    "scopes",
+                    "password_hash",
+                    "updated_at",
+                ],
+                "create_auth_session": ["self", "session"],
+                "get_auth_session_by_digest": ["self", "token_digest"],
+                "touch_auth_session": ["self", "tenant_id", "token_digest", "last_seen_at"],
+                "revoke_auth_session": ["self", "tenant_id", "token_digest", "revoked_at"],
+                "revoke_principal_sessions": ["self", "tenant_id", "principal_id", "revoked_at"],
+                "get_active_policy": ["self", "tenant_id"],
+                "run_in_account_lock": ["self", "tenant_id", "fn"],
+            },
             "PolicyEnginePort": {"authorize": ["self", "ctx", "action", "resource", "attrs"]},
             "AuditLogPort": {"append": ["self", "ctx", "event"]},
         },
@@ -579,9 +605,68 @@ def test_protocol_ports_and_scenario_signatures():
         },
         "extensions": {"CredentialResolverPort": {}, "DataLifecyclePort": {}, "BudgetPort": {}},
     }
+    (result_type,) = ControlStorePort.run_in_account_lock.__type_params__
     protocol_annotations = {
         ControlStorePort: {
-            "get_tenant": {"tenant_id": str, "return": Mapping[str, Any]},
+            "get_tenant": {"tenant_id": str, "return": Mapping[str, Any] | None},
+            "count_principals": {"tenant_id": str, "return": int},
+            "count_active_admins": {"tenant_id": str, "return": int},
+            "get_principal": {
+                "tenant_id": str,
+                "principal_id": str,
+                "return": PrincipalRecord | None,
+            },
+            "get_principal_by_username_key": {
+                "tenant_id": str,
+                "username_key": str,
+                "return": PrincipalRecord | None,
+            },
+            "list_principals": {
+                "tenant_id": str,
+                "limit": int,
+                "offset": int,
+                "return": tuple[tuple[PrincipalRecord, ...], int],
+            },
+            "create_principal": {"record": PrincipalRecord, "return": PrincipalRecord},
+            "update_principal": {
+                "tenant_id": str,
+                "principal_id": str,
+                "status": str | None,
+                "roles": frozenset[str] | None,
+                "scopes": frozenset[str] | None,
+                "password_hash": str | None,
+                "updated_at": datetime,
+                "return": PrincipalRecord | None,
+            },
+            "create_auth_session": {"session": AuthSessionRecord, "return": type(None)},
+            "get_auth_session_by_digest": {
+                "token_digest": str,
+                "return": AuthSessionRecord | None,
+            },
+            "touch_auth_session": {
+                "tenant_id": str,
+                "token_digest": str,
+                "last_seen_at": datetime,
+                "return": type(None),
+            },
+            "revoke_auth_session": {
+                "tenant_id": str,
+                "token_digest": str,
+                "revoked_at": datetime,
+                "return": type(None),
+            },
+            "revoke_principal_sessions": {
+                "tenant_id": str,
+                "principal_id": str,
+                "revoked_at": datetime,
+                "return": type(None),
+            },
+            "get_active_policy": {"tenant_id": str, "return": PolicyRecord | None},
+            "run_in_account_lock": {
+                "tenant_id": str,
+                "fn": Callable[[ControlStorePort], Awaitable[result_type]],
+                "return": result_type,
+            },
         },
         PolicyEnginePort: {
             "authorize": {
@@ -593,7 +678,11 @@ def test_protocol_ports_and_scenario_signatures():
             },
         },
         AuditLogPort: {
-            "append": {"ctx": SecurityContext, "event": Mapping[str, Any], "return": type(None)}
+            "append": {
+                "ctx": SecurityContext | None,
+                "event": Mapping[str, Any],
+                "return": type(None),
+            }
         },
         RunStorePort: {
             "acquire_lease": {
@@ -711,7 +800,17 @@ def test_protocol_ports_and_scenario_signatures():
         DataLifecyclePort: {},
         BudgetPort: {},
     }
-    keyword_only_parameters = {("JobQueuePort", "enqueue"): {"connection"}}
+    keyword_only_parameters = {
+        ("ControlStorePort", "list_principals"): {"limit", "offset"},
+        ("ControlStorePort", "update_principal"): {
+            "status",
+            "roles",
+            "scopes",
+            "password_hash",
+            "updated_at",
+        },
+        ("JobQueuePort", "enqueue"): {"connection"},
+    }
     variadic_parameters = {
         ("ModelProviderPort", "acomplete"): {
             "args": inspect.Parameter.VAR_POSITIONAL,
@@ -731,6 +830,12 @@ def test_protocol_ports_and_scenario_signatures():
         },
     }
     parameter_defaults = {
+        ("ControlStorePort", "update_principal"): {
+            "status": None,
+            "roles": None,
+            "scopes": None,
+            "password_hash": None,
+        },
         ("PolicyEnginePort", "authorize"): {"attrs": None},
         ("KnowledgeIndexPort", "search"): {"index_versions": None, "top_k": 10},
         ("JobQueuePort", "enqueue"): {"connection": None},

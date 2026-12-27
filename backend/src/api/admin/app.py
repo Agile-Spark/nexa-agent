@@ -30,6 +30,7 @@ from api.admin.deps import (
 from api.admin.routers import assert_routes_classified, include_business_routers
 from api.admin.security import LoginLimiter
 from api.admin.workers import spawn_ingestion_worker
+from nexa.composition.wiring import build_legacy_governance
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
@@ -140,6 +141,9 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
+        app.state.governance = build_legacy_governance(
+            loaded.database_url, loaded.schema, clock=app.state.clock
+        )
         async with AsyncExitStack() as resources:
             vector_store = None
 

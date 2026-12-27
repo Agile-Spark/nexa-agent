@@ -24,10 +24,10 @@ from api.admin.security import (
     require_trusted_origin,
     should_touch,
 )
+from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.deps import AgentDeps, RerankClient
 from rag_agent.agent.runtime import AgentRuntime
 from rag_agent.config import EMBEDDING_DIM, REAL_MODEL_NAME, ConfigError, Settings
-from rag_agent.identity.errors import AuthStoreError
 from rag_agent.infrastructure.db.connect import connect
 from rag_agent.infrastructure.storage import LocalStorage, Storage
 from rag_agent.knowledge.documents import DocumentStore
@@ -47,21 +47,38 @@ def get_settings(request: Request) -> Settings:
     return settings
 
 
-def require_login(request: Request) -> None:
-    load_principal(request, touch=False, csrf=True)
+async def _authenticate_request(request: Request) -> None:
+    await load_principal(request, csrf=True)
     if request.method in WRITE_METHODS:
         require_trusted_origin(request, get_settings(request))
+
+
+async def _touch_session(request: Request) -> None:
     if should_touch(request):
         try:
-            auth_service(request).touch(request.state.principal.token_digest)
-        except AuthStoreError as exc:
+            await auth_service(request).touch_session(
+                request.state.security_context, request.state.principal.token_digest
+            )
+        except ControlStoreUnavailableError as exc:
             raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
 
 
-def require_admin(request: Request) -> None:
-    require_login(request)
-    if not request.state.principal.is_admin:
+async def require_login(request: Request) -> None:
+    await _authenticate_request(request)
+    await _touch_session(request)
+
+
+async def require_admin(request: Request) -> None:
+    await _authenticate_request(request)
+    try:
+        allowed = await auth_service(request).authorize(
+            request.state.security_context, "admin:access", "api:admin"
+        )
+    except ControlStoreUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
+    if not allowed:
         raise HTTPException(status_code=403, detail="没有权限执行该操作。")
+    await _touch_session(request)
 
 
 def get_checkpointer(request: Request) -> BaseCheckpointSaver:

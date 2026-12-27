@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "RAG Agent 后端：知识库管理（PDF 入库、检索）与 LiteLLM 模型接入"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14",
     "fastapi>=0.115",
     "python-multipart>=0.0.9",
     "uvicorn>=0.32",

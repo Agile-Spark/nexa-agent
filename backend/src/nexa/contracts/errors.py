@@ -30,3 +30,27 @@ class ApprovalMismatch(DomainError):
 
 class ReplayBlocked(DomainError):
     code = "replay_blocked"
+
+
+class AuthenticationError(DomainError):
+    code = "authentication_error"
+
+
+class AuthorizationError(DomainError):
+    code = "authorization_error"
+
+
+class AccountConflictError(DomainError):
+    code = "account_conflict"
+
+
+class LastAdminProtectedError(AccountConflictError):
+    code = "last_admin_protected"
+
+
+class ResourceNotFoundError(DomainError):
+    code = "resource_not_found"
+
+
+class ControlStoreUnavailableError(DomainError):
+    code = "control_store_unavailable"

@@ -2,7 +2,7 @@
 
 - 向量表是 {schema}.data_chunks，由 PGVectorStore 自己建（含 HNSW 余弦索引），在这里就地初始化：
   PGVectorStore 的惰性初始化不是线程安全的，Agent 的向量路与 BM25 路并行时会在首次使用撞车。
-  数据库与 vector 扩展仍由人预先准备；扩展已存在时它执行的 CREATE EXTENSION IF NOT EXISTS 是空操作。
+  数据库与 vector 扩展由管理员预先准备；向量库初始化只检查扩展是否存在。
 - PGVectorStore 要求同时提供同步与异步引擎。这里只用同步；异步引擎是惰性的，不使用就不会连接。
 - schema 与模型名、维度的绑定校验（R8）仍然在这里执行，LlamaIndex 自己没有这一层。
 """
@@ -12,10 +12,11 @@ from __future__ import annotations
 import asyncio
 
 from llama_index.vector_stores.postgres import PGVectorStore
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from rag_agent.infrastructure.db.schema import SchemaError
 from rag_agent.infrastructure.schema_bind import assert_schema_binding
 
 TABLE_NAME = "chunks"  # 物理表名为 data_chunks
@@ -28,6 +29,14 @@ HNSW_KWARGS = {
 }
 
 
+class _PreinstalledVectorStore(PGVectorStore):
+    def _create_extension(self) -> None:
+        with self._session() as session:
+            present = session.scalar(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
+            if present is None:
+                raise SchemaError("请先在 PostgreSQL 数据库安装 vector 扩展。")
+
+
 def build_vector_store(
     database_url: str, schema: str, *, model_name: str, dim: int
 ) -> PGVectorStore:
@@ -35,7 +44,7 @@ def build_vector_store(
     url = make_url(database_url)
     engine = create_engine(url.set(drivername="postgresql+psycopg2"), pool_pre_ping=True)
     async_engine = create_async_engine(url.set(drivername="postgresql+asyncpg"))
-    vector_store = PGVectorStore(
+    vector_store = _PreinstalledVectorStore(
         engine=engine,
         async_engine=async_engine,
         schema_name=schema,

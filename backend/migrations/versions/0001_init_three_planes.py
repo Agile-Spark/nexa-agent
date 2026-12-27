@@ -1,0 +1,42 @@
+"""Create the three business schemas and append-only audit table."""
+
+import os
+from pathlib import Path
+
+from alembic import op
+
+revision = "0001"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.get_bind().exec_driver_sql(
+        (Path(__file__).resolve().parents[1] / "sql" / "three_planes.sql").read_text()
+    )
+    op.execute("REVOKE UPDATE, DELETE, TRUNCATE ON control.audit_logs FROM PUBLIC")
+    role = os.getenv("NEXA_DB_APP_ROLE")
+    if (
+        role
+        and op.get_bind()
+        .exec_driver_sql("SELECT 1 FROM pg_roles WHERE rolname = %(role)s", {"role": role})
+        .scalar()
+    ):
+        role_ident = op.get_bind().dialect.identifier_preparer.quote_identifier(role)
+        for statement in (
+            "GRANT USAGE ON SCHEMA control, knowledge, runtime TO {}",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA control TO {}",
+            "GRANT INSERT, UPDATE ON control.principals, control.auth_sessions TO {}",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA knowledge, runtime TO {}",
+            "REVOKE UPDATE, DELETE, TRUNCATE ON control.audit_logs FROM {}",
+            "GRANT SELECT, INSERT ON control.audit_logs TO {}",
+        ):
+            op.get_bind().exec_driver_sql(
+                statement.format(role_ident),
+                execution_options={"no_parameters": True},
+            )
+
+
+def downgrade() -> None:
+    raise NotImplementedError("Restoring an earlier schema requires a database backup.")
