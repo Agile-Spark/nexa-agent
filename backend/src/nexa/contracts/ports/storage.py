@@ -1,0 +1,9 @@
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class ObjectStoragePort(Protocol):
+    async def put_object(self, key: str, data: bytes) -> None: ...
+    async def get_object(self, key: str) -> bytes: ...
+    async def delete_object(self, key: str) -> None: ...

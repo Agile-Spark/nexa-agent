@@ -35,6 +35,7 @@ dev = [
     "pytest>=8.3",
     "httpx>=0.27",
     "pytest-asyncio>=0.24",
+    "import-linter>=2.3",
 ]
 
 [build-system]
@@ -42,7 +43,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rag_agent", "src/api", "src/worker"]
+packages = ["src/rag_agent", "src/api", "src/worker", "src/nexa", "src/entrypoints"]
 
 [tool.uv]
 package = true
@@ -66,4 +67,136 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"psycopg".msg = "Use nexa contracts ports for database access."
+"psycopg_pool".msg = "Use nexa contracts ports for database access."
+"litellm".msg = "Use ModelProviderPort through l6_adapters."
+"llama_index".msg = "Use contracts ports through l6_adapters."
+"procrastinate".msg = "Use JobQueuePort through l6_adapters."
+
+[tool.ruff.lint.per-file-ignores]
+"src/rag_agent/**/*.py" = ["TID251"]
+"src/api/**/*.py" = ["TID251"]
+"src/worker/**/*.py" = ["TID251"]
+"src/nexa/l6_adapters/**/*.py" = ["TID251"]
+"src/nexa/composition/**/*.py" = ["TID251"]
+"tests/**/*.py" = ["TID251"]
+
+[tool.importlinter]
+root_packages = ["nexa", "entrypoints"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "contracts-zero-internal-and-driver-deps"
+type = "forbidden"
+source_modules = ["nexa.contracts"]
+forbidden_modules = ["entrypoints", "nexa.composition", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability", "psycopg", "psycopg_pool", "litellm", "llama_index", "procrastinate"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "settings-no-business-imports"
+type = "forbidden"
+source_modules = ["nexa.composition.settings"]
+forbidden_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "l3-no-direct-write-path"
+type = "forbidden"
+source_modules = ["nexa.l3_scenarios"]
+forbidden_modules = ["nexa.l4_capabilities.biz.commands", "nexa.contracts.ports.connector_write"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "l6-only-imports-contracts"
+type = "forbidden"
+source_modules = ["nexa.l6_adapters"]
+forbidden_modules = ["entrypoints", "nexa.composition", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.x1_governance", "nexa.x2_observability"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "x2-eval-decoupled-from-l3-catalog"
+type = "forbidden"
+source_modules = ["nexa.x2_observability.evaluation"]
+forbidden_modules = ["nexa.l3_scenarios.catalog"]
+allow_indirect_imports = false
+
+
+[[tool.importlinter.contracts]]
+name = "entrypoints-only-via-composition"
+type = "forbidden"
+source_modules = ["entrypoints"]
+forbidden_modules = ["nexa.contracts", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "l1-no-direct-skip-layers"
+type = "forbidden"
+source_modules = ["nexa.l1_interface"]
+forbidden_modules = ["nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "l1-no-l6-or-composition"
+type = "forbidden"
+source_modules = ["nexa.l1_interface"]
+forbidden_modules = ["nexa.l6_adapters", "nexa.composition"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "l2-no-reverse-or-l6-deps"
+type = "forbidden"
+source_modules = ["nexa.l2_application"]
+forbidden_modules = ["nexa.l1_interface", "nexa.l6_adapters", "nexa.composition"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "l2-no-direct-write-commands"
+type = "forbidden"
+source_modules = ["nexa.l2_application"]
+forbidden_modules = ["nexa.l4_capabilities", "nexa.contracts.ports.connector_write"]
+ignored_imports = [
+    "nexa.l2_application -> nexa.l4_capabilities.knowledge",
+    "nexa.l2_application -> nexa.l4_capabilities.knowledge.**",
+    "nexa.l2_application.** -> nexa.l4_capabilities.knowledge",
+    "nexa.l2_application.** -> nexa.l4_capabilities.knowledge.**",
+]
+unmatched_ignored_imports_alerting = "none"
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "l3-no-reverse-or-l6-deps"
+type = "forbidden"
+source_modules = ["nexa.l3_scenarios"]
+forbidden_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l6_adapters", "nexa.composition"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "l4-no-reverse-or-l6-deps"
+type = "forbidden"
+source_modules = ["nexa.l4_capabilities"]
+forbidden_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l6_adapters", "nexa.composition"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "l5-no-reverse-or-l6-deps"
+type = "forbidden"
+source_modules = ["nexa.l5_model_gateway"]
+forbidden_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l6_adapters", "nexa.composition"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "business-layers-no-x2-evaluation"
+type = "forbidden"
+source_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway"]
+forbidden_modules = ["nexa.x2_observability.evaluation"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "no-external-drivers-outside-l6"
+type = "forbidden"
+source_modules = ["nexa.contracts", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.x1_governance", "nexa.x2_observability"]
+forbidden_modules = ["psycopg", "psycopg_pool", "litellm", "llama_index", "procrastinate"]
+allow_indirect_imports = false

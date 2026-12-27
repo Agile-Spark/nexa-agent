@@ -1,0 +1,873 @@
+import ast
+import importlib
+import inspect
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import FrozenInstanceError, fields, is_dataclass
+from datetime import UTC, datetime
+from importlib.util import resolve_name
+from pathlib import Path
+from typing import Any, Literal, get_type_hints
+
+import pytest
+
+from nexa.contracts.errors import (
+    ApprovalMismatch,
+    DomainError,
+    ReplayBlocked,
+    StaleLease,
+    VersionConflict,
+)
+from nexa.contracts.model import ChatRequest, ChatResponse, ToolCall, Usage
+from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
+from nexa.contracts.run import (
+    ApprovalDraft,
+    EventCursor,
+    ResumeSignal,
+    RunEvent,
+    RunSnapshot,
+    ScenarioOutcome,
+    ScenarioRunContext,
+)
+from nexa.contracts.security import DataScope, SecurityContext
+from nexa.contracts.tool import ApprovalRecord, OperationRecord, ToolSpec, WritePlan
+
+
+def test_package_tree_imports():
+    modules = [
+        "entrypoints.api",
+        "entrypoints.worker",
+        "entrypoints.cli",
+        "nexa.composition.settings",
+        "nexa.composition.container",
+        "nexa.composition.wiring",
+        "nexa.contracts.security",
+        "nexa.contracts.run",
+        "nexa.contracts.tool",
+        "nexa.contracts.model",
+        "nexa.contracts.errors",
+        "nexa.contracts.ports.control",
+        "nexa.contracts.ports.runstore",
+        "nexa.contracts.ports.knowledge",
+        "nexa.contracts.ports.connector_read",
+        "nexa.contracts.ports.connector_write",
+        "nexa.contracts.ports.model_provider",
+        "nexa.contracts.ports.queue",
+        "nexa.contracts.ports.storage",
+        "nexa.contracts.ports.model_gateway",
+        "nexa.contracts.ports.extensions",
+        "nexa.l1_interface",
+        "nexa.l2_application",
+        "nexa.l3_scenarios",
+        "nexa.l4_capabilities",
+        "nexa.l4_capabilities.knowledge",
+        "nexa.l4_capabilities.biz.queries",
+        "nexa.l4_capabilities.biz.commands",
+        "nexa.l5_model_gateway",
+        "nexa.l6_adapters",
+        "nexa.x1_governance",
+        "nexa.x2_observability",
+    ]
+    for module in modules:
+        assert importlib.import_module(module)
+
+
+def test_run_event_requires_created_at():
+    with pytest.raises(TypeError):
+        RunEvent("tenant", "run", 1, 1, "started", {})
+
+
+def _sample_values():
+    now = datetime.now(UTC)
+    context = SecurityContext(
+        "tenant",
+        "principal",
+        "actor",
+        frozenset({"user"}),
+        frozenset({"read"}),
+        frozenset({"kb"}),
+        "request",
+        now,
+        now,
+    )
+    snapshot = RunSnapshot(
+        "snapshot",
+        "tenant",
+        "run",
+        "scene",
+        "1",
+        "1",
+        {"prompt": "1"},
+        {"tool": "1"},
+        "policy",
+        "route",
+        {"kb": "1"},
+        "digest",
+        now,
+    )
+    return {
+        DataScope: DataScope("tenant"),
+        SecurityContext: context,
+        RunSnapshot: snapshot,
+        RunEvent: RunEvent("tenant", "run", 1, 1, "started", {}, now),
+        EventCursor: EventCursor("run", 1),
+        ApprovalDraft: ApprovalDraft("op", "step", "tool", "1", "resource", "hash", {}),
+        ResumeSignal: ResumeSignal("signal", "approval"),
+        ScenarioRunContext: ScenarioRunContext("live", context, snapshot, "run"),
+        ScenarioOutcome: ScenarioOutcome("succeeded"),
+        ToolSpec: ToolSpec("tool", "1", "description", {}, {}, "read", (), "never", True, True),
+        WritePlan: WritePlan("op", "step", "tool", "1", "resource", {}),
+        ApprovalRecord: ApprovalRecord(
+            "tenant",
+            "approval",
+            "run",
+            "principal",
+            "tool",
+            "1",
+            "resource",
+            "hash",
+            "op",
+            "pending",
+            now,
+        ),
+        OperationRecord: OperationRecord(
+            "tenant", "op", "run", "step", "tool", "1", "resource", "hash", None, 1, "intent", now
+        ),
+        ToolCall: ToolCall("call", "tool", {}),
+        Usage: Usage(),
+        ChatRequest: ChatRequest("model", ()),
+        ChatResponse: ChatResponse(),
+        WriteLookupResult: WriteLookupResult(WriteLookupStatus.SUCCEEDED),
+    }
+
+
+def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
+    expected = {
+        DataScope: {"tenant_id", "kb_ids", "resource_ids"},
+        SecurityContext: {
+            "tenant_id",
+            "principal_id",
+            "actor_id",
+            "roles",
+            "scopes",
+            "allowed_kb_ids",
+            "request_id",
+            "issued_at",
+            "expires_at",
+            "principal_kind",
+        },
+        RunSnapshot: {
+            "snapshot_id",
+            "tenant_id",
+            "run_id",
+            "scene_id",
+            "scene_version",
+            "state_codec_version",
+            "prompt_versions",
+            "tool_versions",
+            "policy_version",
+            "model_route_version",
+            "index_versions",
+            "manifest_digest",
+            "created_at",
+        },
+        RunEvent: {
+            "tenant_id",
+            "run_id",
+            "seq",
+            "state_version",
+            "event_type",
+            "payload",
+            "visibility",
+            "causality_id",
+            "created_at",
+        },
+        EventCursor: {"run_id", "seq"},
+        ApprovalDraft: {
+            "operation_id",
+            "logical_step",
+            "tool_name",
+            "tool_version",
+            "target_resource",
+            "canonical_args_hash",
+            "arguments",
+            "reason",
+            "expires_at",
+        },
+        ResumeSignal: {"signal_id", "kind", "interrupt_id", "payload"},
+        ScenarioRunContext: {"mode", "security", "snapshot", "run_id", "session_id"},
+        ScenarioOutcome: {
+            "kind",
+            "checkpoint_batch",
+            "checkpoint_id",
+            "candidate_events",
+            "approval_draft",
+            "result_payload",
+            "error_code",
+        },
+        ToolSpec: {
+            "name",
+            "version",
+            "description",
+            "input_schema",
+            "output_schema",
+            "effect",
+            "required_scopes",
+            "approval_policy",
+            "supports_idempotency",
+            "supports_lookup",
+        },
+        WritePlan: {
+            "operation_id",
+            "logical_step",
+            "tool_name",
+            "tool_version",
+            "target_resource",
+            "arguments",
+        },
+        ApprovalRecord: {
+            "tenant_id",
+            "approval_id",
+            "run_id",
+            "principal_id",
+            "tool_name",
+            "tool_version",
+            "target_resource",
+            "canonical_args_hash",
+            "operation_id",
+            "status",
+            "expires_at",
+            "decided_by",
+            "decided_at",
+        },
+        OperationRecord: {
+            "tenant_id",
+            "operation_id",
+            "run_id",
+            "logical_step",
+            "tool_name",
+            "tool_version",
+            "target_resource",
+            "canonical_args_hash",
+            "approval_id",
+            "fencing_token",
+            "status",
+            "updated_at",
+            "provider_ref",
+            "result_payload",
+        },
+        ToolCall: {"call_id", "name", "arguments"},
+        Usage: {"prompt_tokens", "completion_tokens", "total_tokens"},
+        ChatRequest: {
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "response_format",
+            "temperature",
+            "max_tokens",
+        },
+        ChatResponse: {"content", "tool_calls", "parsed", "usage", "provider", "model"},
+        WriteLookupResult: {"status", "provider_ref", "result_payload"},
+    }
+    samples = _sample_values()
+    expected_types = {
+        DataScope: {"tenant_id": str, "kb_ids": frozenset[str], "resource_ids": frozenset[str]},
+        SecurityContext: {
+            "tenant_id": str,
+            "principal_id": str,
+            "actor_id": str,
+            "roles": frozenset[str],
+            "scopes": frozenset[str],
+            "allowed_kb_ids": frozenset[str],
+            "request_id": str,
+            "issued_at": datetime,
+            "expires_at": datetime,
+            "principal_kind": importlib.import_module("nexa.contracts.security").PrincipalKind,
+        },
+        RunSnapshot: {
+            "snapshot_id": str,
+            "tenant_id": str,
+            "run_id": str,
+            "scene_id": str,
+            "scene_version": str,
+            "state_codec_version": str,
+            "prompt_versions": Mapping[str, str],
+            "tool_versions": Mapping[str, str],
+            "policy_version": str,
+            "model_route_version": str,
+            "index_versions": Mapping[str, str],
+            "manifest_digest": str,
+            "created_at": datetime,
+        },
+        RunEvent: {
+            "tenant_id": str,
+            "run_id": str,
+            "seq": int,
+            "state_version": int,
+            "event_type": str,
+            "payload": Mapping[str, Any],
+            "visibility": Literal["client", "internal"],
+            "causality_id": str | None,
+            "created_at": datetime,
+        },
+        EventCursor: {"run_id": str, "seq": int},
+        ApprovalDraft: {
+            "operation_id": str,
+            "logical_step": str,
+            "tool_name": str,
+            "tool_version": str,
+            "target_resource": str,
+            "canonical_args_hash": str,
+            "arguments": Mapping[str, Any],
+            "reason": str | None,
+            "expires_at": datetime | None,
+        },
+        ResumeSignal: {
+            "signal_id": str,
+            "kind": Literal["approval", "human_input", "reconcile_result"],
+            "interrupt_id": str | None,
+            "payload": Mapping[str, Any],
+        },
+        ScenarioRunContext: {
+            "mode": Literal["live", "resume", "offline_replay"],
+            "security": SecurityContext,
+            "snapshot": RunSnapshot,
+            "run_id": str,
+            "session_id": str | None,
+        },
+        ScenarioOutcome: {
+            "kind": Literal[
+                "continue",
+                "wait_approval",
+                "reconcile",
+                "manual_review",
+                "succeeded",
+                "failed",
+                "blocked_version",
+            ],
+            "checkpoint_batch": Any | None,
+            "checkpoint_id": str | None,
+            "candidate_events": tuple[Mapping[str, Any], ...],
+            "approval_draft": ApprovalDraft | None,
+            "result_payload": Mapping[str, Any] | None,
+            "error_code": str | None,
+        },
+        ToolSpec: {
+            "name": str,
+            "version": str,
+            "description": str,
+            "input_schema": Mapping[str, Any],
+            "output_schema": Mapping[str, Any],
+            "effect": Literal["read", "write"],
+            "required_scopes": tuple[str, ...],
+            "approval_policy": Literal["never", "policy_driven", "always"],
+            "supports_idempotency": bool,
+            "supports_lookup": bool,
+        },
+        WritePlan: {
+            "operation_id": str,
+            "logical_step": str,
+            "tool_name": str,
+            "tool_version": str,
+            "target_resource": str,
+            "arguments": Mapping[str, Any],
+        },
+        ApprovalRecord: {
+            "tenant_id": str,
+            "approval_id": str,
+            "run_id": str,
+            "principal_id": str,
+            "tool_name": str,
+            "tool_version": str,
+            "target_resource": str,
+            "canonical_args_hash": str,
+            "operation_id": str,
+            "status": Literal[
+                "pending", "approved", "rejected", "expired", "consumed", "invalidated"
+            ],
+            "expires_at": datetime,
+            "decided_by": str | None,
+            "decided_at": datetime | None,
+        },
+        OperationRecord: {
+            "tenant_id": str,
+            "operation_id": str,
+            "run_id": str,
+            "logical_step": str,
+            "tool_name": str,
+            "tool_version": str,
+            "target_resource": str,
+            "canonical_args_hash": str,
+            "approval_id": str | None,
+            "fencing_token": int,
+            "status": Literal[
+                "intent", "in_flight", "succeeded", "failed", "unknown", "manual_review"
+            ],
+            "updated_at": datetime,
+            "provider_ref": str | None,
+            "result_payload": Mapping[str, Any] | None,
+        },
+        ToolCall: {"call_id": str, "name": str, "arguments": Mapping[str, Any]},
+        Usage: {"prompt_tokens": int, "completion_tokens": int, "total_tokens": int},
+        ChatRequest: {
+            "model": str,
+            "messages": tuple[Mapping[str, Any], ...],
+            "tools": tuple[Mapping[str, Any], ...],
+            "tool_choice": str | Mapping[str, Any] | None,
+            "response_format": Mapping[str, Any] | None,
+            "temperature": float | None,
+            "max_tokens": int | None,
+        },
+        ChatResponse: {
+            "content": str | None,
+            "tool_calls": tuple[ToolCall, ...],
+            "parsed": Any | None,
+            "usage": Usage,
+            "provider": str | None,
+            "model": str | None,
+        },
+        WriteLookupResult: {
+            "status": WriteLookupStatus,
+            "provider_ref": str | None,
+            "result_payload": Mapping[str, Any] | None,
+        },
+    }
+    for cls, names in expected.items():
+        assert is_dataclass(cls) and cls.__dataclass_params__.frozen
+        assert {field.name for field in fields(cls)} == names
+        assert get_type_hints(cls) == expected_types[cls]
+        with pytest.raises(FrozenInstanceError):
+            setattr(samples[cls], next(iter(names)), None)
+
+
+def test_enums_errors_and_event_cursor_contracts():
+    from nexa.contracts.run import RunStatus
+
+    assert [status.value for status in RunStatus] == [
+        "queued",
+        "running",
+        "waiting_approval",
+        "reconciling",
+        "manual_review",
+        "blocked_version",
+        "succeeded",
+        "failed",
+        "cancelled",
+    ]
+    for cls, code in (
+        (StaleLease, "stale_lease"),
+        (VersionConflict, "version_conflict"),
+        (ApprovalMismatch, "approval_mismatch"),
+        (ReplayBlocked, "replay_blocked"),
+    ):
+        error = cls("message")
+        assert isinstance(error, DomainError) and error.code == code and error.message == "message"
+    assert EventCursor.parse("run:3").format() == "run:3"
+    with pytest.raises(ValueError):
+        EventCursor.parse("bad")
+
+
+def test_protocol_ports_and_scenario_signatures():
+    from nexa.contracts.ports.connector_read import BizReadPort
+    from nexa.contracts.ports.connector_write import BizWritePort
+    from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
+    from nexa.contracts.ports.extensions import (
+        BudgetPort,
+        CredentialResolverPort,
+        DataLifecyclePort,
+    )
+    from nexa.contracts.ports.knowledge import KnowledgeAdminPort, KnowledgeIndexPort
+    from nexa.contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
+    from nexa.contracts.ports.model_provider import ModelProviderPort
+    from nexa.contracts.ports.queue import JobQueuePort
+    from nexa.contracts.ports.runstore import (
+        ApprovalStorePort,
+        EventStreamPort,
+        OperationLedgerPort,
+        RunStorePort,
+    )
+    from nexa.contracts.ports.storage import ObjectStoragePort
+    from nexa.contracts.run import Scenario
+
+    expected = {
+        "control": {
+            "ControlStorePort": {"get_tenant": ["self", "tenant_id"]},
+            "PolicyEnginePort": {"authorize": ["self", "ctx", "action", "resource", "attrs"]},
+            "AuditLogPort": {"append": ["self", "ctx", "event"]},
+        },
+        "runstore": {
+            "RunStorePort": {
+                "acquire_lease": ["self", "tenant_id", "run_id", "owner_id", "ttl_seconds"],
+                "renew_lease": [
+                    "self",
+                    "tenant_id",
+                    "run_id",
+                    "owner_id",
+                    "fencing_token",
+                    "ttl_seconds",
+                ],
+                "commit_transition": [
+                    "self",
+                    "tenant_id",
+                    "run_id",
+                    "fencing_token",
+                    "events",
+                    "snapshot",
+                ],
+                "get_snapshot": ["self", "tenant_id", "run_id"],
+            },
+            "ApprovalStorePort": {
+                "get_approval": ["self", "tenant_id", "approval_id"],
+                "consume_approval": ["self", "tenant_id", "approval_id"],
+            },
+            "OperationLedgerPort": {
+                "get_operation": ["self", "tenant_id", "operation_id"],
+                "reserve_once": ["self", "record"],
+                "update_status": ["self", "record"],
+            },
+            "EventStreamPort": {"list_events_after": ["self", "tenant_id", "cursor"]},
+        },
+        "knowledge": {
+            "KnowledgeIndexPort": {
+                "search": ["self", "ctx", "kb_ids", "query", "index_versions", "top_k"]
+            },
+            "KnowledgeAdminPort": {
+                "list_kbs": ["self", "ctx"],
+                "get_active_index_version": ["self", "ctx", "kb_id"],
+            },
+        },
+        "connector_read": {"BizReadPort": {"query": ["self", "ctx", "resource", "params"]}},
+        "connector_write": {
+            "BizWritePort": {
+                "send": ["self", "ctx", "operation_id", "target_resource", "payload"],
+                "lookup": ["self", "ctx", "operation_id"],
+            }
+        },
+        "model_provider": {
+            "ModelProviderPort": {
+                "acomplete": ["self", "args", "kwargs"],
+                "astream": ["self", "args", "kwargs"],
+                "aembed": ["self", "args", "kwargs"],
+                "arerank": ["self", "args", "kwargs"],
+            }
+        },
+        "queue": {
+            "JobQueuePort": {"enqueue": ["self", "queue", "task_name", "payload", "connection"]}
+        },
+        "storage": {
+            "ObjectStoragePort": {
+                "put_object": ["self", "key", "data"],
+                "get_object": ["self", "key"],
+                "delete_object": ["self", "key"],
+            }
+        },
+        "model_gateway": {
+            "RunLedgerHook": {
+                "record": [
+                    "self",
+                    "run_id",
+                    "call_id",
+                    "attempt",
+                    "provider",
+                    "model",
+                    "usage",
+                    "outcome",
+                ]
+            },
+            "ModelGatewayPort": {"acomplete": ["self", "request"], "astream": ["self", "request"]},
+        },
+        "extensions": {"CredentialResolverPort": {}, "DataLifecyclePort": {}, "BudgetPort": {}},
+    }
+    protocol_annotations = {
+        ControlStorePort: {
+            "get_tenant": {"tenant_id": str, "return": Mapping[str, Any]},
+        },
+        PolicyEnginePort: {
+            "authorize": {
+                "ctx": SecurityContext,
+                "action": str,
+                "resource": str,
+                "attrs": Mapping[str, Any] | None,
+                "return": bool,
+            },
+        },
+        AuditLogPort: {
+            "append": {"ctx": SecurityContext, "event": Mapping[str, Any], "return": type(None)}
+        },
+        RunStorePort: {
+            "acquire_lease": {
+                "tenant_id": str,
+                "run_id": str,
+                "owner_id": str,
+                "ttl_seconds": float,
+                "return": int,
+            },
+            "renew_lease": {
+                "tenant_id": str,
+                "run_id": str,
+                "owner_id": str,
+                "fencing_token": int,
+                "ttl_seconds": float,
+                "return": bool,
+            },
+            "commit_transition": {
+                "tenant_id": str,
+                "run_id": str,
+                "fencing_token": int,
+                "events": Sequence[Mapping[str, Any]],
+                "snapshot": RunSnapshot,
+                "return": type(None),
+            },
+            "get_snapshot": {
+                "tenant_id": str,
+                "run_id": str,
+                "return": RunSnapshot | None,
+            },
+        },
+        ApprovalStorePort: {
+            "get_approval": {"tenant_id": str, "approval_id": str},
+            "consume_approval": {"tenant_id": str, "approval_id": str},
+        },
+        OperationLedgerPort: {
+            "get_operation": {"tenant_id": str, "operation_id": str},
+            "reserve_once": {"record": Any},
+            "update_status": {"record": Any},
+        },
+        EventStreamPort: {"list_events_after": {"tenant_id": str, "cursor": EventCursor}},
+        KnowledgeIndexPort: {
+            "search": {
+                "ctx": SecurityContext,
+                "kb_ids": tuple[str, ...],
+                "query": str,
+                "index_versions": Mapping[str, str] | None,
+                "top_k": int,
+                "return": Sequence[Mapping[str, Any]],
+            },
+        },
+        KnowledgeAdminPort: {
+            "list_kbs": {"ctx": SecurityContext, "return": Sequence[Mapping[str, Any]]},
+            "get_active_index_version": {"ctx": SecurityContext, "kb_id": str, "return": str},
+        },
+        BizReadPort: {
+            "query": {
+                "ctx": SecurityContext,
+                "resource": str,
+                "params": Mapping[str, Any],
+                "return": Mapping[str, Any],
+            },
+        },
+        BizWritePort: {
+            "send": {
+                "ctx": SecurityContext,
+                "operation_id": str,
+                "target_resource": str,
+                "payload": Mapping[str, Any],
+                "return": Mapping[str, Any],
+            },
+            "lookup": {
+                "ctx": SecurityContext,
+                "operation_id": str,
+                "return": WriteLookupResult,
+            },
+        },
+        ModelProviderPort: {
+            "acomplete": {"args": Any, "kwargs": Any},
+            "astream": {"args": Any, "kwargs": Any},
+            "aembed": {"args": Any, "kwargs": Any},
+            "arerank": {"args": Any, "kwargs": Any},
+        },
+        JobQueuePort: {
+            "enqueue": {
+                "queue": str,
+                "task_name": str,
+                "payload": Mapping[str, Any],
+                "connection": Any | None,
+                "return": str,
+            },
+        },
+        ObjectStoragePort: {
+            "put_object": {"key": str, "data": bytes, "return": type(None)},
+            "get_object": {"key": str, "return": bytes},
+            "delete_object": {"key": str, "return": type(None)},
+        },
+        RunLedgerHook: {
+            "record": {
+                "run_id": str,
+                "call_id": str,
+                "attempt": int,
+                "provider": str,
+                "model": str,
+                "usage": Usage,
+                "outcome": str,
+                "return": type(None),
+            },
+        },
+        ModelGatewayPort: {
+            "acomplete": {"request": ChatRequest, "return": ChatResponse},
+            "astream": {"request": ChatRequest},
+        },
+        CredentialResolverPort: {},
+        DataLifecyclePort: {},
+        BudgetPort: {},
+    }
+    keyword_only_parameters = {("JobQueuePort", "enqueue"): {"connection"}}
+    variadic_parameters = {
+        ("ModelProviderPort", "acomplete"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "astream"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "aembed"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "arerank"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+    }
+    parameter_defaults = {
+        ("PolicyEnginePort", "authorize"): {"attrs": None},
+        ("KnowledgeIndexPort", "search"): {"index_versions": None, "top_k": 10},
+        ("JobQueuePort", "enqueue"): {"connection": None},
+    }
+
+    for module_name, protocols in expected.items():
+        module = importlib.import_module(f"nexa.contracts.ports.{module_name}")
+        assert {
+            name
+            for name, value in vars(module).items()
+            if inspect.isclass(value)
+            and value.__module__ == module.__name__
+            and getattr(value, "_is_protocol", False)
+        } == set(protocols)
+        for class_name, methods in protocols.items():
+            protocol = getattr(module, class_name)
+            assert getattr(protocol, "_is_protocol", False)
+            assert {
+                name
+                for name, value in protocol.__dict__.items()
+                if not name.startswith("_") and callable(value)
+            } == set(methods)
+            for method_name, parameters in methods.items():
+                method = getattr(protocol, method_name)
+                signature = inspect.signature(method)
+                assert list(signature.parameters) == parameters
+                expected_keyword_only = keyword_only_parameters.get(
+                    (class_name, method_name), set()
+                )
+                expected_defaults = parameter_defaults.get((class_name, method_name), {})
+                for parameter_name, parameter in signature.parameters.items():
+                    expected_kind = variadic_parameters.get((class_name, method_name), {}).get(
+                        parameter_name,
+                        inspect.Parameter.KEYWORD_ONLY
+                        if parameter_name in expected_keyword_only
+                        else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                    assert parameter.kind is expected_kind
+                    expected_default = expected_defaults.get(
+                        parameter_name, inspect.Parameter.empty
+                    )
+                    assert parameter.default == expected_default
+                    assert type(parameter.default) is type(expected_default)
+                assert get_type_hints(method) == protocol_annotations[protocol][method_name]
+                assert inspect.iscoroutinefunction(method) is True
+    assert getattr(Scenario, "_is_protocol", False)
+    assert get_type_hints(Scenario) == {"scene_id": str, "scene_version": str}
+    assert {
+        name
+        for name, value in Scenario.__dict__.items()
+        if not name.startswith("_") and callable(value)
+    } == {"advance"}
+    advance_parameters = inspect.signature(Scenario.advance).parameters
+    assert list(advance_parameters) == ["self", "ctx", "checkpoint_id", "signal"]
+    for parameter in advance_parameters.values():
+        assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert parameter.default is inspect.Parameter.empty
+    assert get_type_hints(Scenario.advance) == {
+        "ctx": ScenarioRunContext,
+        "checkpoint_id": str | None,
+        "signal": ResumeSignal | None,
+        "return": ScenarioOutcome,
+    }
+    assert inspect.iscoroutinefunction(Scenario.advance)
+    assert list(inspect.signature(BizWritePort.send).parameters) == [
+        "self",
+        "ctx",
+        "operation_id",
+        "target_resource",
+        "payload",
+    ]
+    assert list(inspect.signature(BizWritePort.lookup).parameters) == [
+        "self",
+        "ctx",
+        "operation_id",
+    ]
+
+
+def _unexpected_contract_imports(source: str, path: Path, src_root: Path) -> list[str]:
+    package = ".".join(path.relative_to(src_root).parent.parts)
+    unexpected = []
+    for node in ast.walk(ast.parse(source, filename=str(path))):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base_module = None
+            if node.level:
+                relative_name = "." * node.level + (node.module or "")
+                try:
+                    base_module = resolve_name(relative_name, package)
+                except ImportError:
+                    modules = [f"<invalid-relative-import:{relative_name}>"] * len(node.names)
+                    base_module = None
+            else:
+                base_module = node.module
+            if base_module is not None:
+                modules = [
+                    base_module if alias.name == "*" else f"{base_module}.{alias.name}"
+                    for alias in node.names
+                ]
+        else:
+            continue
+
+        for module in modules:
+            root = module.split(".", 1)[0]
+            if root in sys.stdlib_module_names:
+                continue
+            if module == "nexa.contracts" or module.startswith("nexa.contracts."):
+                continue
+            unexpected.append(module)
+    return unexpected
+
+
+def test_contract_import_check_rejects_other_nexa_layers():
+    src_root = Path("backend/src")
+    path = src_root / "nexa" / "contracts" / "ports" / "sample.py"
+
+    assert _unexpected_contract_imports("from ...l3_scenarios import x", path, src_root) == [
+        "nexa.l3_scenarios.x"
+    ]
+    assert _unexpected_contract_imports("from nexa.l3_scenarios import x", path, src_root) == [
+        "nexa.l3_scenarios.x"
+    ]
+    assert _unexpected_contract_imports("from ....outside import x", path, src_root) == [
+        "<invalid-relative-import:....outside>"
+    ]
+
+    assert _unexpected_contract_imports("from nexa import contracts", path, src_root) == []
+    assert _unexpected_contract_imports(
+        "from nexa import contracts, l3_scenarios", path, src_root
+    ) == ["nexa.l3_scenarios"]
+    assert _unexpected_contract_imports("from ... import contracts", path, src_root) == []
+
+
+def test_contracts_only_import_stdlib_or_contracts_modules():
+    src_root = Path(__file__).parents[2] / "src"
+    root = src_root / "nexa" / "contracts"
+    for path in root.rglob("*.py"):
+        unexpected = _unexpected_contract_imports(path.read_text(), path, src_root)
+        assert not unexpected, f"unexpected imports {unexpected} in {path}"

@@ -4,7 +4,7 @@ base_branch: main
 # 后端没有独立 build 步骤；前端 build（tsc -b && vite build）已包含类型检查。
 commands:
   test: cd backend && uv run pytest
-  lint: cd backend && uv run ruff check . && uv run ruff format --check . && cd ../frontend && npm run lint && npm run typecheck
+  lint: cd backend && uv run ruff check . && uv run ruff format --check . && uv run lint-imports && cd ../frontend && npm run lint && npm run typecheck
   build: cd frontend && npm run build
 
 agents:
