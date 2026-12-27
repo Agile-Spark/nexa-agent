@@ -1,6 +1,8 @@
+import ast
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -37,6 +39,46 @@ def _assert_import_linter(sandbox: Path, succeeds: bool):
     assert (result.returncode == 0) is succeeds, result.stdout + result.stderr
 
 
+def _entrypoint_imports(path: Path) -> list[str]:
+    package = "entrypoints"
+    unexpected = []
+    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                try:
+                    from importlib.util import resolve_name
+
+                    base = resolve_name("." * node.level + base, package)
+                except ImportError:
+                    base = "<invalid-relative-import>"
+            modules = [
+                base if alias.name == "*" else f"{base}.{alias.name}" for alias in node.names
+            ]
+        else:
+            continue
+        for module in modules:
+            if module.split(".", 1)[0] in sys.stdlib_module_names:
+                continue
+            if module == "nexa.composition" or module.startswith("nexa.composition."):
+                continue
+            if module == "entrypoints" or module.startswith("entrypoints."):
+                continue
+            unexpected.append(module)
+    return unexpected
+
+
+def test_entrypoints_only_import_stdlib_or_composition(tmp_path):
+    for path in (BACKEND / "src" / "entrypoints").glob("*.py"):
+        assert _entrypoint_imports(path) == [], path
+
+    sandbox = _sandbox(tmp_path / "entrypoint_probe")
+    probe = _probe(sandbox, "entrypoints/_probe.py", "from nexa.contracts import run\n")
+    assert _entrypoint_imports(probe) == ["nexa.contracts.run"]
+
+
 def test_architecture_negative_probes_are_isolated_and_executable(tmp_path):
     sandbox = _sandbox(tmp_path / "read")
     _probe(
@@ -57,11 +99,37 @@ def test_architecture_negative_probes_are_isolated_and_executable(tmp_path):
             "from nexa.l4_capabilities.biz import commands\n",
             False,
         ),
+        (
+            "entrypoint_contracts",
+            "entrypoints/_probe.py",
+            "from nexa.contracts import run\n",
+            False,
+        ),
+        (
+            "entrypoint_yaml",
+            "entrypoints/_probe.py",
+            "import yaml\n",
+            True,
+        ),
+        (
+            "l2_tools",
+            "nexa/l2_application/_probe.py",
+            "from nexa.l4_capabilities import tools\n",
+            False,
+        ),
+        (
+            "l2_knowledge",
+            "nexa/l2_application/_probe.py",
+            "from nexa.l4_capabilities import knowledge\n",
+            True,
+        ),
     ]
     for name, relative, source, expected in probes:
         isolated = _sandbox(tmp_path / name)
-        _probe(isolated, relative, source)
+        target = _probe(isolated, relative, source)
         _assert_import_linter(isolated, expected)
+        if name == "entrypoint_yaml":
+            assert _entrypoint_imports(target) == ["yaml"]
 
     for layer in (
         "contracts",

@@ -46,9 +46,9 @@ class RunEvent:
     state_version: int
     event_type: str
     payload: Mapping[str, Any]
+    created_at: datetime
     visibility: Literal["client", "internal"] = "client"
     causality_id: str | None = None
-    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

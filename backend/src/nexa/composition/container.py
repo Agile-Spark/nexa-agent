@@ -6,7 +6,7 @@ from typing import Any
 
 from ..contracts.errors import ReplayBlocked
 from ..contracts.ports.connector_read import BizReadPort
-from ..contracts.ports.connector_write import BizWritePort, WriteLookupResult
+from ..contracts.ports.connector_write import BizWritePort, WriteLookupResult, WriteLookupStatus
 from ..contracts.ports.knowledge import KnowledgeIndexPort
 from ..contracts.ports.model_gateway import ModelGatewayPort
 from .settings import NexaSettings, RuntimeRole
@@ -24,7 +24,7 @@ class PlaceholderWritePort:
         return {}
 
     async def lookup(self, ctx, operation_id) -> WriteLookupResult:
-        return WriteLookupResult(status="definitely_not_accepted")
+        return WriteLookupResult(status=WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
 
 
 class ReplayBlockedWritePort:

@@ -127,7 +127,7 @@ allow_indirect_imports = false
 name = "entrypoints-only-via-composition"
 type = "forbidden"
 source_modules = ["entrypoints"]
-forbidden_modules = ["nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability"]
+forbidden_modules = ["nexa.contracts", "nexa.l1_interface", "nexa.l2_application", "nexa.l3_scenarios", "nexa.l4_capabilities", "nexa.l5_model_gateway", "nexa.l6_adapters", "nexa.x1_governance", "nexa.x2_observability"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
@@ -155,7 +155,7 @@ allow_indirect_imports = false
 name = "l2-no-direct-write-commands"
 type = "forbidden"
 source_modules = ["nexa.l2_application"]
-forbidden_modules = ["nexa.l4_capabilities.biz.commands", "nexa.contracts.ports.connector_write"]
+forbidden_modules = ["nexa.l4_capabilities.tools", "nexa.l4_capabilities.biz", "nexa.contracts.ports.connector_write"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]

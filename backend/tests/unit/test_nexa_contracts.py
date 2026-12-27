@@ -72,6 +72,11 @@ def test_package_tree_imports():
         assert importlib.import_module(module)
 
 
+def test_run_event_requires_created_at():
+    with pytest.raises(TypeError):
+        RunEvent("tenant", "run", 1, 1, "started", {})
+
+
 def _sample_values():
     now = datetime.now(UTC)
     context = SecurityContext(
@@ -104,7 +109,7 @@ def _sample_values():
         DataScope: DataScope("tenant"),
         SecurityContext: context,
         RunSnapshot: snapshot,
-        RunEvent: RunEvent("tenant", "run", 1, 1, "started", {}),
+        RunEvent: RunEvent("tenant", "run", 1, 1, "started", {}, now),
         EventCursor: EventCursor("run", 1),
         ApprovalDraft: ApprovalDraft("op", "step", "tool", "1", "resource", "hash", {}),
         ResumeSignal: ResumeSignal("signal", "approval"),
@@ -304,7 +309,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "payload": Mapping[str, Any],
             "visibility": Literal["client", "internal"],
             "causality_id": str | None,
-            "created_at": datetime | None,
+            "created_at": datetime,
         },
         EventCursor: {"run_id": str, "seq": int},
         ApprovalDraft: {
@@ -706,6 +711,30 @@ def test_protocol_ports_and_scenario_signatures():
         DataLifecyclePort: {},
         BudgetPort: {},
     }
+    keyword_only_parameters = {("JobQueuePort", "enqueue"): {"connection"}}
+    variadic_parameters = {
+        ("ModelProviderPort", "acomplete"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "astream"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "aembed"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+        ("ModelProviderPort", "arerank"): {
+            "args": inspect.Parameter.VAR_POSITIONAL,
+            "kwargs": inspect.Parameter.VAR_KEYWORD,
+        },
+    }
+    parameter_defaults = {
+        ("PolicyEnginePort", "authorize"): {"attrs": None},
+        ("KnowledgeIndexPort", "search"): {"index_versions": None, "top_k": 10},
+        ("JobQueuePort", "enqueue"): {"connection": None},
+    }
 
     for module_name, protocols in expected.items():
         module = importlib.import_module(f"nexa.contracts.ports.{module_name}")
@@ -726,7 +755,24 @@ def test_protocol_ports_and_scenario_signatures():
             } == set(methods)
             for method_name, parameters in methods.items():
                 method = getattr(protocol, method_name)
-                assert list(inspect.signature(method).parameters) == parameters
+                signature = inspect.signature(method)
+                assert list(signature.parameters) == parameters
+                expected_keyword_only = keyword_only_parameters.get(
+                    (class_name, method_name), set()
+                )
+                expected_defaults = parameter_defaults.get((class_name, method_name), {})
+                for parameter_name, parameter in signature.parameters.items():
+                    expected_kind = variadic_parameters.get((class_name, method_name), {}).get(
+                        parameter_name,
+                        inspect.Parameter.KEYWORD_ONLY
+                        if parameter_name in expected_keyword_only
+                        else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                    assert parameter.kind is expected_kind
+                    expected_default = expected_defaults.get(
+                        parameter_name, inspect.Parameter.empty
+                    )
+                    assert parameter.default == expected_default
                 assert get_type_hints(method) == protocol_annotations[protocol][method_name]
                 assert inspect.iscoroutinefunction(method) is True
     assert getattr(Scenario, "_is_protocol", False)
@@ -770,14 +816,21 @@ def _unexpected_contract_imports(source: str, path: Path, src_root: Path) -> lis
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
+            base_module = None
             if node.level:
                 relative_name = "." * node.level + (node.module or "")
                 try:
-                    modules = [resolve_name(relative_name, package)]
+                    base_module = resolve_name(relative_name, package)
                 except ImportError:
-                    modules = [f"<invalid-relative-import:{relative_name}>"]
+                    modules = [f"<invalid-relative-import:{relative_name}>"] * len(node.names)
+                    base_module = None
             else:
-                modules = [node.module] if node.module else []
+                base_module = node.module
+            if base_module is not None:
+                modules = [
+                    base_module if alias.name == "*" else f"{base_module}.{alias.name}"
+                    for alias in node.names
+                ]
         else:
             continue
 
@@ -796,14 +849,20 @@ def test_contract_import_check_rejects_other_nexa_layers():
     path = src_root / "nexa" / "contracts" / "ports" / "sample.py"
 
     assert _unexpected_contract_imports("from ...l3_scenarios import x", path, src_root) == [
-        "nexa.l3_scenarios"
+        "nexa.l3_scenarios.x"
     ]
     assert _unexpected_contract_imports("from nexa.l3_scenarios import x", path, src_root) == [
-        "nexa.l3_scenarios"
+        "nexa.l3_scenarios.x"
     ]
     assert _unexpected_contract_imports("from ....outside import x", path, src_root) == [
         "<invalid-relative-import:....outside>"
     ]
+
+    assert _unexpected_contract_imports("from nexa import contracts", path, src_root) == []
+    assert _unexpected_contract_imports(
+        "from nexa import contracts, l3_scenarios", path, src_root
+    ) == ["nexa.l3_scenarios"]
+    assert _unexpected_contract_imports("from ... import contracts", path, src_root) == []
 
 
 def test_contracts_only_import_stdlib_or_contracts_modules():
