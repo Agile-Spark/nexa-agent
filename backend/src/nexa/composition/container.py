@@ -60,6 +60,14 @@ class AppContainer:
     policy_engine: PolicyEnginePort | None = None
     audit_log: AuditLogPort | None = None
     governance: X1GovernanceFacade | None = None
+    run_store: Any | None = None
+    event_stream: Any | None = None
+    job_queue: Any | None = None
+    session_service: Any | None = None
+    run_service: Any | None = None
+    event_relay: Any | None = None
+    lease_sweeper: Any | None = None
+    worker_runtime: Any | None = None
 
     def for_scenario(self) -> ScenarioDependencies:
         return ScenarioDependencies(

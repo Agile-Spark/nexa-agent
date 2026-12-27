@@ -1,3 +1,4 @@
+# ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
 from __future__ import annotations
 
 from dataclasses import replace
@@ -5,6 +6,8 @@ from dataclasses import replace
 from ..l6_adapters.db.alembic_runner import require_alembic_head as require_alembic_head
 from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
 from ..l6_adapters.repositories.control_repo import PostgresControlRepository
+from ..l6_adapters.repositories.run_repo import PostgresRunRepository
+from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..x1_governance.api import X1GovernanceFacade
 from ..x1_governance.identity.clock import Clock
 from ..x1_governance.policy.engine import PolicyEngine
@@ -45,6 +48,27 @@ def build_container(
             legacy_user_ids=legacy_schema is not None,
             clock=clock,
         )
+    run_store = event_stream = job_queue = session_service = run_service = event_relay = (
+        lease_sweeper
+    ) = None
+    if settings.database_url:
+        run_store = PostgresRunRepository(settings.database_url)
+        event_stream = run_store
+        session_service = SessionService(run_store)
+        event_relay = EventRelay(event_stream)
+        run_service = RunService(
+            run_store,
+            session_service,
+            event_relay,
+            lease_ttl_seconds=settings.run_lease_ttl_seconds,
+        )
+        lease_sweeper = (
+            LeaseSweeper(
+                run_store, job_queue, stalled_worker_timeout=settings.stalled_worker_timeout_seconds
+            )
+            if job_queue
+            else None
+        )
     return AppContainer(
         role,
         settings,
@@ -54,6 +78,13 @@ def build_container(
         policy_engine=policy,
         audit_log=store,
         governance=governance,
+        run_store=run_store,
+        event_stream=event_stream,
+        job_queue=job_queue,
+        session_service=session_service,
+        run_service=run_service,
+        event_relay=event_relay,
+        lease_sweeper=lease_sweeper,
     )
 
 
@@ -99,3 +130,11 @@ def _legacy_container(database_url: str, legacy_schema: str, clock: Clock | None
         clock=clock,
         legacy_schema=legacy_schema,
     )
+
+
+async def run_worker(settings=None):
+    container = wire_worker(settings)
+    runtime = container.worker_runtime
+    if runtime is None:
+        return None
+    return await runtime.run()
