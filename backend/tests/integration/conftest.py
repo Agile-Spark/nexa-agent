@@ -72,8 +72,11 @@ def temp_database_url() -> Iterator[str]:
     with psycopg.connect(source, autocommit=True) as maintenance:
         maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
-            with psycopg.connect(target, autocommit=True) as conn:
-                conn.execute("CREATE EXTENSION vector")
+            try:
+                with psycopg.connect(target, autocommit=True) as conn:
+                    conn.execute("CREATE EXTENSION vector")
+            except psycopg.errors.InsufficientPrivilege:
+                pytest.skip("测试账号无权在临时数据库安装 vector 扩展")
             yield target
         finally:
             maintenance.execute(
@@ -122,14 +125,12 @@ def vector_store(database_url: str, temp_schema: str) -> Iterator[PGVectorStore]
 
 
 @pytest.fixture
-def kb_settings(migrated_temp_db: str, tmp_path: Path) -> Settings:
+def unmigrated_kb_settings(temp_database_url: str, tmp_path: Path) -> Settings:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     temp_schema = f"ingest_test_{uuid.uuid4().hex[:12]}"
-    with connect(migrated_temp_db) as conn:
-        migrate(conn, temp_schema)
     return Settings(
-        database_url=migrated_temp_db,
+        database_url=temp_database_url,
         data_dir=data_dir,
         model_cache=tmp_path,
         schema=temp_schema,
@@ -142,6 +143,15 @@ def kb_settings(migrated_temp_db: str, tmp_path: Path) -> Settings:
         cookie_secure=False,
         cookie_name="nexa_session",
     )
+
+
+@pytest.fixture
+def kb_settings(unmigrated_kb_settings: Settings) -> Settings:
+    settings = unmigrated_kb_settings
+    upgrade_db(settings.database_url)
+    with connect(settings.database_url) as conn:
+        migrate(conn, settings.schema)
+    return settings
 
 
 class InlineWorker:

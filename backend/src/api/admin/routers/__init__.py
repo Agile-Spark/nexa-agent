@@ -5,11 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.routing import APIRoute
 
-from api.admin.deps import require_admin, require_login
+from api.admin.deps import require_admin, require_chat
 from api.admin.routers import auth, chat, documents, knowledge_base, search, users
 
 anon_router = APIRouter()
-login_router = APIRouter(dependencies=[Depends(require_login)])
+login_router = APIRouter(dependencies=[Depends(require_chat)])
 admin_router = APIRouter(dependencies=[Depends(require_admin)])
 
 anon_router.include_router(auth.router)
@@ -18,6 +18,7 @@ admin_router.include_router(knowledge_base.router)
 admin_router.include_router(documents.router)
 admin_router.include_router(search.router)
 admin_router.include_router(users.router)
+admin_router.include_router(chat.admin_router)
 
 # 方法 + 路径模板 -> 策略。未列出的业务路由拒绝注册。
 ROUTE_POLICIES: dict[tuple[str, str], str] = {

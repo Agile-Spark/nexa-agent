@@ -33,6 +33,7 @@ from rag_agent.observability.traces import TraceStore
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
+admin_router = APIRouter(tags=["chat"])
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
 SessionIdPath = Annotated[str, Path(pattern=SESSION_ID_PATTERN)]
@@ -410,10 +411,8 @@ def session_usage(session_id: SessionIdPath, request: Request) -> dict[str, Any]
     return _traces(request).session_usage(session_id, str(_owner(request)))
 
 
-@router.get("/chat/usage/stats")
+@admin_router.get("/chat/usage/stats")
 def usage_stats(request: Request, days: Annotated[int, Query(ge=1, le=90)] = 30) -> dict[str, Any]:
-    if not request.state.principal.is_admin:
-        raise HTTPException(status_code=403, detail="没有权限查看全局用量。")
     return _traces(request).usage_stats(days)
 
 
@@ -449,13 +448,11 @@ async def delete_session(session_id: SessionIdPath, request: Request) -> Respons
     return Response(status_code=204)
 
 
-@router.get("/chat/traces/{trace_id}")
+@admin_router.get("/chat/traces/{trace_id}")
 def get_trace(
     trace_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")], request: Request
 ) -> dict[str, Any]:
     principal = request.state.principal
-    if not principal.is_admin:
-        raise HTTPException(status_code=403, detail="没有权限查看调试轨迹。")
     trace = _traces(request).get_owned(trace_id, principal.user_id_text)
     if trace is None:
         raise HTTPException(status_code=404, detail="轨迹不存在。")

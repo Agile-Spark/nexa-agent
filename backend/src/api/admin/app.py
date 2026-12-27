@@ -28,9 +28,10 @@ from api.admin.deps import (
     default_rewrite_chat,
 )
 from api.admin.routers import assert_routes_classified, include_business_routers
-from api.admin.security import LoginLimiter
+from api.admin.security import LoginLimiter, auth_service, should_touch
 from api.admin.workers import spawn_ingestion_worker
-from nexa.composition.wiring import build_legacy_governance
+from nexa.composition.wiring import prepare_legacy_governance, require_alembic_head
+from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.chat_sessions import ChatSessionService, LeaseKeeper
 from rag_agent.agent.checkpoints import aopen_checkpointer
 from rag_agent.agent.deps import AgentDeps, RerankClient
@@ -64,6 +65,18 @@ class _NoStoreProtected:
         async def send_no_store(message: Message) -> None:
             nonlocal response_started
             if message["type"] == "http.response.start":
+                request = Request(scope)
+                if (
+                    200 <= message["status"] < 300
+                    and getattr(request.state, "authenticated_business_request", False)
+                    and should_touch(request)
+                ):
+                    try:
+                        await auth_service(request).touch_session(
+                            request.state.security_context, request.state.principal.token_digest
+                        )
+                    except ControlStoreUnavailableError:
+                        logger.exception("会话续期失败")
                 MutableHeaders(scope=message)["Cache-Control"] = "no-store"
                 response_started = True
             await send(message)
@@ -134,6 +147,7 @@ def create_app(
             _disable_docs(app)
         conn = connect(loaded.database_url)
         try:
+            require_alembic_head(conn)
             migrate(conn, loaded.schema)
             store = DocumentStore(
                 conn, loaded.schema, model_name=REAL_MODEL_NAME, dim=EMBEDDING_DIM
@@ -141,7 +155,7 @@ def create_app(
             jobs.recover_stale(store)
         finally:
             conn.close()
-        app.state.governance = build_legacy_governance(
+        app.state.governance = await prepare_legacy_governance(
             loaded.database_url, loaded.schema, clock=app.state.clock
         )
         async with AsyncExitStack() as resources:

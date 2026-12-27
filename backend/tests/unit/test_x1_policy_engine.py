@@ -161,3 +161,76 @@ async def test_unknown_account_uses_dummy_hash_and_audits(monkeypatch: pytest.Mo
     assert event["tenant_id"] == "tenant" and event["request_id"] == "req-2"
     assert event["result"] == "denied"
     assert "my-pass-123" not in repr(event)
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "allowed"),
+    [
+        (True, 1, False),
+        (False, 0.0, False),
+        (1, True, False),
+        (0, False, False),
+        (1, 1.0, True),
+        (True, True, True),
+        ({"flags": [False]}, {"flags": [0]}, False),
+        ({"flags": [False]}, {"flags": [False]}, True),
+    ],
+)
+async def test_policy_equals_uses_json_types(expected, actual, allowed: bool) -> None:
+    clock = FrozenClock()
+    now = clock.now()
+    ctx = SecurityContext(
+        "tenant",
+        "user",
+        "user",
+        frozenset({"employee"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now + timedelta(minutes=1),
+    )
+    store = Mock(spec=ControlStorePort)
+    rules = {
+        "rules": [
+            {
+                "effect": "allow",
+                "roles": ["employee"],
+                "actions": ["read"],
+                "resources": ["*"],
+                "conditions": {"equals": {"value": expected}},
+            }
+        ]
+    }
+    store.get_active_policy.return_value = PolicyRecord("tenant", "v1", rules, True, now, now)
+    assert (
+        await PolicyEngine(store, clock=clock).authorize(ctx, "read", "resource", {"value": actual})
+        is allowed
+    )
+
+
+async def test_policy_rechecks_expiry_after_reading_policy() -> None:
+    clock = FrozenClock()
+    now = clock.now()
+    ctx = SecurityContext(
+        "tenant",
+        "user",
+        "user",
+        frozenset(),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now + timedelta(seconds=1),
+    )
+    store = Mock(spec=ControlStorePort)
+
+    async def read_policy(tenant_id: str) -> PolicyRecord:
+        clock.advance(timedelta(seconds=1))
+        return PolicyRecord(tenant_id, "v1", {"default_effect": "allow"}, True, now, now)
+
+    store.get_active_policy.side_effect = read_policy
+    engine = PolicyEngine(store, clock=clock)
+    assert not await engine.authorize(ctx, "read", "resource")
+    assert not await engine.authorize(ctx, "read", "resource")
+    store.get_active_policy.assert_awaited_once_with("tenant")

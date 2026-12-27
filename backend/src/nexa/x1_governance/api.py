@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import replace
@@ -19,6 +20,7 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
 from nexa.contracts.security import (
+    LEGACY_USER_ID_PATTERN,
     AuthSessionRecord,
     IssuedAuthSession,
     PrincipalKind,
@@ -73,6 +75,7 @@ class X1GovernanceFacade:
         audit_log: AuditLogPort,
         *,
         default_tenant_id: str = "default",
+        legacy_user_ids: bool = False,
         clock: Clock | None = None,
     ) -> None:
         self._store = store
@@ -80,6 +83,13 @@ class X1GovernanceFacade:
         self._audit = AuditService(audit_log)
         self._clock = clock or SystemClock()
         self.default_tenant_id = default_tenant_id
+        self._legacy_user_ids = legacy_user_ids
+
+    def _supports_user(self, principal: PrincipalRecord) -> bool:
+        return principal.principal_kind is PrincipalKind.USER and (
+            not self._legacy_user_ids
+            or re.fullmatch(LEGACY_USER_ID_PATTERN, principal.principal_id) is not None
+        )
 
     async def authenticate(
         self, tenant_id: str, username: str, password: str, *, request_id: str | None = None
@@ -106,7 +116,7 @@ class X1GovernanceFacade:
                     or tenant["status"] != "active"
                     or fresh is None
                     or fresh.status != "active"
-                    or fresh.principal_kind is not PrincipalKind.USER
+                    or not self._supports_user(fresh)
                     or fresh.password_hash != principal.password_hash
                 ):
                     return None
@@ -176,6 +186,7 @@ class X1GovernanceFacade:
             or session.revoked_at is not None
             or session.principal is None
             or session.principal.status != "active"
+            or (self._legacy_user_ids and not self._supports_user(session.principal))
         ):
             raise AuthenticationError("未登录或登录已失效。")
         absolute_end = min(session.expires_at, session.created_at + ABSOLUTE_TIMEOUT)
@@ -331,19 +342,11 @@ class X1GovernanceFacade:
         async def patch(store: ControlStorePort) -> PrincipalRecord | None:
             await self._require_admin(store, ctx)
             target = await store.get_principal(ctx.tenant_id, principal_id)
-            if target is None or target.principal_kind is not PrincipalKind.USER:
+            if target is None or not self._supports_user(target):
                 raise ResourceNotFoundError("账号不存在。")
             status = target.status if enabled is None else ("active" if enabled else "disabled")
             was_admin = "admin" in target.roles
             is_admin = was_admin if role is None else role == "admin"
-            if (
-                was_admin
-                and target.status == "active"
-                and (not is_admin or status != "active")
-                and await store.count_active_admins(ctx.tenant_id) <= 1
-            ):
-                await self.audit(ctx, "patch_user", principal_id, "last_admin")
-                return None
             now = self._clock.now()
             roles = scopes = None
             if role is not None:
@@ -353,6 +356,30 @@ class X1GovernanceFacade:
                     *(DEFAULT_ROLE_SCOPES.get(old_role, ()) for old_role in target.roles)
                 )
                 scopes = (target.scopes - legacy_scopes) | DEFAULT_ROLE_SCOPES[role]
+            proposed = replace(
+                target,
+                status=status,
+                roles=target.roles if roles is None else roles,
+                scopes=target.scopes if scopes is None else scopes,
+            )
+
+            async def can_manage(user: PrincipalRecord) -> bool:
+                if user.status != "active":
+                    return False
+                return await self.authorize(
+                    _context(user, now, now + IDLE_TIMEOUT, ctx.request_id),
+                    "admin:access",
+                    "api:admin",
+                )
+
+            if not await can_manage(proposed):
+                for user in await store.list_active_users(ctx.tenant_id):
+                    if user.principal_id != principal_id and await can_manage(user):
+                        break
+                else:
+                    await self.audit(ctx, "patch_user", principal_id, "last_admin")
+                    return None
+
             updated = await store.update_principal(
                 ctx.tenant_id,
                 principal_id,
@@ -384,7 +411,7 @@ class X1GovernanceFacade:
         async def reset(store: ControlStorePort) -> None:
             await self._require_admin(store, ctx)
             target = await store.get_principal(ctx.tenant_id, principal_id)
-            if target is None or target.principal_kind is not PrincipalKind.USER:
+            if target is None or not self._supports_user(target):
                 raise ResourceNotFoundError("账号不存在。")
             now = self._clock.now()
             if (

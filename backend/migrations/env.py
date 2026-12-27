@@ -34,21 +34,24 @@ def run_migrations() -> None:
                 execution_options={"no_parameters": True},
             )
             version_schema = config.get_main_option("version_table_schema")
-            connection.exec_driver_sql("SELECT pg_advisory_lock(562949953421385)")
-            if not connection.exec_driver_sql(
-                "SELECT 1 FROM pg_namespace WHERE nspname = %(schema)s",
-                {"schema": version_schema},
-            ).scalar():
-                connection.exec_driver_sql(
-                    f"CREATE SCHEMA {quote(version_schema)}",
-                    execution_options={"no_parameters": True},
-                )
             connection.commit()
             context.configure(
                 connection=connection,
                 version_table_schema=version_schema,
                 transaction_per_migration=True,
             )
+            # Alembic marks read-only commands such as current as dont_mutate.
+            if not context.get_context().opts.get("dont_mutate"):
+                connection.exec_driver_sql("SELECT pg_advisory_lock(562949953421385)")
+                if not connection.exec_driver_sql(
+                    "SELECT 1 FROM pg_namespace WHERE nspname = %(schema)s",
+                    {"schema": version_schema},
+                ).scalar():
+                    connection.exec_driver_sql(
+                        f"CREATE SCHEMA {quote(version_schema)}",
+                        execution_options={"no_parameters": True},
+                    )
+                connection.commit()
             with context.begin_transaction():
                 context.run_migrations()
     finally:

@@ -37,6 +37,27 @@ def upgrade() -> None:
                 execution_options={"no_parameters": True},
             )
 
+        for privilege, expected in (
+            ("UPDATE", False),
+            ("DELETE", False),
+            ("TRUNCATE", False),
+            ("SELECT", True),
+            ("INSERT", True),
+        ):
+            granted = (
+                op.get_bind()
+                .exec_driver_sql(
+                    "SELECT has_table_privilege(%(role)s, 'control.audit_logs', %(privilege)s)",
+                    {"role": role, "privilege": privilege},
+                )
+                .scalar_one()
+            )
+            if granted != expected:
+                raise RuntimeError(
+                    f"NEXA_DB_APP_ROLE {role!r}: expected {privilege} on control.audit_logs "
+                    f"to be {expected}, got {granted}. Check ownership and inherited grants."
+                )
+
 
 def downgrade() -> None:
     raise NotImplementedError("Restoring an earlier schema requires a database backup.")

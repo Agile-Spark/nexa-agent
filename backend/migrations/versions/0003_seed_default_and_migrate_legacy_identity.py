@@ -98,14 +98,16 @@ def upgrade() -> None:
     if conn.exec_driver_sql("SELECT to_regclass(%(name)s)", {"name": sessions}).scalar():
         conn.exec_driver_sql(
             f"""
-            INSERT INTO control.auth_sessions (
+            INSERT INTO control.auth_sessions AS current (
                 tenant_id, token_digest, principal_id, csrf_token,
                 created_at, last_seen_at, expires_at, revoked_at
             )
             SELECT 'default', token_digest, user_id::text, csrf_token,
                    created_at, last_seen_at, expires_at, revoked_at
             FROM {sessions.replace("%", "%%")}
-            ON CONFLICT (tenant_id, token_digest) DO NOTHING
+            ON CONFLICT (tenant_id, token_digest) DO UPDATE SET revoked_at = excluded.revoked_at
+            WHERE current.principal_id = excluded.principal_id
+              AND current.revoked_at IS NULL AND excluded.revoked_at IS NOT NULL
             """
         )
 

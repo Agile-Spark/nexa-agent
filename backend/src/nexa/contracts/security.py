@@ -6,6 +6,9 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+# Canonical UUID text round-trips through the legacy API's UUID path parameters.
+LEGACY_USER_ID_PATTERN = r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+
 
 class PrincipalKind(StrEnum):
     USER = "user"

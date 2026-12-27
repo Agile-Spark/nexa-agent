@@ -175,16 +175,23 @@ def verify_db_baseline(database_url: str) -> None:
             """
         ).fetchone():
             issues.append("missing unique active policy per tenant")
-        if not conn.execute(
+        audit_trigger = conn.execute(
             """
-            SELECT 1 FROM pg_trigger
+            SELECT p.prosrc FROM pg_trigger
+            JOIN pg_proc p ON p.oid = tgfoid
+            JOIN pg_language l ON l.oid = p.prolang AND l.lanname = 'plpgsql'
             WHERE tgrelid = to_regclass('control.audit_logs')
               AND tgfoid = to_regprocedure('control.prevent_audit_log_mutation()')
               AND tgname = 'audit_logs_append_only' AND tgenabled IN ('O', 'A')
               AND tgtype = 27 AND tgqual IS NULL
             """
-        ).fetchone():
+        ).fetchone()
+        if audit_trigger is None:
             issues.append("missing enabled BEFORE UPDATE OR DELETE audit trigger")
+        elif " ".join(audit_trigger[0].split()) != (
+            "BEGIN RAISE EXCEPTION 'control.audit_logs is append-only'; END;"
+        ):
+            issues.append("unexpected audit trigger function body")
         if (
             "control.tenants" in tables
             and not conn.execute(

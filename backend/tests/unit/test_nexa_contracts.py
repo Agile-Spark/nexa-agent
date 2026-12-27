@@ -496,7 +496,7 @@ def test_protocol_ports_and_scenario_signatures():
             "ControlStorePort": {
                 "get_tenant": ["self", "tenant_id"],
                 "count_principals": ["self", "tenant_id"],
-                "count_active_admins": ["self", "tenant_id"],
+                "list_active_users": ["self", "tenant_id"],
                 "get_principal": ["self", "tenant_id", "principal_id"],
                 "get_principal_by_username_key": ["self", "tenant_id", "username_key"],
                 "list_principals": ["self", "tenant_id", "limit", "offset"],
@@ -610,7 +610,7 @@ def test_protocol_ports_and_scenario_signatures():
         ControlStorePort: {
             "get_tenant": {"tenant_id": str, "return": Mapping[str, Any] | None},
             "count_principals": {"tenant_id": str, "return": int},
-            "count_active_admins": {"tenant_id": str, "return": int},
+            "list_active_users": {"tenant_id": str, "return": tuple[PrincipalRecord, ...]},
             "get_principal": {
                 "tenant_id": str,
                 "principal_id": str,

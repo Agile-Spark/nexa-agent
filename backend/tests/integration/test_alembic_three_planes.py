@@ -206,3 +206,49 @@ def test_audit_role_and_owner_cannot_mutate(
             conn.execute("RESET ROLE")
             conn.execute(sql.SQL("DROP OWNED BY {}").format(role_name))
             conn.execute(sql.SQL("DROP ROLE {}").format(role_name))
+
+
+def test_alembic_current_leaves_empty_database_untouched(temp_database_url: str) -> None:
+    assert _alembic(temp_database_url, "current").strip() == ""
+    with psycopg.connect(temp_database_url) as conn:
+        assert conn.execute("SELECT to_regnamespace('control')").fetchone() == (None,)
+
+
+def test_baseline_rejects_replaced_audit_trigger_function(migrated_temp_db: str) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        conn.execute("""
+            CREATE OR REPLACE FUNCTION control.prevent_audit_log_mutation() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$
+            """)
+        assert conn.execute("""
+            SELECT tgenabled FROM pg_trigger
+            WHERE tgrelid = 'control.audit_logs'::regclass AND tgname = 'audit_logs_append_only'
+            """).fetchone() == ("O",)
+        with pytest.raises(RuntimeError, match="unexpected audit trigger function body"):
+            verify_db_baseline(migrated_temp_db)
+
+
+def test_upgrade_rejects_inherited_audit_mutation_grants(
+    temp_database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suffix = uuid4().hex
+    parent = sql.Identifier(f"nexa_parent_{suffix}")
+    child = f"nexa_child_{suffix}"
+    child_ident = sql.Identifier(child)
+    with psycopg.connect(temp_database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {}").format(parent))
+        try:
+            conn.execute(sql.SQL("CREATE ROLE {} INHERIT IN ROLE {}").format(child_ident, parent))
+            conn.execute(
+                sql.SQL("ALTER DEFAULT PRIVILEGES GRANT UPDATE, DELETE ON TABLES TO {}").format(
+                    parent
+                )
+            )
+            monkeypatch.setenv("NEXA_DB_APP_ROLE", child)
+            with pytest.raises(RuntimeError, match="expected UPDATE on control.audit_logs"):
+                upgrade_db(temp_database_url)
+            assert conn.execute("SELECT to_regclass('control.audit_logs')").fetchone() == (None,)
+        finally:
+            conn.execute(sql.SQL("DROP OWNED BY {}").format(parent))
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(child_ident))
+            conn.execute(sql.SQL("DROP ROLE {}").format(parent))

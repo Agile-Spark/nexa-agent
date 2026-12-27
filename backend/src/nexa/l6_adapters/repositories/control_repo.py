@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -14,6 +15,7 @@ from psycopg.types.json import Jsonb
 from nexa.contracts.errors import AccountConflictError, ControlStoreUnavailableError
 from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.security import (
+    LEGACY_USER_ID_PATTERN,
     AuthSessionRecord,
     PolicyRecord,
     PrincipalKind,
@@ -83,16 +85,19 @@ class PostgresControlRepository:
         )
         return row["total"]
 
-    async def count_active_admins(self, tenant_id: str) -> int:
-        row = await self._one(
-            """
-            SELECT count(*) AS total FROM control.principals
-            WHERE tenant_id = %s AND principal_kind = 'user' AND status = 'active'
-              AND 'admin' = ANY(roles)
-            """,
-            (tenant_id,),
-        )
-        return row["total"]
+    async def list_active_users(self, tenant_id: str) -> tuple[PrincipalRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.principals
+                    WHERE tenant_id = %s AND principal_kind = 'user' AND status = 'active'
+                      AND (NOT %s OR principal_id ~ %s)
+                    """,
+                    (tenant_id, self._legacy_schema is not None, LEGACY_USER_ID_PATTERN),
+                )
+            ).fetchall()
+        return tuple(_principal(row) for row in rows)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
         row = await self._one(
@@ -118,15 +123,25 @@ class PostgresControlRepository:
             rows = await (
                 await conn.execute(
                     """
-                SELECT counts.total, page.*
-                FROM (SELECT count(*) AS total FROM control.principals WHERE tenant_id = %s) counts
-                LEFT JOIN LATERAL (
+                WITH candidates AS (
                     SELECT * FROM control.principals WHERE tenant_id = %s
+                      AND (NOT %s OR (principal_kind = 'user' AND principal_id ~ %s))
+                )
+                SELECT counts.total, page.*
+                FROM (SELECT count(*) AS total FROM candidates) counts
+                LEFT JOIN LATERAL (
+                    SELECT * FROM candidates
                     ORDER BY created_at, username_key LIMIT %s OFFSET %s
                 ) page ON TRUE
                 ORDER BY page.created_at, page.username_key
                 """,
-                    (tenant_id, tenant_id, limit, offset),
+                    (
+                        tenant_id,
+                        self._legacy_schema is not None,
+                        LEGACY_USER_ID_PATTERN,
+                        limit,
+                        offset,
+                    ),
                 )
             ).fetchall()
         total = rows[0]["total"]
@@ -137,6 +152,41 @@ class PostgresControlRepository:
                 principals.append(_principal(row))
         return tuple(principals), total
 
+    async def prepare_legacy_identity(self, schema: str) -> None:
+        """Reconcile cutover after the legacy API is stopped and old tables exist."""
+
+        async def reconcile(_store: ControlStorePort) -> None:
+            async with self._connection() as conn:
+                await conn.execute(
+                    sql.SQL("""
+                        UPDATE control.auth_sessions AS current
+                        SET revoked_at = legacy.revoked_at
+                        FROM {} AS legacy
+                        WHERE current.tenant_id = %s
+                          AND current.token_digest = legacy.token_digest
+                          AND current.principal_id = legacy.user_id::text
+                          AND current.revoked_at IS NULL AND legacy.revoked_at IS NOT NULL
+                        """).format(sql.Identifier(schema, "auth_sessions")),
+                    (self._default_tenant_id,),
+                )
+                await conn.execute(
+                    sql.SQL("""
+                        INSERT INTO {} (
+                            id, username, username_key, password_hash, role, enabled,
+                            created_at, updated_at
+                        )
+                        SELECT principal_id::uuid, username, username_key, password_hash,
+                               CASE WHEN 'admin' = ANY(roles) THEN 'admin' ELSE 'employee' END,
+                               status = 'active', created_at, updated_at
+                        FROM control.principals
+                        WHERE tenant_id = %s AND principal_kind = 'user' AND principal_id ~ %s
+                        ON CONFLICT (id) DO NOTHING
+                        """).format(sql.Identifier(schema, "users")),
+                    (self._default_tenant_id, LEGACY_USER_ID_PATTERN),
+                )
+
+        await self.run_in_account_lock(self._default_tenant_id, reconcile)
+
     async def _mirror(
         self, conn: psycopg.AsyncConnection[DictRow], record: PrincipalRecord
     ) -> None:
@@ -144,6 +194,7 @@ class PostgresControlRepository:
             self._legacy_schema is None
             or record.tenant_id != self._default_tenant_id
             or record.principal_kind is not PrincipalKind.USER
+            or not re.fullmatch(LEGACY_USER_ID_PATTERN, record.principal_id)
         ):
             return
         users = sql.Identifier(self._legacy_schema, "users")

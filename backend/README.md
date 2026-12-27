@@ -96,11 +96,14 @@ Orca worktree 没有 `data/`、`models/`，必须把 `RAG_DATA_DIR`、`RAG_MODEL
 
 ```bash
 uv sync --extra local
+uv run alembic upgrade head
 uv run uvicorn api.admin.app:app --port 8000
 # curl --noproxy '*' -s http://127.0.0.1:8000/health
 # 首次初始化首位管理员（交互式，密码隐藏输入；用户表非空则拒绝）：
 # uv run python -m rag_agent.identity
 ```
+
+升级存量部署时，先停止写入旧账号和会话的 API 实例，再用目标数据库的 `DATABASE_URL` 执行 Alembic 升级。新 API 启动时要求控制面位于 Alembic head，并在开放流量前补齐旧聊天会话需要的用户镜像、同步旧库中已撤销的存量会话。切换期间保持旧 API 停止。
 
 启动时自动执行库内迁移（`ingest_bge_m3_1024.documents` / `chunks` / `schema_migrations`），可重复启动；若该 schema 里是旧版结构会报错并要求先清理。启动时还会把上次 worker 异常中断遗留的 `queued` / `processing` 文档置为 `failed`。
 

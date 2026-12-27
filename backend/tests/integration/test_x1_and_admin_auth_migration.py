@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from uuid import UUID
 
@@ -16,6 +16,7 @@ from tests.integration.conftest import (
     InlineWorker,
     ensure_admin,
 )
+from tests.support.fake_agent import FakeChat
 from tests.support.fake_embedder import FakeEmbedder
 
 from api.admin.app import create_app
@@ -35,8 +36,9 @@ pytestmark = pytest.mark.integration
 
 
 async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
-    temp_database_url: str,
+    unmigrated_kb_settings: Settings,
 ) -> None:
+    temp_database_url = unmigrated_kb_settings.database_url
     schema = "ingest_bge_m3_1024"
     clock = FrozenClock()
     now = clock.now()
@@ -136,6 +138,21 @@ async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
 
     x1 = build_legacy_governance(temp_database_url, schema, clock=clock)
     assert (await x1.issue_context(token)).principal_id == str(admin_id)
+
+    # A final legacy logout can land after the revision has finished.
+    with connect(temp_database_url) as conn:
+        IdentityStore(conn, schema).revoke_auth_session(digest, now + timedelta(seconds=2))
+    upgrade_db(temp_database_url)
+    app = create_app(replace(unmigrated_kb_settings, schema=schema))
+    app.state.clock = clock
+    with TestClient(app) as inner:
+        assert inner.get("/health").status_code == 200
+        inner.cookies.set(unmigrated_kb_settings.cookie_name, token)
+        assert inner.get("/auth/me").status_code == 401
+    with psycopg.connect(temp_database_url) as conn:
+        assert conn.execute(
+            "SELECT revoked_at FROM control.auth_sessions WHERE token_digest = %s", (digest,)
+        ).fetchone() == (now + timedelta(seconds=2),)
 
 
 async def test_x1_concurrent_bootstrap_context_and_append(migrated_temp_db: str) -> None:
@@ -292,3 +309,179 @@ def test_admin_routes_use_x1_policy_and_control_store(
             ("reset_password", "ok"),
             ("logout", "ok"),
         }
+
+
+def test_startup_requires_alembic_and_backfills_bootstrapped_chat_owner(
+    unmigrated_kb_settings: Settings,
+) -> None:
+    settings = unmigrated_kb_settings
+    temp_database_url = settings.database_url
+    app = create_app(
+        settings,
+        embedder_factory=lambda _: FakeEmbedder(),
+        chat_factory=lambda _: FakeChat(intent="chitchat"),
+    )
+    with pytest.raises(RuntimeError, match="alembic upgrade head"), TestClient(app):
+        pytest.fail("API started without the control schema")
+    upgrade_db(temp_database_url)
+    ensure_admin(settings)
+    with psycopg.connect(temp_database_url) as conn:
+        assert conn.execute("SELECT to_regclass(%s)", (f"{settings.schema}.users",)).fetchone() == (
+            None,
+        )
+
+    with TestClient(app) as inner:
+        browser = BrowserClient(inner)
+        signed_in = browser.login(ADMIN_USER, ADMIN_PASSWORD)
+        assert signed_in.status_code == 200
+        reply = browser.post("/chat", json={"question": "你好"})
+        assert reply.status_code == 200
+        assert "event: done" in reply.text
+        assert len(browser.get("/chat/sessions").json()["sessions"]) == 1
+    with psycopg.connect(temp_database_url) as conn:
+        assert conn.execute(
+            sql.SQL("SELECT owner_id::text FROM {}").format(
+                sql.Identifier(settings.schema, "chat_sessions")
+            )
+        ).fetchone() == (signed_in.json()["id"],)
+
+
+def test_chat_routes_enforce_tenant_policy(client: BrowserClient, kb_settings: Settings) -> None:
+    trace = "0" * 32
+    with psycopg.connect(kb_settings.database_url, autocommit=True) as conn:
+        (rules,) = conn.execute("SELECT rules_jsonb FROM control.policies").fetchone()
+
+        def set_rules(value):
+            conn.execute("UPDATE control.policies SET rules_jsonb = %s", (Jsonb(value),))
+
+        assert client.get("/chat/usage/stats").status_code == 200
+        assert client.get(f"/chat/traces/{trace}").status_code == 404
+        set_rules({"default_effect": "deny"})
+        assert client.get("/chat/sessions").status_code == 403
+        assert client.post("/chat", json={"question": "你好"}).status_code == 403
+        assert client.get("/chat/usage/stats").status_code == 403
+        assert client.get(f"/chat/traces/{trace}").status_code == 403
+
+        rules["rules"].append(
+            {
+                "effect": "deny",
+                "roles": ["admin"],
+                "actions": ["chat:read", "chat:write"],
+                "resources": ["api:chat"],
+            }
+        )
+        set_rules(rules)
+        assert client.get("/api/chat/sessions").status_code == 403
+        assert client.delete("/api/chat/sessions/session1").status_code == 403
+        assert client.get("/api/chat/usage/stats").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "headers", "at_31_minutes"),
+    [
+        ("/chat/sessions?limit=0", 422, {}, 401),
+        ("/users?page_size=0", 422, {}, 401),
+        ("/chat/sessions/missing1/messages", 404, {}, 401),
+        ("/chat/sessions", 200, {"X-Nexa-Poll": "1"}, 401),
+        ("/chat/sessions", 200, {}, 200),
+    ],
+)
+def test_idle_renewal_follows_response(
+    kb_settings: Settings, path: str, status: int, headers: dict[str, str], at_31_minutes: int
+) -> None:
+    ensure_admin(kb_settings)
+    app = create_app(kb_settings)
+    clock = FrozenClock()
+    app.state.clock = clock
+    initial = clock.now()
+    with TestClient(app) as inner, psycopg.connect(kb_settings.database_url) as conn:
+        browser = BrowserClient(inner)
+        assert browser.login(ADMIN_USER, ADMIN_PASSWORD).status_code == 200
+        clock.advance(timedelta(minutes=29))
+        assert browser.get(path, headers=headers).status_code == status
+        expected_last_seen = clock.now() if at_31_minutes == 200 else initial
+        assert conn.execute("SELECT last_seen_at FROM control.auth_sessions").fetchone() == (
+            expected_last_seen,
+        )
+        clock.advance(timedelta(minutes=2))
+        assert browser.get("/auth/me").status_code == at_31_minutes
+
+
+def test_last_admin_uses_effective_policy(client: BrowserClient, kb_settings: Settings) -> None:
+    primary = client.get("/auth/me").json()["id"]
+    backup = client.post(
+        "/users", json={"username": "backup", "password": ADMIN_PASSWORD, "role": "admin"}
+    ).json()["id"]
+    with psycopg.connect(kb_settings.database_url, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE control.principals SET roles = ARRAY['admin', 'suspended-admin']"
+            " WHERE principal_id = %s",
+            (backup,),
+        )
+        (rules,) = conn.execute("SELECT rules_jsonb FROM control.policies").fetchone()
+        rules["rules"].append(
+            {
+                "effect": "deny",
+                "roles": ["suspended-admin"],
+                "actions": ["admin:access"],
+                "resources": ["api:admin"],
+            }
+        )
+        conn.execute("UPDATE control.policies SET rules_jsonb = %s", (Jsonb(rules),))
+
+        assert client.patch(f"/users/{primary}", json={"enabled": False}).status_code == 409
+        assert client.patch(f"/users/{primary}", json={"role": "employee"}).status_code == 409
+        assert conn.execute(
+            "SELECT status, roles FROM control.principals WHERE principal_id = %s", (primary,)
+        ).fetchone() == ("active", ["admin"])
+        assert client.get("/users").status_code == 200
+
+        # A custom role with a real allow rule can keep account management available.
+        rules["rules"].append(
+            {
+                "effect": "allow",
+                "roles": ["account-manager"],
+                "actions": ["admin:access"],
+                "resources": ["api:admin"],
+            }
+        )
+        conn.execute("UPDATE control.policies SET rules_jsonb = %s", (Jsonb(rules),))
+        conn.execute(
+            "UPDATE control.principals SET roles = ARRAY['account-manager']"
+            " WHERE principal_id = %s",
+            (backup,),
+        )
+        assert client.patch(f"/users/{primary}", json={"enabled": False}).status_code == 200
+        assert client.login("backup", ADMIN_PASSWORD).status_code == 200
+        assert client.get("/users").status_code == 200
+
+
+def test_legacy_account_api_excludes_incompatible_principals(
+    client: BrowserClient, kb_settings: Settings
+) -> None:
+    admin = client.get("/auth/me").json()["id"]
+    with psycopg.connect(kb_settings.database_url, autocommit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO control.principals (
+                tenant_id, principal_id, principal_kind, username, username_key, password_hash
+            )
+            SELECT p.tenant_id, i.id, i.kind, i.name, i.name, p.password_hash
+            FROM control.principals p CROSS JOIN (VALUES
+                ('00000000-0000-0000-0000-000000000001', 'service', 'service-user'),
+                ('00000000-0000-0000-0000-000000000002', 'system', 'system-user'),
+                ('imported-id', 'user', 'text-user')
+            ) AS i(id, kind, name) WHERE p.principal_id = %s
+            """,
+            (admin,),
+        )
+        first = client.get("/users?page_size=1").json()
+        assert first["total"] == 1
+        assert [item["id"] for item in first["items"]] == [admin]
+        second = client.get("/users?page=2&page_size=1").json()
+        assert second["total"] == 1 and second["items"] == []
+        assert client.login("text-user", ADMIN_PASSWORD).status_code == 401
+        assert conn.execute("SELECT count(*) FROM control.auth_sessions").fetchone() == (1,)
+        assert conn.execute(
+            "SELECT result FROM control.audit_logs WHERE action = 'login' ORDER BY created_at"
+        ).fetchall() == [("ok",), ("denied",)]

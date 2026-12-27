@@ -11,6 +11,24 @@ def _matches(pattern: str, value: str) -> bool:
     return pattern in {"*", value} or (pattern.endswith(":*") and value.startswith(pattern[:-1]))
 
 
+def _json_equals(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, Mapping):
+        return (
+            isinstance(actual, Mapping)
+            and actual.keys() == expected.keys()
+            and all(_json_equals(actual[key], value) for key, value in expected.items())
+        )
+    if isinstance(expected, (tuple, list)):
+        return (
+            isinstance(actual, (tuple, list))
+            and len(actual) == len(expected)
+            and all(_json_equals(a, b) for a, b in zip(actual, expected, strict=True))
+        )
+    if type(expected) in (int, float):
+        return type(actual) in (int, float) and actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
 def _conditions_match(
     conditions: Mapping[str, Any], ctx: SecurityContext, attrs: Mapping[str, Any]
 ) -> bool:
@@ -22,7 +40,7 @@ def _conditions_match(
         )
         and (not conditions.get("owner_only") or attrs.get("owner_id") == ctx.principal_id)
         and all(
-            key in attrs and attrs[key] == expected
+            key in attrs and _json_equals(attrs[key], expected)
             for key, expected in conditions.get("equals", {}).items()
         )
     )
@@ -65,7 +83,7 @@ class PolicyEngine:
         ):
             return False
         policy = await self._store.get_active_policy(ctx.tenant_id)
-        if policy is None:
+        if policy is None or ctx.expires_at <= self._clock.now():
             return False
         rules = policy.rules
         if not isinstance(rules, Mapping):

@@ -22,7 +22,6 @@ from api.admin.security import (
     auth_service,
     load_principal,
     require_trusted_origin,
-    should_touch,
 )
 from nexa.contracts.errors import ControlStoreUnavailableError
 from rag_agent.agent.deps import AgentDeps, RerankClient
@@ -51,34 +50,32 @@ async def _authenticate_request(request: Request) -> None:
     await load_principal(request, csrf=True)
     if request.method in WRITE_METHODS:
         require_trusted_origin(request, get_settings(request))
-
-
-async def _touch_session(request: Request) -> None:
-    if should_touch(request):
-        try:
-            await auth_service(request).touch_session(
-                request.state.security_context, request.state.principal.token_digest
-            )
-        except ControlStoreUnavailableError as exc:
-            raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
+    request.state.authenticated_business_request = True
 
 
 async def require_login(request: Request) -> None:
     await _authenticate_request(request)
-    await _touch_session(request)
 
 
-async def require_admin(request: Request) -> None:
-    await _authenticate_request(request)
+async def _require_policy(request: Request, action: str, resource: str) -> None:
+    await require_login(request)
     try:
         allowed = await auth_service(request).authorize(
-            request.state.security_context, "admin:access", "api:admin"
+            request.state.security_context, action, resource
         )
     except ControlStoreUnavailableError as exc:
         raise HTTPException(status_code=503, detail="认证服务暂不可用。") from exc
     if not allowed:
         raise HTTPException(status_code=403, detail="没有权限执行该操作。")
-    await _touch_session(request)
+
+
+async def require_admin(request: Request) -> None:
+    await _require_policy(request, "admin:access", "api:admin")
+
+
+async def require_chat(request: Request) -> None:
+    action = "chat:write" if request.method in WRITE_METHODS else "chat:read"
+    await _require_policy(request, action, "api:chat")
 
 
 def get_checkpointer(request: Request) -> BaseCheckpointSaver:
