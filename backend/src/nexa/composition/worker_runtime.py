@@ -16,6 +16,7 @@ from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
 from .settings import NexaSettings
 
 logger = logging.getLogger(__name__)
+WORKER_CONCURRENCY = 4
 
 
 class WorkerRuntime:
@@ -78,7 +79,7 @@ class WorkerRuntime:
             try:
                 await self.app.run_worker_async(
                     wait=wait,
-                    concurrency=4,
+                    concurrency=WORKER_CONCURRENCY,
                     install_signal_handlers=wait,
                     stalled_worker_timeout=self.settings.stalled_worker_timeout_seconds,
                     update_heartbeat_interval=self.settings.stalled_worker_timeout_seconds / 3,

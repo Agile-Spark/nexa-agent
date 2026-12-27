@@ -3,6 +3,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from psycopg import Connection
 
 _CONFIG = Path(__file__).resolve().parents[4] / "alembic.ini"
@@ -46,4 +47,12 @@ def alembic_head() -> str | None:
 
 
 def required_control_revision() -> str:
-    return (alembic_head() if _CONFIG.is_file() else None) or _EMBEDDED_CONTROL_REVISION
+    if not _CONFIG.is_file():
+        return _EMBEDDED_CONTROL_REVISION
+    try:
+        head = alembic_head()
+    except CommandError as exc:
+        raise RuntimeError("Unable to resolve the configured Alembic migration head") from exc
+    if not head:
+        raise RuntimeError("Alembic configuration has no migration head")
+    return head

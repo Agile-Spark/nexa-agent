@@ -4,6 +4,7 @@ import asyncio
 import os
 import sys
 from contextlib import aclosing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -281,6 +282,95 @@ async def test_heartbeat_renews_then_cleans_up_without_transition(migrated_temp_
                 await asyncio.gather(task, return_exceptions=True)
 
 
+async def _wait_for_db_lock(observer, locker_pid, query_fragment):
+    async with asyncio.timeout(4):
+        while True:
+            cursor = await observer.execute(
+                """SELECT EXISTS (
+                       SELECT FROM pg_stat_activity WHERE datname=current_database()
+                         AND %s=ANY(pg_blocking_pids(pid)) AND position(%s in query) > 0
+                   )""",
+                (locker_pid, query_fragment),
+            )
+            if (await cursor.fetchone())[0]:
+                return
+            await asyncio.sleep(0.01)
+
+
+async def test_lease_covers_snapshot_read_even_if_another_worker_takes_over(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scenario = BlockingScenario()
+    worker = _worker(url, scenario, ttl=2)
+    async with (
+        worker.worker_runtime.open(),
+        await psycopg.AsyncConnection.connect(url) as locker,
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as observer,
+    ):
+        repo = worker.run_store
+        run_id = (await _create(worker, ctx, scenario.scene_id)).run.run_id
+        await locker.execute("LOCK runtime.run_snapshots IN ACCESS EXCLUSIVE MODE")
+        advance = asyncio.create_task(worker.run_service.advance_run(TN, run_id, owner_id="old"))
+        try:
+            await _wait_for_db_lock(observer, locker.info.backend_pid, "runtime.run_snapshots")
+            initial = await repo.get_run(TN, run_id)
+            async with asyncio.timeout(3):
+                while (await repo.get_run(TN, run_id)).lease_until == initial.lease_until:
+                    await asyncio.sleep(0.01)
+            _expire(url, run_id)
+            other = PostgresRunRepository(url)
+            taken = await other.acquire_lease(TN, run_id, "new", 30)
+            assert taken.fencing_token == 2
+            async with asyncio.timeout(3):
+                with pytest.raises(StaleLease):
+                    await advance
+            await locker.rollback()
+            assert not scenario.started.is_set()
+            assert await repo.get_run(TN, run_id) == taken
+        finally:
+            advance.cancel()
+            await asyncio.gather(advance, return_exceptions=True)
+
+
+async def test_blocked_pg_renewal_cancels_execution_before_unlock(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scenario = BlockingScenario()
+    worker = _worker(url, scenario, ttl=1.2)
+    async with (
+        worker.worker_runtime.open(),
+        await psycopg.AsyncConnection.connect(url) as locker,
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as observer,
+    ):
+        run_id = (await _create(worker, ctx, scenario.scene_id)).run.run_id
+        advance = asyncio.create_task(worker.run_service.advance_run(TN, run_id, owner_id="old"))
+        try:
+            async with asyncio.timeout(4):
+                await scenario.started.wait()
+                await locker.execute(
+                    "SELECT 1 FROM runtime.runs WHERE run_id=%s FOR UPDATE", (run_id,)
+                )
+                await _wait_for_db_lock(observer, locker.info.backend_pid, "SET lease_until=")
+                assert not scenario.cleaned.is_set()
+                with pytest.raises(StaleLease):
+                    await advance
+                assert scenario.cleaned.is_set()
+                while True:
+                    cursor = await observer.execute(
+                        """SELECT status,state_version,last_seq,lease_until <= clock_timestamp()
+                           FROM runtime.runs WHERE run_id=%s""",
+                        (run_id,),
+                    )
+                    status, version, seq, expired = await cursor.fetchone()
+                    assert (status, version, seq) == ("running", 0, 1)
+                    if expired:
+                        break
+                    await asyncio.sleep(0.01)
+        finally:
+            advance.cancel()
+            await asyncio.gather(advance, return_exceptions=True)
+
+
 async def test_real_sweeper_recovers_expired_running_and_orphaned_doing_jobs(migrated_temp_db):
     url = migrated_temp_db
     ctx = _seed(url)
@@ -346,6 +436,58 @@ class ApprovalScenario:
 
 class WindowAFault(RuntimeError):
     pass
+
+
+async def test_approval_pause_requires_a_persisted_checkpoint_and_reference(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    worker = _worker(url)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        run_id = (await _create(worker, ctx)).run.run_id
+        lease = await repo.acquire_lease(TN, run_id, "first", 30, 0)
+        before = _runtime_counts(url)
+        for transition in (
+            {"next_status": RunStatus.WAITING_APPROVAL},
+            {"next_status": RunStatus.WAITING_APPROVAL, "approval_draft": _draft()},
+            {"next_status": RunStatus.QUEUED, "approval_draft": _draft()},
+            {
+                "next_status": RunStatus.WAITING_APPROVAL,
+                "checkpoint_batch": repo.saver.take_batch(thread_id=f"{TN}:{run_id}"),
+            },
+        ):
+            with pytest.raises(ExactCheckpointRequiredError):
+                await repo.commit_transition(_command(lease, **transition))
+            assert _runtime_counts(url) == before
+            assert await repo.get_run(TN, run_id) == lease
+
+        thread = f"{TN}:{run_id}"
+        batch = await _batch(repo.saver, thread)
+        staged = await repo.commit_transition(
+            _command(lease, next_status=RunStatus.QUEUED, checkpoint_batch=batch)
+        )
+        lease = await repo.acquire_lease(TN, run_id, "second", 30, 1)
+        with psycopg.connect(url) as conn:
+            conn.execute("DELETE FROM runtime.run_checkpoint_refs WHERE run_id=%s", (run_id,))
+        before = _runtime_counts(url)
+        command = _command(lease, next_status=RunStatus.WAITING_APPROVAL, approval_draft=_draft())
+        with pytest.raises(ExactCheckpointRequiredError):
+            await repo.commit_transition(command)
+        assert _runtime_counts(url) == before
+        assert await repo.get_run(TN, run_id) == lease
+
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """INSERT INTO runtime.run_checkpoint_refs
+                   (tenant_id,run_id,checkpoint_id,state_version,thread_id)
+                   VALUES (%s,%s,%s,1,%s)""",
+                (TN, run_id, staged.checkpoint_id, thread),
+            )
+        with pytest.raises(ExactCheckpointRequiredError):
+            await repo.commit_transition(replace(command, checkpoint_id="unrelated"))
+        paused = await repo.commit_transition(command)
+        assert paused.checkpoint_id == staged.checkpoint_id
+        assert paused.approval_id
 
 
 async def test_window_a_rolls_back_then_exact_approval_resume(migrated_temp_db):

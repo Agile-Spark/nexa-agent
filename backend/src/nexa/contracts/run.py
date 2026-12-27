@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 import json
+import math
 from typing import Any, Literal, Protocol
 
 from .security import SecurityContext
@@ -35,7 +36,22 @@ TERMINAL_RUN_STATUSES = frozenset(
 )
 
 
+def validate_json_input(value: Any) -> None:
+    if isinstance(value, str) and "\x00" in value:
+        raise ValueError("JSON strings and keys must not contain NUL")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            validate_json_input(key)
+            validate_json_input(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            validate_json_input(item)
+
+
 def canonical_digest(payload: Mapping[str, Any]) -> str:
+    validate_json_input(payload)
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()

@@ -13,36 +13,30 @@ class EventRelay:
         self.event_stream = event_stream
         self.max_attempts = max_attempts
 
-    async def _publish(self, events: Sequence[RunEvent], max_attempts: int) -> bool:
-        notifications = [EventNotification(e.tenant_id, e.run_id, e.seq) for e in events]
+    async def _publish(self, event: RunEvent) -> bool | None:
+        notification = EventNotification(event.tenant_id, event.run_id, event.seq)
         try:
-            await self.event_stream.notify_events(events)
+            return True if await self.event_stream.publish_event(notification) else None
         except ControlStoreUnavailableError:
             logger.warning("Run event notification failed", exc_info=True)
-            for notification in notifications:
-                try:
-                    await self.event_stream.record_publish_failure(
-                        notification, max_attempts=max_attempts
-                    )
-                except ControlStoreUnavailableError:
-                    logger.warning("Could not record run event notification failure", exc_info=True)
+            try:
+                await self.event_stream.record_publish_failure(
+                    notification, max_attempts=self.max_attempts
+                )
+            except ControlStoreUnavailableError:
+                logger.warning("Could not record run event notification failure", exc_info=True)
             return False
-        try:
-            await self.event_stream.mark_events_published(notifications)
-        except ControlStoreUnavailableError:
-            logger.warning("Could not mark run events published", exc_info=True)
-            return False
-        return True
 
     async def notify_committed(self, events: Sequence[RunEvent]) -> None:
-        if events:
-            await self._publish(events, self.max_attempts)
+        for event in events:
+            await self._publish(event)
 
     async def flush_pending_events(self, *, limit: int = 100) -> tuple[int, int]:
         sent = failed = 0
         for event in await self.event_stream.list_unpublished_events(limit):
-            if await self._publish((event,), self.max_attempts):
+            published = await self._publish(event)
+            if published is True:
                 sent += 1
-            else:
+            elif published is False:
                 failed += 1
         return sent, failed

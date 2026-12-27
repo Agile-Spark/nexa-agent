@@ -15,6 +15,7 @@ from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 from nexa.contracts.errors import (
     ControlStoreUnavailableError,
+    ExactCheckpointRequiredError,
     IdempotencyConflictError,
     ResourceNotFoundError,
     StaleLease,
@@ -336,8 +337,17 @@ class PostgresRunRepository:
     ) -> bool:
         async with self._conn() as conn:
             cur = await conn.execute(
-                "UPDATE runtime.runs SET lease_until=clock_timestamp()+make_interval(secs => %s), updated_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND status='running' AND lease_owner=%s AND fencing_token=%s AND lease_until > clock_timestamp()",
-                (ttl_seconds, tenant_id, run_id, owner_id, fencing_token),
+                """WITH locked AS MATERIALIZED (
+                       SELECT tenant_id,run_id,lease_until FROM runtime.runs
+                       WHERE tenant_id=%s AND run_id=%s AND status='running'
+                         AND lease_owner=%s AND fencing_token=%s FOR UPDATE
+                   )
+                   UPDATE runtime.runs AS r
+                   SET lease_until=clock_timestamp()+make_interval(secs => %s),
+                       updated_at=clock_timestamp()
+                   FROM locked l WHERE r.tenant_id=l.tenant_id AND r.run_id=l.run_id
+                     AND l.lease_until > clock_timestamp()""",
+                (tenant_id, run_id, owner_id, fencing_token, ttl_seconds),
             )
             return cur.rowcount == 1
 
@@ -405,17 +415,21 @@ class PostgresRunRepository:
     async def commit_transition(self, cmd: TransitionCommand) -> TransitionResult:
         thread_id = f"{cmd.tenant_id}:{cmd.run_id}"
         batch = cmd.checkpoint_batch
+        requires_checkpoint = (
+            cmd.next_status == RunStatus.WAITING_APPROVAL or cmd.approval_draft is not None
+        )
+        checkpoint_error = ExactCheckpointRequiredError if requires_checkpoint else ValueError
         if batch is not None:
             if not isinstance(batch, CheckpointBatch):
-                raise ValueError("invalid checkpoint batch")
+                raise checkpoint_error("invalid checkpoint batch")
             batch.validate_scope(thread_id, "")
             if not batch.latest_checkpoint_id or (
                 cmd.checkpoint_id and cmd.checkpoint_id != batch.latest_checkpoint_id
             ):
-                raise ValueError("checkpoint batch requires a matching checkpoint ID")
+                raise checkpoint_error("checkpoint batch requires a matching checkpoint ID")
             if self.saver is None:
                 raise ControlStoreUnavailableError("checkpoint saver unavailable")
-        elif cmd.checkpoint_id is not None:
+        elif cmd.checkpoint_id is not None and not requires_checkpoint:
             raise ValueError("writing a checkpoint pointer requires a checkpoint batch")
 
         async with self._conn() as conn, conn.transaction():
@@ -443,12 +457,27 @@ class PostgresRunRepository:
             if batch is not None:
                 checkpoint_id = await self.saver.flush(conn, batch)
                 if checkpoint_id != batch.latest_checkpoint_id:
-                    raise ValueError("checkpoint flush returned an unexpected ID")
+                    raise checkpoint_error("checkpoint flush returned an unexpected ID")
                 await conn.execute(
                     """INSERT INTO runtime.run_checkpoint_refs
                        (tenant_id,run_id,checkpoint_id,state_version,thread_id) VALUES (%s,%s,%s,%s,%s)""",
                     (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
                 )
+            elif requires_checkpoint:
+                reference = None
+                if checkpoint_id and cmd.checkpoint_id in (None, checkpoint_id):
+                    reference = await (
+                        await conn.execute(
+                            """SELECT 1 FROM runtime.run_checkpoint_refs ref
+                               JOIN runtime.checkpoints cp ON cp.thread_id=ref.thread_id
+                                 AND cp.checkpoint_ns='' AND cp.checkpoint_id=ref.checkpoint_id
+                               WHERE ref.tenant_id=%s AND ref.run_id=%s AND ref.checkpoint_id=%s
+                                 AND ref.thread_id=%s FOR KEY SHARE OF ref, cp""",
+                            (cmd.tenant_id, cmd.run_id, checkpoint_id, thread_id),
+                        )
+                    ).fetchone()
+                if reference is None:
+                    raise ExactCheckpointRequiredError("approval requires a persisted checkpoint")
 
             candidates = cmd.candidate_events
             approval_id = None
@@ -699,16 +728,27 @@ class PostgresRunRepository:
             ).fetchall()
             return tuple(self._event_from_row(row) for row in rows)
 
-    async def mark_events_published(self, notifications: Sequence[EventNotification]) -> int:
-        async with self._conn() as conn:
-            count = 0
-            for n in notifications:
-                cur = await conn.execute(
-                    "UPDATE runtime.run_events SET published_at=clock_timestamp() WHERE tenant_id=%s AND run_id=%s AND seq=%s AND published_at IS NULL AND dead_lettered_at IS NULL",
-                    (n.tenant_id, n.run_id, n.seq),
+    async def publish_event(self, notification: EventNotification) -> bool:
+        key = (notification.tenant_id, notification.run_id, notification.seq)
+        async with self._conn() as conn, conn.transaction():
+            row = await (
+                await conn.execute(
+                    """SELECT 1 FROM runtime.run_events WHERE tenant_id=%s AND run_id=%s AND seq=%s
+                       AND published_at IS NULL AND dead_lettered_at IS NULL
+                       FOR UPDATE SKIP LOCKED""",
+                    key,
                 )
-                count += cur.rowcount
-            return count
+            ).fetchone()
+            if row is None:
+                return False
+            payload = dict(zip(("tenant_id", "run_id", "seq"), key, strict=True))
+            await conn.execute("SELECT pg_notify('nexa_run_events', %s)", (json.dumps(payload),))
+            await conn.execute(
+                """UPDATE runtime.run_events SET published_at=clock_timestamp()
+                   WHERE tenant_id=%s AND run_id=%s AND seq=%s""",
+                key,
+            )
+            return True
 
     async def record_publish_failure(
         self, notification: EventNotification, *, max_attempts: int = 5
@@ -725,14 +765,6 @@ class PostgresRunRepository:
                 )
             ).fetchone()
             return bool(row and row["dead"])
-
-    async def notify_events(self, events: Sequence[RunEvent]) -> None:
-        async with self._conn() as conn:
-            for e in events:
-                await conn.execute(
-                    "SELECT pg_notify('nexa_run_events', %s)",
-                    (json.dumps({"tenant_id": e.tenant_id, "run_id": e.run_id, "seq": e.seq}),),
-                )
 
     @asynccontextmanager
     async def listen_run_events(

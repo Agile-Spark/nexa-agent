@@ -122,21 +122,37 @@ class RunService:
             await self.event_relay.notify_committed(result.events)
         return result
 
-    async def _heartbeat(self, run: RunRecord, owner_id: str) -> None:
-        while True:
-            await asyncio.sleep(self.lease_ttl_seconds / 3)
+    async def _heartbeat(
+        self, run: RunRecord, owner_id: str, watchdog: asyncio.Timeout, prepared: asyncio.Event
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        while not prepared.is_set():
             try:
-                renewed = await self.run_store.renew_lease(
-                    run.tenant_id,
-                    run.run_id,
-                    owner_id,
-                    run.fencing_token,
-                    self.lease_ttl_seconds,
+                await asyncio.wait_for(prepared.wait(), timeout=self.lease_ttl_seconds / 3)
+                return
+            except TimeoutError:
+                if prepared.is_set():
+                    return
+            started = loop.time()
+            deadline = watchdog.when()
+            assert deadline is not None
+            try:
+                renewed = await asyncio.wait_for(
+                    self.run_store.renew_lease(
+                        run.tenant_id,
+                        run.run_id,
+                        owner_id,
+                        run.fencing_token,
+                        self.lease_ttl_seconds,
+                    ),
+                    timeout=deadline - started,
                 )
             except Exception as exc:
                 raise StaleLease("lease renewal failed") from exc
-            if not renewed:
+            if not renewed or loop.time() >= deadline:
                 raise StaleLease("lease lost")
+            # PostgreSQL set the new expiry after this call started.
+            watchdog.reschedule(started + self.lease_ttl_seconds)
 
     async def advance_run(
         self,
@@ -146,6 +162,8 @@ class RunService:
         owner_id: str,
         expected_state_version: int | None = None,
     ) -> TransitionResult:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         run = await self.run_store.acquire_lease(
             tenant_id,
             run_id,
@@ -153,6 +171,41 @@ class RunService:
             self.lease_ttl_seconds,
             expected_state_version,
         )
+        deadline = started + self.lease_ttl_seconds
+        if loop.time() >= deadline:
+            raise StaleLease("lease expired during acquisition")
+        watchdog = asyncio.timeout_at(deadline)
+        prepared = asyncio.Event()
+        heartbeat = asyncio.create_task(self._heartbeat(run, owner_id, watchdog, prepared))
+        advance = asyncio.create_task(self._prepare_transition(run, owner_id))
+        try:
+            async with watchdog:
+                done, _ = await asyncio.wait(
+                    (advance, heartbeat), return_when=asyncio.FIRST_COMPLETED
+                )
+                if heartbeat in done:
+                    heartbeat.result()
+                command = advance.result()
+                prepared.set()
+                await heartbeat
+        except TimeoutError as exc:
+            if watchdog.expired():
+                raise StaleLease("lease expired before renewal was confirmed") from exc
+            raise
+        finally:
+            heartbeat.cancel()
+            advance.cancel()
+            await asyncio.gather(heartbeat, advance, return_exceptions=True)
+        deadline = watchdog.when()
+        assert deadline is not None
+        if loop.time() >= deadline:
+            raise StaleLease("lease expired before transition")
+        result = await self.run_store.commit_transition(command)
+        await self.event_relay.notify_committed(result.events)
+        return result
+
+    async def _prepare_transition(self, run: RunRecord, owner_id: str) -> TransitionCommand:
+        tenant_id, run_id = run.tenant_id, run.run_id
         snapshot = await self.run_store.get_snapshot(tenant_id, run_id)
         if snapshot is None:
             raise ResourceNotFoundError("run snapshot not found")
@@ -185,42 +238,26 @@ class RunService:
                 run_id,
                 run.session_id,
             )
-            heartbeat = asyncio.create_task(self._heartbeat(run, owner_id))
-            advance = asyncio.create_task(scenario.advance(context, run.checkpoint_id, signal))
-            try:
-                done, _ = await asyncio.wait(
-                    (advance, heartbeat), return_when=asyncio.FIRST_COMPLETED
-                )
-                if heartbeat in done:
-                    heartbeat.result()
-                outcome = advance.result()
-            finally:
-                heartbeat.cancel()
-                advance.cancel()
-                await asyncio.gather(heartbeat, advance, return_exceptions=True)
-        result = await self.run_store.commit_transition(
-            TransitionCommand(
-                tenant_id,
-                run_id,
-                run.state_version,
-                owner_id,
-                run.fencing_token,
-                _STATUSES[outcome.kind],
-                outcome.checkpoint_batch,
-                outcome.checkpoint_id,
-                outcome.approval_draft,
-                consumed_signal_ids=(signal.signal_id,)
-                if signal is not None and scenario is not None and outcome.kind != "blocked_version"
-                else (),
-                candidate_events=outcome.candidate_events,
-                result_payload=outcome.result_payload,
-                next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
-                if outcome.kind == "continue"
-                else None,
-            )
+            outcome = await scenario.advance(context, run.checkpoint_id, signal)
+        return TransitionCommand(
+            tenant_id,
+            run_id,
+            run.state_version,
+            owner_id,
+            run.fencing_token,
+            _STATUSES[outcome.kind],
+            outcome.checkpoint_batch,
+            outcome.checkpoint_id,
+            outcome.approval_draft,
+            consumed_signal_ids=(signal.signal_id,)
+            if signal is not None and outcome.kind != "blocked_version"
+            else (),
+            candidate_events=outcome.candidate_events,
+            result_payload=outcome.result_payload,
+            next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
+            if outcome.kind == "continue"
+            else None,
         )
-        await self.event_relay.notify_committed(result.events)
-        return result
 
     async def submit_approval_decision(
         self,

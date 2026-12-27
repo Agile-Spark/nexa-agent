@@ -14,6 +14,7 @@ from nexa.contracts.errors import (
     IdempotencyConflictError,
     ResourceNotFoundError,
 )
+from nexa.contracts.run import validate_json_input
 from nexa.l2_application.execution import RunService
 
 router = APIRouter()
@@ -27,9 +28,22 @@ class CreateRunRequest(BaseModel):
     input: dict[str, Any]
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
+    @field_validator("input")
+    @classmethod
+    def valid_input(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_json_input(value)
+        return value
+
+    @field_validator("scene_id")
+    @classmethod
+    def valid_scene(cls, value: str) -> str:
+        validate_json_input(value)
+        return value
+
     @field_validator("scene_version")
     @classmethod
     def valid_scene_version(cls, value):
+        validate_json_input(value)
         if value is not None and not value.strip():
             raise ValueError("scene_version must be non-empty")
         return value

@@ -9,6 +9,8 @@ import httpx
 import psycopg
 import pytest
 import uvicorn
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
     ADMIN_USER,
@@ -22,7 +24,18 @@ from api.admin.app import create_app
 from api.admin.routers import ROUTE_POLICIES
 from nexa.composition import NexaSettings
 from nexa.composition.wiring import wire_worker
-from nexa.contracts.run import ApprovalDraft, EventNotification, RunStatus, TransitionCommand
+from nexa.contracts.run import (
+    ApprovalDraft,
+    CandidateEvent,
+    EventNotification,
+    RunStatus,
+    ScenarioManifest,
+    ScenarioOutcome,
+    TransitionCommand,
+    canonical_digest,
+)
+from nexa.l6_adapters.checkpointer import DeferredPostgresSaver
+from nexa.l6_adapters.db import alembic_runner
 
 pytestmark = pytest.mark.asyncio
 REQUEST = {"scene_id": "runtime_check", "input": {"x": 1}}
@@ -281,6 +294,43 @@ async def test_real_store_failures_map_to_503_before_response_and_roll_back(kb_s
                 conn.execute("ALTER TABLE runtime.unavailable_events RENAME TO run_events")
 
 
+async def test_run_input_with_non_finite_number_or_nul_is_rejected(kb_settings):
+    async with _browsers(kb_settings) as (_app, employee, _other):
+        before = _table_counts(kb_settings.database_url)
+        for payload in (
+            r'{"nested":[{"x":1e400}]}',
+            r'{"nested":[{"x":"\u0000"}]}',
+            r'{"nested":[{"\u0000":1}]}',
+        ):
+            with pytest.raises(ValueError):
+                canonical_digest(json.loads(payload))
+            response = await employee.post(
+                "/runs",
+                content='{"scene_id":"runtime_check","input":' + payload + "}",
+                headers={"Content-Type": "application/json"},
+            )
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"][0]["loc"] == ["body", "input"]
+        assert _table_counts(kb_settings.database_url) == before
+
+
+async def test_health_and_startup_reject_configured_alembic_without_head(
+    kb_settings, monkeypatch, tmp_path
+):
+    async with _browsers(kb_settings) as (_app, employee, _other):
+        assert (await employee.get("/health")).status_code == 200
+        (tmp_path / "migrations" / "versions").mkdir(parents=True)
+        config = tmp_path / "alembic.ini"
+        config.write_text("[alembic]\nscript_location = %(here)s/migrations\n")
+        monkeypatch.setattr(alembic_runner, "_CONFIG", config)
+        assert (await employee.get("/health")).status_code == 503
+        assert (await employee.get("/api/health")).status_code == 503
+        fresh = create_app(kb_settings)
+        with pytest.raises(RuntimeError, match="no migration head"):
+            async with fresh.router.lifespan_context(fresh):
+                pytest.fail("startup admitted a configuration without a migration head")
+
+
 async def _listener_count(url):
     async with await psycopg.AsyncConnection.connect(url) as conn:
         cursor = await conn.execute(
@@ -306,64 +356,154 @@ async def _next_frame(lines):
     raise AssertionError("stream ended before the next frame")
 
 
+class _InterruptibleScenario:
+    scene_id = "window_b"
+    scene_version = "1"
+    manifest = ScenarioManifest("state/1", "policy/1", "model/1")
+
+    def __init__(self):
+        self.resumed = []
+
+        async def approval_node(state):
+            decision = interrupt({"action": "test approval"})
+            self.resumed.append(decision)
+            return {"x": state["x"], "decision": decision}
+
+        self.builder = StateGraph(dict)
+        self.builder.add_node("approval", approval_node)
+        self.builder.add_edge(START, "approval")
+        self.builder.add_edge("approval", END)
+
+    async def advance(self, ctx, checkpoint_id, signal):
+        saver = DeferredPostgresSaver(self.pool, require_exact_checkpoint_id=signal is not None)
+        graph = self.builder.compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": f"{ctx.security.tenant_id}:{ctx.run_id}"}}
+        if checkpoint_id is not None:
+            config["configurable"]["checkpoint_id"] = checkpoint_id
+        if signal is not None:
+            result = await graph.ainvoke(
+                Command(resume={signal.interrupt_id: signal.payload["decision"]}), config
+            )
+            return ScenarioOutcome(
+                "succeeded",
+                checkpoint_batch=saver.take_batch(),
+                result_payload={**result, "restored_from": checkpoint_id},
+                candidate_events=(CandidateEvent("run.succeeded"),),
+            )
+        result = await graph.ainvoke(dict(ctx.snapshot.input_payload), config)
+        (paused,) = result["__interrupt__"]
+        return ScenarioOutcome(
+            "wait_approval",
+            checkpoint_batch=saver.take_batch(),
+            approval_draft=ApprovalDraft(
+                "op", "step", "tool", "v1", "resource", "args", {}, interrupt_id=paused.id
+            ),
+        )
+
+
 async def test_live_sse_disconnect_and_window_b_replays_one_approval(kb_settings, monkeypatch):
     url = kb_settings.database_url
     monkeypatch.setenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "60")
     monkeypatch.setenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "0.2")
     async with _browsers(kb_settings, live=True) as (app, employee, _):
-        result = await employee.post("/runs", json=REQUEST)
+        scenario = _InterruptibleScenario()
+        registry = {scenario.scene_id: {scenario.scene_version: scenario}}
+        app.state.run_service.scenario_registry.update(registry)
+        worker = wire_worker(NexaSettings(database_url=url), scenario_registry=registry)
+        scenario.pool = worker.run_pool
+        result = await employee.post("/runs", json={**REQUEST, "scene_id": scenario.scene_id})
         assert result.status_code == 202, result.text
         run_id = result.json()["run_id"]
         path = f"/runs/{run_id}/events"
-        async with employee.inner.stream("GET", path) as response:
-            assert response.status_code == 200
-            lines = response.aiter_lines()
-            queued = await _next_frame(lines)
-            assert queued[:2] == [f"id: {run_id}:1", "event: run.queued"]
-            assert await _listener_count(url) == 1
-            assert await _next_frame(lines) == [": heartbeat"]
-        await _wait_for_disconnect(url)
         repo = app.state.nexa_container.run_store
-        lease = await repo.acquire_lease(TENANT, run_id, "trigger-window-b", 30, 0)
-        committed = await repo.commit_transition(
-            TransitionCommand(
-                TENANT,
-                run_id,
-                0,
-                "trigger-window-b",
-                lease.fencing_token,
-                RunStatus.WAITING_APPROVAL,
-                approval_draft=ApprovalDraft(
-                    "op",
-                    "step",
-                    "tool",
-                    "v1",
-                    "resource",
-                    "args",
-                    {},
-                    interrupt_id="interrupt",
-                ),
+        before_notify = asyncio.Event()
+        disconnected = asyncio.Event()
+
+        async def crash_before_notify(events):
+            assert [event.event_type for event in events] == ["approval.requested"]
+            before_notify.set()
+            await disconnected.wait()
+            raise RuntimeError("worker lost after commit and before notification")
+
+        async def drain():
+            await worker.worker_runtime.app.run_worker_async(
+                wait=False, install_signal_handlers=False, listen_notify=False
             )
-        )
-        assert committed.last_seq == 2
-        async with employee.inner.stream(
-            "GET", path, headers={"Last-Event-ID": f"{run_id}:1"}
-        ) as response:
-            assert response.status_code == 200
-            lines = response.aiter_lines()
-            card = await _next_frame(lines)
-            assert card[:2] == [f"id: {run_id}:2", "event: approval.requested"]
-            assert json.loads(card[2][6:])["approval_id"] == committed.approval_id
-            assert await _next_frame(lines) == [": heartbeat"]
-        await _wait_for_disconnect(url)
-        async with employee.inner.stream(
-            "GET", path, headers={"Last-Event-ID": f"{run_id}:2"}
-        ) as response:
-            assert await _next_frame(response.aiter_lines()) == [": heartbeat"]
-        await _wait_for_disconnect(url)
-        record = await app.state.run_service.get_run(TENANT, run_id)
-        assert record.status is RunStatus.WAITING_APPROVAL and record.lease_owner is None
-        assert record.fencing_token == lease.fencing_token
+
+        async with worker.worker_runtime.open(), asyncio.timeout(8):
+            with monkeypatch.context() as patch:
+                patch.setattr(worker.event_relay, "notify_committed", crash_before_notify)
+                async with asyncio.TaskGroup() as tasks:
+                    async with employee.inner.stream("GET", path) as response:
+                        assert response.status_code == 200
+                        queued = await _next_frame(response.aiter_lines())
+                        assert queued[:2] == [f"id: {run_id}:1", "event: run.queued"]
+                        assert await _listener_count(url) == 1
+                        tasks.create_task(drain())
+                        await before_notify.wait()
+                    await _wait_for_disconnect(url)
+                    disconnected.set()
+
+            record = await repo.get_run(TENANT, run_id)
+            assert record.status is RunStatus.WAITING_APPROVAL and record.lease_owner is None
+            assert record.checkpoint_id and record.last_seq == 2
+            thread = f"{TENANT}:{run_id}"
+            checkpoint = await repo.saver.aget_tuple(
+                {"configurable": {"thread_id": thread, "checkpoint_id": record.checkpoint_id}}
+            )
+            assert checkpoint.checkpoint["id"] == record.checkpoint_id
+            assert any(channel == "__interrupt__" for _, channel, _ in checkpoint.pending_writes)
+            with psycopg.connect(url) as conn:
+                assert conn.execute(
+                    "SELECT checkpoint_id,thread_id,state_version FROM runtime.run_checkpoint_refs "
+                    "WHERE run_id=%s",
+                    (run_id,),
+                ).fetchall() == [(record.checkpoint_id, thread, record.state_version)]
+                ((approval_id, approval_status),) = conn.execute(
+                    "SELECT approval_id,status FROM runtime.approvals WHERE run_id=%s", (run_id,)
+                ).fetchall()
+                assert approval_status == "pending"
+                assert conn.execute(
+                    "SELECT published_at FROM runtime.run_events WHERE run_id=%s AND seq=2",
+                    (run_id,),
+                ).fetchone() == (None,)
+
+            async with employee.inner.stream(
+                "GET", path, headers={"Last-Event-ID": f"{run_id}:1"}
+            ) as response:
+                assert response.status_code == 200
+                lines = response.aiter_lines()
+                card = await _next_frame(lines)
+                assert card[:2] == [f"id: {run_id}:2", "event: approval.requested"]
+                payload = json.loads(card[2][6:])
+                assert payload["approval_id"] == approval_id
+                assert await _next_frame(lines) == [": heartbeat"]
+            await _wait_for_disconnect(url)
+
+            token = employee.inner.cookies[kb_settings.cookie_name]
+            ctx = await app.state.governance.issue_context(token)
+            await app.state.run_service.submit_approval_decision(
+                ctx,
+                run_id=run_id,
+                approval_id=approval_id,
+                decision="approved",
+                expected_state_version=record.state_version,
+                interrupt_id=payload["interrupt_id"],
+            )
+            await drain()
+            await drain()
+            finished = await repo.get_run(TENANT, run_id)
+            assert finished.status is RunStatus.SUCCEEDED
+            assert finished.result_payload == {
+                "x": 1,
+                "decision": "approved",
+                "restored_from": record.checkpoint_id,
+            }
+            assert scenario.resumed == ["approved"]
+            assert await repo.list_unconsumed_signals(TENANT, run_id) == ()
+            replay = await employee.get(path, headers={"Last-Event-ID": f"{run_id}:2"})
+            assert "event: approval.requested" not in replay.text
+            assert replay.text.count("event: run.succeeded") == 1
 
 
 async def test_live_sse_notify_wakes_before_polling(kb_settings, monkeypatch):
@@ -392,6 +532,58 @@ async def test_live_sse_notify_wakes_before_polling(kb_settings, monkeypatch):
         assert (await app.state.run_service.get_run(TENANT, run_id)).status is RunStatus.SUCCEEDED
 
 
+async def test_live_sse_heartbeat_neither_polls_nor_survives_recent_activity(
+    kb_settings, monkeypatch
+):
+    monkeypatch.setenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "0.15")
+    async with _browsers(kb_settings, live=True) as (app, employee, _):
+        repo = app.state.nexa_container.run_store
+        calls = []
+        list_events = repo.list_events_after
+
+        async def count_pages(*args, **kwargs):
+            calls.append(args[2])
+            return await list_events(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "list_events_after", count_pages)
+        response = await employee.post("/runs", json=REQUEST)
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        lease = await repo.acquire_lease(TENANT, run_id, "sse-test", 30)
+        loop = asyncio.get_running_loop()
+        async with (
+            asyncio.timeout(5),
+            employee.inner.stream(
+                "GET", f"/runs/{run_id}/events", headers={"Last-Event-ID": f"{run_id}:1"}
+            ) as stream,
+        ):
+            assert stream.status_code == 200
+            lines = stream.aiter_lines()
+            for _ in range(3):
+                assert await _next_frame(lines) == [": heartbeat"]
+            assert calls == [1]
+            # A newly committed event becomes visible between two idle heartbeats.
+            transition = await repo.commit_transition(
+                TransitionCommand(
+                    TENANT,
+                    run_id,
+                    0,
+                    "sse-test",
+                    lease.fencing_token,
+                    RunStatus.QUEUED,
+                    candidate_events=(CandidateEvent("run.update"),),
+                )
+            )
+            await asyncio.sleep(0.08)
+            await app.state.nexa_container.event_relay.notify_committed(transition.events)
+            assert (await _next_frame(lines))[:2] == [f"id: {run_id}:2", "event: run.update"]
+            sent_at = loop.time()
+            assert await _next_frame(lines) == [": heartbeat"]
+            assert loop.time() - sent_at >= 0.12
+            assert calls == [1, 1]
+
+
 async def test_event_relay_notifies_and_dead_letters_using_real_pg(kb_settings, monkeypatch):
     url = kb_settings.database_url
     monkeypatch.setenv("NEXA_EVENT_RELAY_MAX_ATTEMPTS", "2")
@@ -407,12 +599,18 @@ async def test_event_relay_notifies_and_dead_letters_using_real_pg(kb_settings, 
                 payload = json.loads((await anext(notifications)).payload)
             assert payload == {"tenant_id": TENANT, "run_id": ok_id, "seq": 1}
 
-        async def injected_pg_failure(events):
-            assert events
-            async with repo._conn() as conn:
-                await conn.execute("SELECT pg_notify('nexa_run_events', repeat('x', 8000))")
-
-        monkeypatch.setattr(repo, "notify_events", injected_pg_failure)
+        with psycopg.connect(url) as conn:
+            conn.execute("""
+                CREATE FUNCTION runtime.reject_publish() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.published_at IS NOT NULL THEN
+                        RAISE EXCEPTION 'injected publish failure';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER reject_publish BEFORE UPDATE ON runtime.run_events
+                    FOR EACH ROW EXECUTE FUNCTION runtime.reject_publish();
+            """)
         failed = await employee.post("/runs", json=REQUEST)
         assert failed.status_code == 202
         failed_id = failed.json()["run_id"]
@@ -423,7 +621,7 @@ async def test_event_relay_notifies_and_dead_letters_using_real_pg(kb_settings, 
             ).fetchone() == (1,)
         assert await relay.flush_pending_events() == (0, 1)
         assert await relay.flush_pending_events() == (0, 0)
-        assert await repo.mark_events_published([EventNotification(TENANT, failed_id, 1)]) == 0
+        assert not await repo.publish_event(EventNotification(TENANT, failed_id, 1))
         assert not await repo.record_publish_failure(
             EventNotification(TENANT, ok_id, 1), max_attempts=1
         )
@@ -437,4 +635,63 @@ async def test_event_relay_notifies_and_dead_letters_using_real_pg(kb_settings, 
                 """SELECT attempt,published_at IS NOT NULL,dead_lettered_at IS NULL
                    FROM runtime.run_events WHERE run_id=%s""",
                 (ok_id,),
+            ).fetchone() == (0, True, True)
+
+
+async def test_racing_relay_does_not_dead_letter_a_notified_event(kb_settings, monkeypatch):
+    url = kb_settings.database_url
+    monkeypatch.setenv("NEXA_EVENT_RELAY_MAX_ATTEMPTS", "1")
+    async with (
+        _browsers(kb_settings) as (app, employee, _),
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as listener,
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as lock,
+        aclosing(listener.notifies()) as notifications,
+        asyncio.timeout(8),
+    ):
+        await listener.execute("LISTEN nexa_run_events")
+        await lock.execute("""
+            CREATE FUNCTION runtime.fail_contended_publish() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.published_at IS NOT NULL AND NOT pg_try_advisory_xact_lock(7703) THEN
+                    RAISE EXCEPTION 'injected failure after pg_notify';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fail_contended_publish BEFORE UPDATE ON runtime.run_events
+                FOR EACH ROW EXECUTE FUNCTION runtime.fail_contended_publish();
+        """)
+        await lock.execute("SELECT pg_advisory_lock(7703)")
+        repo = app.state.nexa_container.run_store
+        relay = app.state.nexa_container.event_relay
+        failure_pending = asyncio.Event()
+        settle_failure = asyncio.Event()
+        record_failure = repo.record_publish_failure
+
+        async def delay_failure(notification, *, max_attempts):
+            failure_pending.set()
+            await settle_failure.wait()
+            return await record_failure(notification, max_attempts=max_attempts)
+
+        monkeypatch.setattr(repo, "record_publish_failure", delay_failure)
+        async with asyncio.TaskGroup() as tasks:
+            request = tasks.create_task(employee.post("/runs", json=REQUEST))
+            await failure_pending.wait()
+            await lock.execute("SELECT pg_notify('nexa_run_events', 'rollback probe')")
+            assert (await anext(notifications)).payload == "rollback probe"
+
+            await lock.execute("SELECT pg_advisory_unlock(7703)")
+            assert await relay.flush_pending_events() == (1, 0)
+            payload = json.loads((await anext(notifications)).payload)
+            settle_failure.set()
+
+        response = request.result()
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        assert payload == {"tenant_id": TENANT, "run_id": run_id, "seq": 1}
+        assert await relay.flush_pending_events() == (0, 0)
+        with psycopg.connect(url) as conn:
+            assert conn.execute(
+                """SELECT attempt,published_at IS NOT NULL,dead_lettered_at IS NULL
+                   FROM runtime.run_events WHERE run_id=%s""",
+                (run_id,),
             ).fetchone() == (0, True, True)

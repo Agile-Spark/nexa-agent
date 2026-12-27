@@ -112,7 +112,9 @@ class RunEventResponse(Response):
             return await anext(notifications)
 
         loop = asyncio.get_running_loop()
-        heartbeat_at = loop.time() + self.heartbeat_interval
+        now = loop.time()
+        next_poll_at = now + self.poll_interval
+        next_heartbeat_at = now + self.heartbeat_interval
         notify = asyncio.create_task(receive_notification())
         try:
             while True:
@@ -121,15 +123,26 @@ class RunEventResponse(Response):
                         {"type": "http.response.body", "body": _frame(event), "more_body": True}
                     )
                     sent = event.seq
-                if len(events) < _PAGE_SIZE:
-                    if terminal:
-                        return
-                    timeout = max(0.0, min(self.poll_interval, heartbeat_at - loop.time()))
+                if events:
+                    next_heartbeat_at = loop.time() + self.heartbeat_interval
+                if len(events) == _PAGE_SIZE:
+                    events, terminal = await self._page(sent)
+                    next_poll_at = loop.time() + self.poll_interval
+                    continue
+                if terminal:
+                    return
+                while True:
+                    timeout = max(0.0, min(next_poll_at, next_heartbeat_at) - loop.time())
                     done, _ = await asyncio.wait((notify,), timeout=timeout)
                     if done:
                         notify.result()
                         notify = asyncio.create_task(receive_notification())
-                    if loop.time() >= heartbeat_at:
+                    now = loop.time()
+                    if done or now >= next_poll_at:
+                        events, terminal = await self._page(sent)
+                        next_poll_at = loop.time() + self.poll_interval
+                        break
+                    if now >= next_heartbeat_at:
                         await send(
                             {
                                 "type": "http.response.body",
@@ -137,8 +150,7 @@ class RunEventResponse(Response):
                                 "more_body": True,
                             }
                         )
-                        heartbeat_at = loop.time() + self.heartbeat_interval
-                events, terminal = await self._page(sent)
+                        next_heartbeat_at = loop.time() + self.heartbeat_interval
         finally:
             notify.cancel()
             await asyncio.gather(notify, return_exceptions=True)

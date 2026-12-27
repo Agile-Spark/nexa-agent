@@ -11,7 +11,7 @@ from ..contracts.run import Scenario
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
 from ..l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
-from .worker_runtime import WorkerRuntime
+from .worker_runtime import WORKER_CONCURRENCY, WorkerRuntime
 
 from ..l6_adapters.db.alembic_runner import require_alembic_head as require_alembic_head
 from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
@@ -69,6 +69,8 @@ def build_container(
             settings.database_url,
             open=False,
             min_size=1,
+            # Leave room for lease renewal while each job holds a connection.
+            max_size=2 * WORKER_CONCURRENCY if role == "worker" else 1,
             timeout=3,
             kwargs={"row_factory": dict_row, "options": "-c search_path=runtime,public"},
         )
