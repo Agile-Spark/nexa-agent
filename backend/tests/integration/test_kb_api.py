@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,47 @@ def _unique_article_pdf(tmp_path: Path, marker: str) -> bytes:
 
 
 # ---- 鉴权与健康检查 ----
+
+
+@pytest.mark.parametrize(
+    ("model_info", "use_home_path"),
+    [("", False), ("null", False), ("{mode: Completion}", False), ("{mode: Chat}", True)],
+)
+def test_admin_lifespan_accepts_legacy_model_config(
+    kb_settings, tmp_path, monkeypatch, model_info, use_home_path
+):
+    from api.admin.app import create_app
+    from nexa.l5_model_gateway import ModelGateway
+    from rag_agent.config import load_settings
+    from rag_agent.model_gateway.client import ModelGateway as LegacyModelGateway
+
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        "model_list:\n  - model_name: chat\n"
+        "    litellm_params: {model: openai/gpt-4o-mini, api_key: mock-key}\n"
+        + (f"    model_info: {model_info}\n" if model_info else "")
+        + "router_settings: {routing_strategy: least-busy}\n"
+    )
+    if use_home_path:
+        monkeypatch.setenv("HOME", str(tmp_path))
+    env_file = tmp_path / "backend.env"
+    env_file.write_text(f"RAG_MODEL_CONFIG={'~/models.yaml' if use_home_path else config}\n")
+    monkeypatch.setenv("RAG_ENV_FILE", str(env_file))
+    monkeypatch.delenv("RAG_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("DATABASE_URL", kb_settings.database_url)
+    monkeypatch.setenv("RAG_DATA_DIR", str(kb_settings.data_dir))
+    monkeypatch.setenv("RAG_MODEL_CACHE", str(tmp_path))
+    monkeypatch.setenv("RAG_KB_NAME", "legacy-config-test")
+    monkeypatch.setenv("RAG_SPLITTER_PROFILE", "auto")
+    legacy_config_path = load_settings().model_config_path
+    assert legacy_config_path == config
+    settings = replace(kb_settings, model_config_path=legacy_config_path, chat_model="chat")
+    assert LegacyModelGateway(settings).chat() is not None
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert isinstance(app.state.nexa_container.model_gateway, ModelGateway)
 
 
 def test_auth_required_except_health(kb_settings: Settings, worker: InlineWorker) -> None:

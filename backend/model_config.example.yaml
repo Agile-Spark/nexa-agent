@@ -14,6 +14,12 @@ model_list:
     litellm_params:
       model: openai/gpt-4o-mini
       api_key: os.environ/OPENAI_API_KEY
+    # Nexa L5 仅向显式支持所需能力的部署发送对应请求。
+    model_info:
+      supports_structured_output: true
+      supports_tools: true
+      # provider: openai
+      # deployment_id: chat-openai
 
   # embedding：RAG_EMBEDDING_PROVIDER=litellm 时使用，必须是输出 1024 维的 BGE-M3。
   # 下面假设本机有一个 OpenAI 兼容的 BGE-M3 服务（如 vLLM / TEI / Ollama）。
@@ -31,9 +37,18 @@ model_list:
       api_key: os.environ/COHERE_API_KEY
     model_info: {mode: rerank}
 
-# 可选，原样传给 litellm.Router：重试、超时、降级、路由策略等。
+# 可选，Nexa L5 负责重试、超时参数、降级及部署级熔断。
 router_settings:
   num_retries: 2
   timeout: 60
   # fallbacks: [{"chat-default": ["chat-backup"]}]
   # routing_strategy: simple-shuffle
+  # 旧网关可识别的设置放在这里。Nexa 专属设置建议放在下方的
+  # nexa_router_settings，以便同一文件同时被旧网关和 Nexa 使用。
+
+nexa_router_settings:
+  routing_strategy: round-robin
+  retry_backoff_seconds: 0.25
+  circuit_breaker:
+    failure_threshold: 5
+    recovery_timeout_seconds: 30

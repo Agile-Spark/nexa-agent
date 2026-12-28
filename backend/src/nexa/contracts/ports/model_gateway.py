@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Protocol
 
-from ..model import ChatRequest, ChatResponse, Usage
+from ..model import ChatRequest, ChatResponse, ChatStreamEvent, LedgerOutcome, Usage
 
 
 class RunLedgerHook(Protocol):
@@ -14,10 +15,10 @@ class RunLedgerHook(Protocol):
         provider: str,
         model: str,
         usage: Usage,
-        outcome: str,
+        outcome: LedgerOutcome,
     ) -> None: ...
 
 
 class ModelGatewayPort(Protocol):
     async def acomplete(self, request: ChatRequest) -> ChatResponse: ...
-    async def astream(self, request: ChatRequest): ...
+    def astream(self, request: ChatRequest) -> AsyncIterator[ChatStreamEvent]: ...

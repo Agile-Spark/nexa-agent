@@ -4,7 +4,10 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+from dotenv import dotenv_values
 
 RuntimeRole = Literal["api", "worker", "cli", "offline_replay"]
 
@@ -25,6 +28,13 @@ class NexaSettings:
 
     default_tenant_id: str = "default"
 
+    embedding_provider: str = "local"
+    embedding_model: str = "bge-m3"
+    local_embedding_model_dir: str | None = None
+    local_embedding_device: str = "auto"
+    local_embedding_dim: int = 1024
+    local_embedding_batch_size: int = 8
+
     def validate_runtime(self) -> None:
         intervals = (
             self.run_lease_ttl_seconds,
@@ -42,11 +52,36 @@ class NexaSettings:
 
     @classmethod
     def from_env(cls) -> NexaSettings:
+        override = os.getenv("RAG_ENV_FILE", "").strip()
+        path = Path(override) if override else Path(__file__).resolve().parents[3] / ".env"
+        if override and (not path.is_absolute() or not path.is_file()):
+            raise ValueError("RAG_ENV_FILE must point to an existing absolute path")
+        file_values = dotenv_values(path) if path.is_file() else {}
+
+        def model_setting(name: str) -> str | None:
+            return os.getenv(name, file_values.get(name))
+
+        model_dir = model_setting("RAG_EMBEDDING_MODEL_DIR") or model_setting("RAG_MODEL_DIR")
+        if not model_dir and (cache := model_setting("RAG_MODEL_CACHE")):
+            model_dir = str(Path(cache.strip()).expanduser() / "BAAI" / "bge-m3")
+        if model_dir:
+            model_dir = str(Path(model_dir).expanduser())
+        model_config = (model_setting("RAG_MODEL_CONFIG") or "").strip()
         return cls(
             environment=os.getenv("NEXA_ENV", "dev"),
             database_url=os.getenv("DATABASE_URL"),
             default_tenant_id=os.getenv("NEXA_DEFAULT_TENANT_ID", "default"),
-            model_config_path=os.getenv("RAG_MODEL_CONFIG"),
+            model_config_path=str(Path(model_config).expanduser()) if model_config else None,
+            embedding_provider=(model_setting("RAG_EMBEDDING_PROVIDER") or "").strip().lower()
+            or "local",
+            embedding_model=(model_setting("RAG_EMBEDDING_MODEL") or "").strip() or "bge-m3",
+            local_embedding_model_dir=model_dir,
+            local_embedding_device=(model_setting("RAG_EMBED_DEVICE") or "").strip().lower()
+            or "auto",
+            local_embedding_dim=int(model_setting("RAG_EMBEDDING_DIM") or "1024"),
+            local_embedding_batch_size=int(
+                (model_setting("RAG_EMBED_BATCH_SIZE") or "").strip() or "8"
+            ),
             run_lease_ttl_seconds=float(os.getenv("NEXA_RUN_LEASE_TTL_SECONDS", "30")),
             lease_sweeper_interval_seconds=float(
                 os.getenv("NEXA_LEASE_SWEEPER_INTERVAL_SECONDS", "15")

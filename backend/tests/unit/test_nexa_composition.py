@@ -1,7 +1,10 @@
+import json
+
+import httpx
 import pytest
 
 from nexa.composition.wiring import build_container
-from nexa.contracts.errors import ReplayBlocked
+from nexa.contracts.errors import ModelRequestError, ReplayBlocked
 from nexa.contracts.ports.connector_write import WriteLookupStatus
 
 
@@ -34,3 +37,174 @@ def test_api_placeholder_write_lookup_uses_shared_status_enum():
     import asyncio
 
     asyncio.run(run())
+
+
+def test_composition_mounts_model_gateway_and_handles_missing_config(tmp_path, monkeypatch):
+    from nexa.composition.settings import NexaSettings
+    from nexa.l5_model_gateway import ModelGateway
+
+    monkeypatch.setenv("RAG_MODEL_CONFIG", "")
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "litellm")
+    assert build_container("api", NexaSettings.from_env()).model_gateway is None
+    assert build_container("api", NexaSettings(model_config_path="")).model_gateway is None
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(path))
+    container = build_container("api", NexaSettings.from_env())
+    assert isinstance(container.model_gateway, ModelGateway)
+    assert container.for_scenario().model_gateway is container.model_gateway
+
+
+async def test_composition_routes_local_embedding_with_explicit_settings(tmp_path, monkeypatch):
+    from nexa.composition.settings import NexaSettings
+    from nexa.contracts.model import EmbedRequest, EmbedResponse
+    from nexa.l6_adapters.model_runtime import LocalBgeM3Embedder
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(path))
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("RAG_EMBEDDING_MODEL_DIR", str(tmp_path))
+    monkeypatch.setenv("RAG_EMBED_DEVICE", "cpu")
+    monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", "3")
+
+    async def embed(self, request):
+        assert self.config.model_dir == tmp_path
+        assert self.config.device == "cpu"
+        assert self.config.batch_size == 3
+        assert request == EmbedRequest("bge-m3", ("example",), timeout=60.0)
+        return EmbedResponse(((1.0,),), "bge-m3", "local")
+
+    monkeypatch.setattr(LocalBgeM3Embedder, "aembed", embed)
+    gateway = build_container("api", NexaSettings.from_env()).model_gateway
+    assert (await gateway.aembed(EmbedRequest("bge-m3", ("example",)))).provider == "local"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_model_settings_file_is_read_with_process_environment_priority(
+    tmp_path, monkeypatch, override
+):
+    from nexa.composition import settings
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    values = {
+        "RAG_MODEL_CONFIG": str(path),
+        "RAG_EMBEDDING_PROVIDER": "local",
+        "RAG_EMBEDDING_MODEL": "bge-m3",
+        "RAG_MODEL_CACHE": str(tmp_path / "cache"),
+        "RAG_EMBED_DEVICE": "cpu",
+        "RAG_EMBEDDING_DIM": "1024",
+        "RAG_EMBED_BATCH_SIZE": "6",
+    }
+    env_file = tmp_path / ("custom.env" if override else ".env")
+    env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    for key in (*values, "RAG_EMBEDDING_MODEL_DIR", "RAG_MODEL_DIR", "RAG_ENV_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    if override:
+        monkeypatch.setenv("RAG_ENV_FILE", str(env_file))
+    else:
+        monkeypatch.setattr(
+            settings, "__file__", str(tmp_path / "src/nexa/composition/settings.py")
+        )
+    monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", "3")
+    parsed = settings.NexaSettings.from_env()
+    assert parsed.model_config_path == str(path)
+    assert parsed.local_embedding_model_dir == str(tmp_path / "cache/BAAI/bge-m3")
+    assert parsed.embedding_provider == "local" and parsed.embedding_model == "bge-m3"
+    assert parsed.local_embedding_device == "cpu" and parsed.local_embedding_dim == 1024
+    assert parsed.local_embedding_batch_size == 3
+    assert build_container("api", parsed).model_gateway is not None
+    monkeypatch.setenv("RAG_MODEL_CONFIG", "")
+    assert build_container("api").model_gateway is None
+
+
+def test_model_cache_strips_legacy_whitespace_before_expanding_home(tmp_path, monkeypatch):
+    from nexa.composition.settings import NexaSettings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RAG_MODEL_CACHE", "  ~/cache  ")
+    assert NexaSettings.from_env().local_embedding_model_dir == str(tmp_path / "cache/BAAI/bge-m3")
+
+
+def test_composition_refuses_remote_deployment_of_selected_local_model(tmp_path):
+    from nexa.composition.settings import NexaSettings
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: bge-m3\n    model_info: {mode: embedding}\n"
+        "    litellm_params: {model: openai/bge-m3}\n"
+    )
+    with pytest.raises(ModelRequestError, match="Local embedding model 'bge-m3'"):
+        build_container(
+            "api",
+            NexaSettings(model_config_path=str(path), local_embedding_model_dir=str(tmp_path)),
+        )
+    assert (
+        build_container(
+            "api", NexaSettings(model_config_path=str(path), embedding_provider="litellm")
+        ).model_gateway
+        is not None
+    )
+
+
+@pytest.mark.parametrize("embedding_provider", ["local", "litellm"])
+async def test_embedding_fallback_respects_selected_local_boundary(
+    tmp_path, monkeypatch, embedding_provider
+):
+    from nexa.composition.settings import NexaSettings
+    from nexa.contracts.errors import ModelUnavailableError
+    from nexa.contracts.model import EmbedRequest
+    from nexa.l6_adapters.model_runtime import LocalBgeM3Embedder
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n"
+        "  - model_name: bge-m3\n"
+        "    model_info: {mode: embedding, provider: local}\n"
+        "    litellm_params: {model: local/bge-m3}\n"
+        "  - model_name: remote-bge\n"
+        "    model_info: {mode: embedding}\n"
+        "    litellm_params:\n"
+        "      model: openai/text-embedding-3-small\n"
+        "      api_key: mock-key\n"
+        "      api_base: https://mock.invalid/v1\n"
+        "router_settings:\n"
+        "  fallbacks: [{bge-m3: [remote-bge]}]\n"
+    )
+    local_inputs = []
+    wire_inputs = []
+
+    async def unavailable(_embedder, request):
+        local_inputs.append(request.texts)
+        raise ModelUnavailableError("local weights unavailable")
+
+    async def send(_client, request, **kwargs):
+        assert request.url.host == "mock.invalid"
+        wire_inputs.append(json.loads(request.content)["input"])
+        return httpx.Response(
+            200, request=request, json={"data": [{"index": 0, "embedding": [1.0] * 1024}]}
+        )
+
+    monkeypatch.setattr(LocalBgeM3Embedder, "aembed", unavailable)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = build_container(
+        "api", NexaSettings(model_config_path=str(path), embedding_provider=embedding_provider)
+    ).model_gateway
+    request = EmbedRequest("bge-m3", ("private",))
+    if embedding_provider == "local":
+        with pytest.raises(ModelUnavailableError, match="local weights"):
+            await client.aembed(request)
+        assert not wire_inputs
+        assert (await client.aembed(EmbedRequest("remote-bge", ("public",)))).provider == "openai"
+        assert wire_inputs == [["public"]]
+    else:
+        assert (await client.aembed(request)).provider == "openai"
+        assert wire_inputs == [["private"]]
+    assert local_inputs == [("private",)]

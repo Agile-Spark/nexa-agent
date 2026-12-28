@@ -2,7 +2,8 @@ import ast
 import importlib
 import inspect
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+import tomllib
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import FrozenInstanceError, fields, is_dataclass
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from typing import Any, Literal, get_type_hints
 
 import pytest
 
+from nexa.contracts import errors
 from nexa.contracts.errors import (
     ApprovalMismatch,
     DomainError,
@@ -19,7 +21,24 @@ from nexa.contracts.errors import (
     StaleLease,
     VersionConflict,
 )
-from nexa.contracts.model import ChatRequest, ChatResponse, ToolCall, Usage
+from nexa.contracts.model import (
+    ChatRequest,
+    ChatResponse,
+    ChatStreamChunk,
+    ChatStreamEvent,
+    CircuitBreakerConfig,
+    EmbedRequest,
+    EmbedResponse,
+    LedgerOutcome,
+    ModelDeploymentSpec,
+    ModelRouterConfig,
+    RerankHit,
+    RerankRequest,
+    RerankResponse,
+    ToolCall,
+    ToolCallDelta,
+    Usage,
+)
 from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
 from nexa.contracts.run import (
     ApprovalDraft,
@@ -273,8 +292,18 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "response_format",
             "temperature",
             "max_tokens",
+            "run_id",
+            "timeout",
         },
-        ChatResponse: {"content", "tool_calls", "parsed", "usage", "provider", "model"},
+        ChatResponse: {
+            "content",
+            "tool_calls",
+            "parsed",
+            "usage",
+            "provider",
+            "model",
+            "finish_reason",
+        },
         WriteLookupResult: {"status", "provider_ref", "result_payload"},
     }
     samples = _sample_values()
@@ -429,6 +458,8 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "response_format": Mapping[str, Any] | None,
             "temperature": float | None,
             "max_tokens": int | None,
+            "run_id": str | None,
+            "timeout": float | None,
         },
         ChatResponse: {
             "content": str | None,
@@ -437,6 +468,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "usage": Usage,
             "provider": str | None,
             "model": str | None,
+            "finish_reason": str | None,
         },
         WriteLookupResult: {
             "status": WriteLookupStatus,
@@ -623,10 +655,10 @@ def test_protocol_ports_and_scenario_signatures():
         },
         "model_provider": {
             "ModelProviderPort": {
-                "acomplete": ["self", "args", "kwargs"],
-                "astream": ["self", "args", "kwargs"],
-                "aembed": ["self", "args", "kwargs"],
-                "arerank": ["self", "args", "kwargs"],
+                "acomplete": ["self", "request", "deployment"],
+                "astream": ["self", "request", "deployment"],
+                "aembed": ["self", "request", "deployment"],
+                "arerank": ["self", "request", "deployment"],
             }
         },
         "queue": {"JobQueuePort": {"enqueue": ["self", "spec"]}},
@@ -857,10 +889,18 @@ def test_protocol_ports_and_scenario_signatures():
             },
         },
         ModelProviderPort: {
-            "acomplete": {"args": Any, "kwargs": Any},
-            "astream": {"args": Any, "kwargs": Any},
-            "aembed": {"args": Any, "kwargs": Any},
-            "arerank": {"args": Any, "kwargs": Any},
+            "acomplete": {"request": ChatRequest, "deployment": str | None, "return": ChatResponse},
+            "astream": {
+                "request": ChatRequest,
+                "deployment": str | None,
+                "return": AsyncIterator[ChatStreamChunk],
+            },
+            "aembed": {"request": EmbedRequest, "deployment": str | None, "return": EmbedResponse},
+            "arerank": {
+                "request": RerankRequest,
+                "deployment": str | None,
+                "return": RerankResponse,
+            },
         },
         JobQueuePort: {"enqueue": {"spec": EnqueueSpec, "return": EnqueueResult}},
         ObjectStoragePort: {
@@ -876,19 +916,23 @@ def test_protocol_ports_and_scenario_signatures():
                 "provider": str,
                 "model": str,
                 "usage": Usage,
-                "outcome": str,
+                "outcome": LedgerOutcome,
                 "return": type(None),
             },
         },
         ModelGatewayPort: {
             "acomplete": {"request": ChatRequest, "return": ChatResponse},
-            "astream": {"request": ChatRequest},
+            "astream": {"request": ChatRequest, "return": AsyncIterator[ChatStreamEvent]},
         },
         CredentialResolverPort: {},
         DataLifecyclePort: {},
         BudgetPort: {},
     }
     keyword_only_parameters = {
+        ("ModelProviderPort", "arerank"): {"deployment"},
+        ("ModelProviderPort", "aembed"): {"deployment"},
+        ("ModelProviderPort", "astream"): {"deployment"},
+        ("ModelProviderPort", "acomplete"): {"deployment"},
         ("ControlStorePort", "list_principals"): {"limit", "offset"},
         ("ControlStorePort", "update_principal"): {
             "status",
@@ -908,25 +952,11 @@ def test_protocol_ports_and_scenario_signatures():
         ("EventStreamPort", "list_events_after"): {"visibility", "limit", "through_seq"},
         ("EventStreamPort", "record_publish_failure"): {"max_attempts"},
     }
-    variadic_parameters = {
-        ("ModelProviderPort", "acomplete"): {
-            "args": inspect.Parameter.VAR_POSITIONAL,
-            "kwargs": inspect.Parameter.VAR_KEYWORD,
-        },
-        ("ModelProviderPort", "astream"): {
-            "args": inspect.Parameter.VAR_POSITIONAL,
-            "kwargs": inspect.Parameter.VAR_KEYWORD,
-        },
-        ("ModelProviderPort", "aembed"): {
-            "args": inspect.Parameter.VAR_POSITIONAL,
-            "kwargs": inspect.Parameter.VAR_KEYWORD,
-        },
-        ("ModelProviderPort", "arerank"): {
-            "args": inspect.Parameter.VAR_POSITIONAL,
-            "kwargs": inspect.Parameter.VAR_KEYWORD,
-        },
-    }
     parameter_defaults = {
+        ("ModelProviderPort", "arerank"): {"deployment": None},
+        ("ModelProviderPort", "aembed"): {"deployment": None},
+        ("ModelProviderPort", "astream"): {"deployment": None},
+        ("ModelProviderPort", "acomplete"): {"deployment": None},
         ("ControlStorePort", "update_principal"): {
             "status": None,
             "roles": None,
@@ -972,11 +1002,10 @@ def test_protocol_ports_and_scenario_signatures():
                 )
                 expected_defaults = parameter_defaults.get((class_name, method_name), {})
                 for parameter_name, parameter in signature.parameters.items():
-                    expected_kind = variadic_parameters.get((class_name, method_name), {}).get(
-                        parameter_name,
+                    expected_kind = (
                         inspect.Parameter.KEYWORD_ONLY
                         if parameter_name in expected_keyword_only
-                        else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        else inspect.Parameter.POSITIONAL_OR_KEYWORD
                     )
                     assert parameter.kind is expected_kind
                     expected_default = expected_defaults.get(
@@ -985,7 +1014,9 @@ def test_protocol_ports_and_scenario_signatures():
                     assert parameter.default == expected_default
                     assert type(parameter.default) is type(expected_default)
                 assert get_type_hints(method) == protocol_annotations[protocol][method_name]
-                assert inspect.iscoroutinefunction(method) is (method_name != "listen_run_events")
+                assert inspect.iscoroutinefunction(method) is (
+                    method_name not in {"listen_run_events", "astream"}
+                )
     assert getattr(Scenario, "_is_protocol", False)
     assert get_type_hints(Scenario) == {
         "scene_id": str,
@@ -1085,3 +1116,83 @@ def test_contracts_only_import_stdlib_or_contracts_modules():
     for path in root.rglob("*.py"):
         unexpected = _unexpected_contract_imports(path.read_text(), path, src_root)
         assert not unexpected, f"unexpected imports {unexpected} in {path}"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_fields"),
+    [
+        (ToolCallDelta(0), "index call_id name arguments_delta"),
+        (ChatStreamChunk(), "text_delta tool_call_deltas usage provider model finish_reason"),
+        (
+            ChatStreamEvent("completed"),
+            "kind text_delta tool_calls parsed usage provider model finish_reason",
+        ),
+        (EmbedRequest("embed", ()), "model texts run_id timeout"),
+        (EmbedResponse((), "embed"), "vectors model provider usage"),
+        (RerankRequest("rank", "q", ()), "model query documents top_n run_id timeout"),
+        (RerankHit(0, 1.0), "index score"),
+        (RerankResponse((), "rank"), "hits model provider usage"),
+        (
+            ModelDeploymentSpec("id", "logical", "provider", "physical"),
+            "deployment_id logical_model provider provider_model capability "
+            "supports_structured_output supports_tools",
+        ),
+        (CircuitBreakerConfig(), "failure_threshold recovery_timeout_seconds"),
+        (
+            ModelRouterConfig(()),
+            "deployments num_retries timeout retry_backoff_seconds routing_strategy "
+            "fallbacks circuit_breaker",
+        ),
+    ],
+)
+def test_model_dtos_are_frozen_and_slotted(value, expected_fields):
+    assert [field.name for field in fields(value)] == expected_fields.split()
+    assert not hasattr(value, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        setattr(value, expected_fields.split()[0], None)
+
+
+@pytest.mark.parametrize(
+    ("cls", "parent", "code"),
+    [
+        (errors.ModelGatewayError, DomainError, "model_gateway_error"),
+        (errors.ModelNotRegisteredError, errors.ModelGatewayError, "model_not_registered"),
+        (errors.ModelUnavailableError, errors.ModelGatewayError, "model_unavailable"),
+        (errors.ModelTimeoutError, errors.ModelUnavailableError, "model_timeout"),
+        (errors.ModelRequestError, errors.ModelGatewayError, "model_request_error"),
+        (errors.ModelResponseError, errors.ModelGatewayError, "model_response_error"),
+        (
+            errors.StructuredOutputUnsupportedError,
+            errors.ModelRequestError,
+            "structured_output_unsupported",
+        ),
+        (errors.ToolCallingUnsupportedError, errors.ModelRequestError, "tool_calling_unsupported"),
+        (
+            errors.StructuredOutputValidationError,
+            errors.ModelResponseError,
+            "structured_output_validation_error",
+        ),
+        (
+            errors.ToolArgumentsValidationError,
+            errors.ModelResponseError,
+            "tool_arguments_validation_error",
+        ),
+        (errors.CircuitBreakerOpenError, errors.ModelUnavailableError, "circuit_breaker_open"),
+    ],
+)
+def test_model_error_codes(cls, parent, code):
+    assert issubclass(cls, parent)
+    assert cls("message").code == code
+
+
+def test_pyproject_declares_pydantic_and_forbids_pydantic_ai_instructor():
+    pyproject = Path(__file__).parents[2] / "pyproject.toml"
+    config = tomllib.loads(pyproject.read_text())
+    assert "pydantic>=2" in config["project"]["dependencies"]
+    dependencies = config["project"]["dependencies"] + [
+        dep
+        for groups in (config["project"]["optional-dependencies"], config["dependency-groups"])
+        for deps in groups.values()
+        for dep in deps
+    ]
+    assert not any("pydantic-ai" in dep or "instructor" in dep for dep in dependencies)
