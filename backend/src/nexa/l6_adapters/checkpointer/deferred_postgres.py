@@ -14,6 +14,7 @@ from langgraph.checkpoint.base import (
     CheckpointMetadata,
     CheckpointTuple,
     empty_checkpoint,
+    get_serializable_checkpoint_metadata,
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
@@ -42,7 +43,15 @@ class _Writes:
 
 
 class CheckpointBatch:
-    def __init__(self, *, thread_id: str, checkpoint_ns: str, operations: Sequence[Any]) -> None:
+    def __init__(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_ns: str,
+        operations: Sequence[Any],
+        _include_subgraphs: bool = False,
+    ) -> None:
+        self._include_subgraphs = _include_subgraphs
         self._thread_id, self._checkpoint_ns, self._operations = (
             thread_id,
             checkpoint_ns,
@@ -60,7 +69,10 @@ class CheckpointBatch:
     def validate_scope(self, thread_id: str, checkpoint_ns: str) -> None:
         if (self.thread_id, self.checkpoint_ns) != (thread_id, checkpoint_ns):
             raise ValueError("checkpoint batch scope mismatch")
-        if any(_scope(op.config) != (thread_id, checkpoint_ns) for op in self._operations):
+        if any(
+            scope_thread != thread_id or (scope_ns != checkpoint_ns and not self._include_subgraphs)
+            for scope_thread, scope_ns in (_scope(op.config) for op in self._operations)
+        ):
             raise ValueError("checkpoint operation scope mismatch")
 
     def _iter_operations(self):
@@ -77,7 +89,7 @@ class CheckpointBatch:
     @property
     def latest_checkpoint_id(self) -> str | None:
         for op in reversed(self._operations):
-            if isinstance(op, _CheckpointWrite):
+            if isinstance(op, _CheckpointWrite) and _scope(op.config)[1] == self.checkpoint_ns:
                 return op.checkpoint["id"]
         return None
 
@@ -86,7 +98,11 @@ class CheckpointBatch:
         """Exact target of a non-empty batch containing only writes."""
         if self.is_empty or self.latest_checkpoint_id is not None:
             return None
-        targets = {op.config["configurable"].get("checkpoint_id") for op in self._operations}
+        targets = {
+            op.config["configurable"].get("checkpoint_id")
+            for op in self._operations
+            if _scope(op.config)[1] == self.checkpoint_ns
+        }
         if len(targets) == 1:
             return targets.pop()
         return None
@@ -95,6 +111,17 @@ class CheckpointBatch:
 def _scope(config: RunnableConfig) -> tuple[str, str]:
     configurable = config["configurable"]
     return configurable["thread_id"], configurable.get("checkpoint_ns", "")
+
+
+def _checkpoint_address(config: RunnableConfig) -> RunnableConfig:
+    thread_id, checkpoint_ns = _scope(config)
+    return {
+        "configurable": {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": config["configurable"].get("checkpoint_id"),
+        }
+    }
 
 
 class DeferredPostgresSaver(BaseCheckpointSaver):
@@ -108,6 +135,18 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         self._backing = backing
         self.require_exact_checkpoint_id = require_exact_checkpoint_id
         self._operations: dict[tuple[str, str], list[_CheckpointWrite | _Writes]] = {}
+        self._session_thread: str | None = None
+        self._starting_fresh = False
+
+    @property
+    def saver(self) -> DeferredPostgresSaver:
+        return self
+
+    def open_session(self, thread_id: str, checkpoint_id: str | None) -> DeferredPostgresSaver:
+        saver = DeferredPostgresSaver(self.backing)
+        saver._session_thread = thread_id
+        saver._starting_fresh = checkpoint_id is None
+        return saver
 
     @property
     def backing(self) -> AsyncPostgresSaver:
@@ -120,8 +159,7 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         thread_id: str,
         parent_checkpoint_id: str | None,
     ) -> CheckpointBatch:
-        # Each execution owns its deferred buffer, even across retries of the same thread.
-        saver = DeferredPostgresSaver(self.backing)
+        saver = self.open_session(thread_id, parent_checkpoint_id)
         config: RunnableConfig = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
         if parent_checkpoint_id is not None:
             config["configurable"]["checkpoint_id"] = parent_checkpoint_id
@@ -139,17 +177,14 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        cfg = deepcopy(config)
-        self._operations.setdefault(_scope(cfg), []).append(
-            _CheckpointWrite(cfg, deepcopy(checkpoint), deepcopy(metadata), deepcopy(new_versions))
+        address = _checkpoint_address(config)
+        persisted_metadata = get_serializable_checkpoint_metadata(config, metadata)
+        self._operations.setdefault(_scope(address), []).append(
+            _CheckpointWrite(
+                address, deepcopy(checkpoint), deepcopy(persisted_metadata), deepcopy(new_versions)
+            )
         )
-        return {
-            "configurable": {
-                "thread_id": cfg["configurable"]["thread_id"],
-                "checkpoint_ns": cfg["configurable"]["checkpoint_ns"],
-                "checkpoint_id": checkpoint["id"],
-            }
-        }
+        return {"configurable": {**address["configurable"], "checkpoint_id": checkpoint["id"]}}
 
     async def aput_writes(
         self,
@@ -159,12 +194,24 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         task_path: str = "",
     ) -> None:
         self._operations.setdefault(_scope(config), []).append(
-            _Writes(deepcopy(config), tuple(deepcopy(writes)), task_id, task_path)
+            _Writes(_checkpoint_address(config), tuple(deepcopy(writes)), task_id, task_path)
         )
 
     def take_batch(
         self, *, thread_id: str | None = None, checkpoint_ns: str = ""
     ) -> CheckpointBatch:
+        if self._session_thread is not None:
+            if thread_id != self._session_thread or checkpoint_ns:
+                raise ValueError("select the session's root checkpoint scope")
+            batch = CheckpointBatch(
+                thread_id=thread_id,
+                checkpoint_ns="",
+                operations=[operation for ops in self._operations.values() for operation in ops],
+                _include_subgraphs=True,
+            )
+            batch.validate_scope(thread_id, "")
+            self._operations.clear()
+            return batch
         if thread_id is None:
             if len(self._operations) > 1:
                 raise ValueError("select a checkpoint scope explicitly")
@@ -176,16 +223,22 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         )
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        if self.require_exact_checkpoint_id and not config.get("configurable", {}).get(
-            "checkpoint_id"
-        ):
-            # LangGraph 1.3.5 compares the already loaded exact snapshot with the head.
-            if sys._getframe(1).f_code is not acheckpoint_superseded.__code__:
+        configurable = config.get("configurable", {})
+        if self._session_thread is not None:
+            if configurable.get("thread_id") != self._session_thread:
+                raise ExactCheckpointRequiredError("checkpoint thread must match the session")
+            if not configurable.get("checkpoint_id") and self._starting_fresh:
+                return None
+        if self.require_exact_checkpoint_id and not configurable.get("checkpoint_id"):
+            # LangGraph compares an addressed snapshot with the head. Subgraph reads
+            # without an ID are scoped by the parent task's checkpoint namespace.
+            subgraph = self._session_thread is not None and configurable.get("checkpoint_ns")
+            if not subgraph and sys._getframe(1).f_code is not acheckpoint_superseded.__code__:
                 raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
         result = await self.backing.aget_tuple(config)
         if (
             self.require_exact_checkpoint_id
-            and config.get("configurable", {}).get("checkpoint_id")
+            and configurable.get("checkpoint_id")
             and result is None
         ):
             raise ExactCheckpointNotFoundError(
@@ -234,7 +287,8 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
                     operation.metadata,
                     operation.new_versions,
                 )
-                checkpoint_id = config["configurable"]["checkpoint_id"]
+                if _scope(config)[1] == batch.checkpoint_ns:
+                    checkpoint_id = config["configurable"]["checkpoint_id"]
             else:
                 await saver.aput_writes(
                     operation.config, list(operation.writes), operation.task_id, operation.task_path

@@ -251,3 +251,37 @@ def test_ci_workflow_has_required_structure():
         assert any(command in step for step in backend_steps), command
     for command in ("npm ci", "npm run lint", "npm run typecheck", "npm run build"):
         assert any(command in step for step in frontend_steps), command
+
+
+@pytest.mark.parametrize(
+    ("layer", "forbidden"),
+    [
+        ("l2_application", ("langgraph", "langchain_core")),
+        ("l3_scenarios", ("rag_agent",)),
+        ("l4_capabilities", ("rag_agent",)),
+        (
+            "l3_scenarios/catalog/general_chat",
+            ("nexa.contracts.ports.knowledge", "nexa.l4_capabilities.knowledge"),
+        ),
+    ],
+)
+def test_scenario_layer_dependency_boundaries(layer, forbidden):
+    violations = []
+    for path in (BACKEND / "src/nexa" / layer).rglob("*.py"):
+        package = ".".join(path.parent.relative_to(BACKEND / "src").parts)
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    base = resolve_name("." * node.level + base, package)
+                modules = [base, *(f"{base}.{alias.name}" for alias in node.names)]
+            else:
+                continue
+            violations.extend(
+                (path, module)
+                for module in modules
+                if any(module == name or module.startswith(f"{name}.") for name in forbidden)
+            )
+    assert not violations

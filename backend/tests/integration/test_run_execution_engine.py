@@ -6,6 +6,7 @@ import sys
 from contextlib import aclosing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import NotRequired, TypedDict
 
 import psycopg
 import pytest
@@ -32,9 +33,11 @@ from nexa.contracts.run import (
     RunStatus,
     ScenarioManifest,
     ScenarioOutcome,
+    ScenarioRunContext,
     TransitionCommand,
 )
 from nexa.contracts.security import SecurityContext
+from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
 from nexa.l6_adapters.repositories.run_repo import PostgresRunRepository
 
@@ -1086,3 +1089,123 @@ async def test_frozen_registry_version_and_event_metadata(migrated_temp_db):
         )
         blocked = await worker.run_service.advance_run(TN, second.run.run_id, owner_id="worker")
         assert blocked.status is RunStatus.BLOCKED_VERSION
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_bridge_deferred_retry_rollback_and_exact_approval(migrated_temp_db, nested):
+    class State(TypedDict):
+        text: str
+        decision: NotRequired[str]
+
+    def review(state: State):
+        decision = interrupt(
+            {
+                "operation_id": "test-operation",
+                "logical_step": "test-approval",
+                "tool_name": "test-tool",
+                "tool_version": "1",
+                "target_resource": "test-target",
+                "arguments": {"text": state["text"]},
+            }
+        )
+        return {"decision": decision["decision"]}
+
+    def build(node):
+        builder = StateGraph(State)
+        builder.add_node("private_review", node)
+        builder.add_edge(START, "private_review")
+        builder.add_edge("private_review", END)
+        return builder.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph,
+                context,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: dict(context.snapshot.input_payload),
+                result_payload=lambda state: {"text": state["text"], "decision": state["decision"]},
+            )
+
+    graph = build(build(review) if nested else review)
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        created = await _create(worker, ctx, scene.scene_id)
+        run_id = created.run.run_id
+        thread = f"{TN}:{run_id}"
+        context = ScenarioRunContext("live", ctx, created.snapshot, run_id, created.run.session_id)
+        before = _runtime_counts(url)
+        first, retry = await asyncio.gather(*(scene.advance(context, None, None) for _ in range(2)))
+        assert first.kind == retry.kind == "wait_approval"
+        first_id = first.checkpoint_batch.latest_checkpoint_id
+        retry_id = retry.checkpoint_batch.latest_checkpoint_id
+        assert first_id and retry_id and first_id != retry_id
+        assert _runtime_counts(url) == before
+
+        lease = await repo.acquire_lease(TN, run_id, "worker", 30, 0)
+
+        async def force_rollback(_conn, _):
+            raise WindowAFault("rollback bridge checkpoint and approval event")
+
+        repo.before_commit_hook = force_rollback
+        with pytest.raises(WindowAFault):
+            await repo.commit_transition(
+                _command(
+                    lease,
+                    next_status=RunStatus.WAITING_APPROVAL,
+                    checkpoint_batch=first.checkpoint_batch,
+                    approval_draft=first.approval_draft,
+                    candidate_events=(CandidateEvent("scenario.paused"),),
+                )
+            )
+        repo.before_commit_hook = None
+        assert _runtime_counts(url) == before
+
+        paused = await repo.commit_transition(
+            _command(
+                lease,
+                next_status=RunStatus.WAITING_APPROVAL,
+                checkpoint_batch=retry.checkpoint_batch,
+                approval_draft=retry.approval_draft,
+            )
+        )
+        assert paused.checkpoint_id == retry_id
+        assert paused.approval_id
+        with pytest.raises(ExactCheckpointNotFoundError):
+            await repo.saver.aget_tuple(_config(thread, first_id))
+        # A newer checkpoint on the same thread must not replace the run's exact pointer.
+        other = await _batch(repo.saver, thread)
+        async with repo._conn() as conn, conn.transaction():
+            await repo.saver.flush(conn, other)
+        assert other.latest_checkpoint_id > retry_id
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=paused.approval_id,
+            decision="approved",
+            expected_state_version=paused.new_state_version,
+            interrupt_id=retry.approval_draft.interrupt_id,
+        )
+        await _drain(worker.worker_runtime)
+        saved = await repo.get_run(TN, run_id)
+        assert saved.status is RunStatus.SUCCEEDED
+        assert saved.result_payload == {"text": "saved", "decision": "approved"}
+        assert await repo.list_unconsumed_signals(TN, run_id) == ()
+        events = await repo.list_events_after(TN, run_id, 0)
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            "run.succeeded",
+        ]
+        assert "private_review" not in repr(events)
