@@ -8,7 +8,7 @@ from psycopg import AsyncConnection, sql
 from psycopg.rows import DictRow
 
 from nexa.contracts.errors import ChatSessionBusyError, ResourceNotFoundError
-from nexa.contracts.run import TERMINAL_RUN_STATUSES, ChatSessionRecord, RunStatus
+from nexa.contracts.run import TERMINAL_RUN_STATUSES, ChatSessionRecord
 from nexa.contracts.security import SecurityContext
 
 _CHAT_SCENES = ["general_chat", "knowledge_qa"]
@@ -46,7 +46,12 @@ class PostgresChatCompatibility:
             raise ChatSessionBusyError("该会话正在生成回答，请稍后再试。")
 
     async def prepare_create(
-        self, conn: AsyncConnection[DictRow], session: ChatSessionRecord, *, compat: bool
+        self,
+        conn: AsyncConnection[DictRow],
+        session: ChatSessionRecord,
+        *,
+        compat: bool,
+        scene_id: str,
     ) -> bool:
         legacy = await (
             await conn.execute(
@@ -85,7 +90,12 @@ class PostgresChatCompatibility:
             ).fetchone()
             if not owner or owner["principal_id"] != session.principal_id:
                 raise ResourceNotFoundError("会话不存在。")
-        if compat or legacy or await self._has_chat_turns(conn, session):
+        if (
+            compat
+            or legacy
+            or scene_id in _CHAT_SCENES
+            or await self._has_chat_turns(conn, session)
+        ):
             await self._require_idle(conn, session)
         return legacy is not None
 
@@ -145,7 +155,12 @@ class PostgresChatCompatibility:
             )
 
     async def _turns(
-        self, conn: AsyncConnection[DictRow], session: ChatSessionRecord, limit: int | None
+        self,
+        conn: AsyncConnection[DictRow],
+        session: ChatSessionRecord,
+        limit: int | None,
+        *,
+        successful_only: bool = False,
     ) -> list[dict[str, Any]]:
         rows = await (
             await conn.execute(
@@ -157,12 +172,23 @@ class PostgresChatCompatibility:
                            LEFT JOIN {} old USING (session_id)
                            WHERE (r.tenant_id,r.session_id,r.principal_id)=(%s,%s,%s)
                              AND p.manifest_jsonb->>'scene_id'=ANY(%s)
+                             AND (NOT %s OR
+                                  (r.status='succeeded'
+                                   AND p.manifest_jsonb #>> '{{input_payload,question}}'
+                                       IS NOT NULL))
                              AND (old.session_id IS NULL OR
                                   (old.owner_id::text=r.principal_id
                                    AND old.state IN ('ready','running')))
                            ORDER BY r.created_at DESC,r.run_id DESC LIMIT %s"""
                 ).format(self._legacy),
-                (session.tenant_id, session.session_id, session.principal_id, _CHAT_SCENES, limit),
+                (
+                    session.tenant_id,
+                    session.session_id,
+                    session.principal_id,
+                    _CHAT_SCENES,
+                    successful_only,
+                    limit,
+                ),
             )
         ).fetchall()
         return list(reversed(rows))
@@ -174,20 +200,34 @@ class PostgresChatCompatibility:
         legacy_messages: list[dict[str, Any]] | None,
     ) -> list[dict[str, Any]]:
         messages = list(legacy_messages or ())
-        for row in await self._turns(conn, session, 4):
-            if row["status"] == RunStatus.SUCCEEDED and isinstance(row["question"], str):
-                messages.extend(
-                    (
-                        {"role": "user", "content": row["question"]},
-                        {
-                            "role": "assistant",
-                            "content": (row["result_payload"] or {}).get("answer", ""),
-                        },
-                    )
+        for row in await self._turns(conn, session, 4, successful_only=True):
+            messages.extend(
+                (
+                    {"role": "user", "content": row["question"]},
+                    {
+                        "role": "assistant",
+                        "content": (row["result_payload"] or {}).get("answer", ""),
+                    },
                 )
+            )
         return [
             {"role": message["role"], "content": message["content"]} for message in messages[-8:]
         ]
+
+    async def is_deleted(self, tenant_id: str, session_id: str, principal_id: str) -> bool:
+        if tenant_id != self.tenant_id:
+            return False
+        async with self._connection() as conn:
+            tombstone = await (
+                await conn.execute(
+                    sql.SQL(
+                        """SELECT 1 FROM {} WHERE session_id=%s AND owner_id::text=%s
+                           AND state IN ('deleting','deleted')"""
+                    ).format(self._legacy),
+                    (session_id, principal_id),
+                )
+            ).fetchone()
+        return tombstone is not None
 
     async def begin_delete(
         self,

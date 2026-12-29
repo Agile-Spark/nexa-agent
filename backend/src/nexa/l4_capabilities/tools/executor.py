@@ -79,25 +79,33 @@ class ToolExecutor:
             await self._audit.append(ctx, action, resource, "error", audit_fields)
             raise
 
+        audit_result = "error"
+        handler_cancelled = False
         try:
             result = await tool.handler(ctx, args)
+            audit_result = "ok"
+            return result
         except asyncio.CancelledError:
+            handler_cancelled = True
+            raise
+        finally:
+            # Every entered handler gets one audit attempt. Delay cancellation until it finishes.
             audit = asyncio.create_task(
-                self._audit.append(ctx, action, resource, "error", audit_fields)
+                self._audit.append(ctx, action, resource, audit_result, audit_fields)
             )
+            cancellation = None
             while True:
                 try:
                     await asyncio.shield(audit)
                     break
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as exc:
                     if audit.cancelled():
-                        break
+                        raise
+                    cancellation = cancellation or exc
                 except Exception:
+                    if not handler_cancelled and cancellation is None:
+                        raise
                     logger.exception("Failed to audit cancelled tool execution")
                     break
-            raise
-        except Exception:
-            await self._audit.append(ctx, action, resource, "error", audit_fields)
-            raise
-        await self._audit.append(ctx, action, resource, "ok", audit_fields)
-        return result
+            if cancellation is not None:
+                raise cancellation

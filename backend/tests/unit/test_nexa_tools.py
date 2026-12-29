@@ -168,12 +168,19 @@ async def test_strict_validator_cannot_mutate_arguments_past_json_schema():
     assert arguments == {"value": 4}
 
 
-async def test_cancelled_handler_is_audited_even_if_cancellation_repeats():
+@pytest.mark.parametrize(
+    ("outcome", "audit_result"), [("ok", "ok"), ("error", "error"), ("cancelled", "error")]
+)
+async def test_tool_outcome_is_audited_even_if_cancellation_repeats(outcome, audit_result):
     entered, auditing, finish_audit = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def handler(ctx, args):
         entered.set()
-        await asyncio.Future()
+        if outcome == "cancelled":
+            await asyncio.Future()
+        if outcome == "error":
+            raise RuntimeError("handler failed")
+        return {"output": 2}
 
     async def append(ctx, row):
         auditing.set()
@@ -189,8 +196,12 @@ async def test_cancelled_handler_is_audited_even_if_cancellation_repeats():
     try:
         async with asyncio.timeout(3):
             await entered.wait()
-            task.cancel()
+            if outcome == "cancelled":
+                task.cancel()
             await auditing.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
             task.cancel()
             await asyncio.sleep(0)
             assert not task.done()
@@ -204,5 +215,5 @@ async def test_cancelled_handler_is_audited_even_if_cancellation_repeats():
 
     audit.append.assert_awaited_once()
     row = audit.append.await_args.args[1]
-    assert row["result"] == "error"
+    assert row["result"] == audit_result
     assert row["action"] == "tool:execute:sample"

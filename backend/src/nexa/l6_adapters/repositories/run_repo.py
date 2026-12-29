@@ -256,7 +256,9 @@ class PostgresRunRepository:
                     raise ControlStoreUnavailableError("conflicting run missing")
                 return replay
             if not create_session and chat and tenant_id == chat.tenant_id:
-                has_legacy = await chat.prepare_create(conn, session, compat=chat_compat)
+                has_legacy = await chat.prepare_create(
+                    conn, session, compat=chat_compat, scene_id=snapshot.scene_id
+                )
                 if chat_compat:
                     legacy = (
                         await legacy_chat_history() if has_legacy and legacy_chat_history else None

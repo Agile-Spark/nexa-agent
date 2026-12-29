@@ -223,9 +223,19 @@ async def test_default_compat_sse_json_knowledge_and_reopen(
             assert legacy_memory == [
                 {"role": message["role"], "content": message["content"]} for message in previous[:2]
             ]
-        for id_, target in ((session, path), (legacy_id, legacy_path)):
+        for id_, target, run_id in (
+            (session, path, body["run_id"]),
+            (legacy_id, legacy_path, category_priority.json()["run_id"]),
+        ):
+            events_path = f"/runs/{run_id}/events"
+            replay = await employee.get(events_path)
+            assert replay.status_code == 200
+            assert ANSWER in replay.text
             assert (await employee.delete(target)).status_code == 204
             assert (await employee.get(f"{target}/messages")).status_code == 404
+            replay = await employee.get(events_path)
+            assert replay.status_code == 404
+            assert ANSWER not in replay.text
             assert (
                 await employee.post("/chat", json={"question": "你好", "session_id": id_})
             ).status_code == 404
@@ -379,6 +389,67 @@ async def test_busy_disconnect_and_timeout_leave_run_to_worker(
             assert blocked.status_code == 409, blocked.text
             await _drain(worker)
         assert (await employee.get(f"/chat/sessions/{session}/messages")).status_code == 200
+
+
+async def test_first_chat_run_cannot_enter_busy_runtime_session(kb_settings, offline_models):
+    offline_models(OfflineProvider("standard"))
+    async with _browsers(kb_settings) as (_, employee, _):
+        first = await employee.post("/runs", json={"scene_id": "runtime_check", "input": {}})
+        assert first.status_code == 202, first.text
+        session = first.json()["session_id"]
+        via_chat = await employee.post(
+            "/chat", json={"question": "你好", "session_id": session}, headers=JSON
+        )
+        assert via_chat.status_code == 409, via_chat.text
+        for scene in ("general_chat", "knowledge_qa"):
+            via_runs = await employee.post(
+                "/runs",
+                json={"scene_id": scene, "session_id": session, "input": {"question": "你好"}},
+            )
+            assert via_runs.status_code == 409, via_runs.text
+        with psycopg.connect(kb_settings.database_url) as conn:
+            assert conn.execute(
+                "SELECT run_id,status FROM runtime.runs WHERE session_id=%s", (session,)
+            ).fetchall() == [(first.json()["run_id"], "queued")]
+
+
+async def test_failed_chat_turns_do_not_displace_successful_memory(kb_settings, offline_models):
+    class SelectivelyFailingProvider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            if request.messages[-1]["content"] == "早上好":
+                raise ModelRequestError("controlled failure")
+            return await super().acomplete(request, deployment=deployment)
+
+    offline_models(SelectivelyFailingProvider("standard"))
+    url = kb_settings.database_url
+    async with _browsers(kb_settings) as (_, employee, _):
+        worker = _worker(kb_settings)
+        async with worker.open():
+            first = await _ask(employee, worker, url, {"question": "你好"})
+            assert first.status_code == 200, first.text
+            session = first.json()["session_id"]
+            for _ in range(4):
+                failure = await _ask(
+                    employee, worker, url, {"question": "早上好", "session_id": session}
+                )
+                assert failure.status_code == 500, failure.text
+            last = await _ask(employee, worker, url, {"question": "谢谢", "session_id": session})
+            assert last.status_code == 200, last.text
+
+        with psycopg.connect(url) as conn:
+            assert conn.execute(
+                """SELECT status FROM runtime.runs WHERE session_id=%s ORDER BY created_at""",
+                (session,),
+            ).fetchall() == [("succeeded",), *[("failed",)] * 4, ("succeeded",)]
+            history = conn.execute(
+                """SELECT manifest_jsonb #> '{input_payload,history}'
+                   FROM runtime.run_snapshots WHERE run_id=%s""",
+                (last.json()["run_id"],),
+            ).fetchone()[0]
+        assert history == [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": ANSWER},
+        ]
 
 
 async def test_run_creation_reads_history_after_concurrent_chat_commit(
