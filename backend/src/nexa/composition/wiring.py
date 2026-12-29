@@ -13,6 +13,7 @@ from ..contracts.model import ModelDeploymentSpec
 from ..contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
 from ..contracts.run import Scenario
 from ..l5_model_gateway import ModelGateway, ModelHook, ModelRouter
+from ..l3_scenarios.catalog.general_chat import GeneralChatScenario
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
 from ..l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
@@ -154,8 +155,10 @@ def build_container(
         session_service = SessionService(run_store)
         event_relay = EventRelay(run_store, max_attempts=settings.event_relay_max_attempts)
         if scenario_registry is None:
-            scenario = ControlledScenario(saver)
-            scenario_registry = {scenario.scene_id: {scenario.scene_version: scenario}}
+            scenarios = (ControlledScenario(saver), GeneralChatScenario(model_gateway, saver))
+            scenario_registry = {
+                scenario.scene_id: {scenario.scene_version: scenario} for scenario in scenarios
+            }
         run_service = RunService(
             run_store,
             session_service,

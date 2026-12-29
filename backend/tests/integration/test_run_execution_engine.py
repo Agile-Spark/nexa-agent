@@ -4,8 +4,10 @@ import asyncio
 import os
 import sys
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from threading import Lock
+from typing import NotRequired, TypedDict
 
 import psycopg
 import pytest
@@ -32,9 +34,11 @@ from nexa.contracts.run import (
     RunStatus,
     ScenarioManifest,
     ScenarioOutcome,
+    ScenarioRunContext,
     TransitionCommand,
 )
 from nexa.contracts.security import SecurityContext
+from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
 from nexa.l6_adapters.repositories.run_repo import PostgresRunRepository
 
@@ -1086,3 +1090,536 @@ async def test_frozen_registry_version_and_event_metadata(migrated_temp_db):
         )
         blocked = await worker.run_service.advance_run(TN, second.run.run_id, owner_id="worker")
         assert blocked.status is RunStatus.BLOCKED_VERSION
+
+
+@pytest.mark.parametrize(("nested", "pause_again"), [(False, False), (True, False), (True, True)])
+async def test_bridge_deferred_retry_rollback_and_exact_approval(
+    migrated_temp_db, nested, pause_again
+):
+    class State(TypedDict):
+        text: str
+        decision: NotRequired[str]
+
+    def review(state: State):
+        decision = interrupt(
+            {
+                "operation_id": "test-operation",
+                "logical_step": "test-approval",
+                "tool_name": "test-tool",
+                "tool_version": "1",
+                "target_resource": "test-target",
+                "arguments": {"text": state["text"]},
+            }
+        )
+        return {"decision": decision["decision"]}
+
+    def build(node, *, checkpointer=None):
+        builder = StateGraph(State)
+        builder.add_node("private_review", node)
+        builder.add_edge(START, "private_review")
+        if checkpointer and pause_again:
+            builder.add_node("review_again", review)
+            builder.add_edge("private_review", "review_again")
+            builder.add_edge("review_again", END)
+        else:
+            builder.add_edge("private_review", END)
+        return builder.compile(checkpointer=checkpointer)
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph,
+                context,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: dict(context.snapshot.input_payload),
+                result_payload=lambda state: {"text": state["text"], "decision": state["decision"]},
+            )
+
+    graph = build(build(review, checkpointer=True) if nested else review)
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        created = await _create(worker, ctx, scene.scene_id)
+        run_id = created.run.run_id
+        thread = f"{TN}:{run_id}"
+        context = ScenarioRunContext("live", ctx, created.snapshot, run_id, created.run.session_id)
+        before = _runtime_counts(url)
+        first, retry = await asyncio.gather(*(scene.advance(context, None, None) for _ in range(2)))
+        assert first.kind == retry.kind == "wait_approval"
+        first_id = first.checkpoint_batch.latest_checkpoint_id
+        retry_id = retry.checkpoint_batch.latest_checkpoint_id
+        assert first_id and retry_id and first_id != retry_id
+        assert _runtime_counts(url) == before
+
+        lease = await repo.acquire_lease(TN, run_id, "worker", 30, 0)
+
+        async def force_rollback(_conn, _):
+            raise WindowAFault("rollback bridge checkpoint and approval event")
+
+        repo.before_commit_hook = force_rollback
+        with pytest.raises(WindowAFault):
+            await repo.commit_transition(
+                _command(
+                    lease,
+                    next_status=RunStatus.WAITING_APPROVAL,
+                    checkpoint_batch=first.checkpoint_batch,
+                    approval_draft=first.approval_draft,
+                    candidate_events=(CandidateEvent("scenario.paused"),),
+                )
+            )
+        repo.before_commit_hook = None
+        assert _runtime_counts(url) == before
+
+        paused = await repo.commit_transition(
+            _command(
+                lease,
+                next_status=RunStatus.WAITING_APPROVAL,
+                checkpoint_batch=retry.checkpoint_batch,
+                approval_draft=retry.approval_draft,
+            )
+        )
+        assert paused.checkpoint_id == retry_id
+        assert paused.approval_id
+        with pytest.raises(ExactCheckpointNotFoundError):
+            await repo.saver.aget_tuple(_config(thread, first_id))
+        if nested:
+            host = repo.saver.backing
+            saved = [item async for item in host.alist({"configurable": {"thread_id": thread}})]
+            child = next(item for item in saved if item.config["configurable"]["checkpoint_ns"])
+            ns = child.config["configurable"]["checkpoint_ns"]
+            assert child.checkpoint["channel_values"]["text"] == "saved"
+            assert any(channel == "__interrupt__" for _, channel, _ in child.pending_writes)
+            changed = empty_checkpoint()
+            changed["channel_versions"] = dict(child.checkpoint["channel_versions"])
+            changed["channel_values"] = {**child.checkpoint["channel_values"], "text": "alternate"}
+            changed["versions_seen"] = child.checkpoint["versions_seen"]
+            changed["channel_versions"]["text"] = host.get_next_version(
+                child.checkpoint["channel_versions"]["text"], None
+            )
+            alternate = await host.aput(
+                child.config, changed, child.metadata, {"text": changed["channel_versions"]["text"]}
+            )
+            for task, channel, value in child.pending_writes:
+                if channel == "__interrupt__":
+                    await host.aput_writes(alternate, [(channel, value)], task)
+            alternate_head = await host.aget_tuple(_config(thread, namespace=ns))
+            assert alternate_head.config == alternate
+            assert alternate_head.checkpoint["channel_values"]["text"] == "alternate"
+            assert any(
+                channel == "__interrupt__" and value[0].id == retry.approval_draft.interrupt_id
+                for _, channel, value in alternate_head.pending_writes
+            )
+
+            session = repo.saver.open_session(thread, retry_id)
+            with pytest.raises(ExactCheckpointRequiredError):
+                await anext(session.alist(_config("other-thread", namespace=ns)))
+            with pytest.raises(ExactCheckpointRequiredError):
+                await anext(
+                    session.alist(
+                        _config(thread, namespace=ns), before=_config("other-thread", retry_id)
+                    )
+                )
+            history = [
+                item
+                async for item in session.alist(
+                    _config(thread, namespace=ns), before=alternate, limit=1
+                )
+            ]
+            assert [item.config for item in history] == [child.config]
+            earlier = [
+                item
+                async for item in session.alist(
+                    _config(thread, namespace=ns), before=child.config, limit=1
+                )
+            ]
+            assert [item.config for item in earlier] == [child.parent_config]
+
+            # A no-signal replay must pause again, with a fresh staged root.
+            replay = await scene.advance(context, retry_id, None)
+            assert replay.kind == "wait_approval"
+            assert replay.approval_draft.arguments == {"text": "saved"}
+            assert replay.checkpoint_batch.latest_checkpoint_id != retry_id
+            assert (await host.aget_tuple(_config(thread, namespace=ns))).config == alternate
+
+        # A newer checkpoint on the same thread must not replace the run's exact pointer.
+        other = await _batch(repo.saver, thread)
+        async with repo._conn() as conn, conn.transaction():
+            await repo.saver.flush(conn, other)
+        assert other.latest_checkpoint_id > retry_id
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=paused.approval_id,
+            decision="approved",
+            expected_state_version=paused.new_state_version,
+            interrupt_id=retry.approval_draft.interrupt_id,
+        )
+        await _drain(worker.worker_runtime)
+        saved = await repo.get_run(TN, run_id)
+        if pause_again:
+            assert saved.status is RunStatus.WAITING_APPROVAL
+            assert saved.checkpoint_id == retry_id
+            events = await repo.list_events_after(TN, run_id, 0)
+            second_approval = events[-1].payload
+            assert events[-1].event_type == "approval.requested"
+            assert second_approval["interrupt_id"] != retry.approval_draft.interrupt_id
+            await worker.run_service.submit_approval_decision(
+                ctx,
+                run_id=run_id,
+                approval_id=second_approval["approval_id"],
+                decision="approved",
+                expected_state_version=saved.state_version,
+                interrupt_id=second_approval["interrupt_id"],
+            )
+            await _drain(worker.worker_runtime)
+            saved = await repo.get_run(TN, run_id)
+        assert saved.status is RunStatus.SUCCEEDED
+        assert saved.result_payload == {"text": "saved", "decision": "approved"}
+        assert await repo.list_unconsumed_signals(TN, run_id) == ()
+        events = await repo.list_events_after(TN, run_id, 0)
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            *(["approval.requested", "approval.decided"] if pause_again else []),
+            "run.succeeded",
+        ]
+        assert "private_review" not in repr(events)
+
+
+async def test_bridge_reads_persistent_subgraph_writes_within_one_advance(migrated_temp_db):
+    class State(TypedDict):
+        iterations: int
+        observed: NotRequired[int]
+
+    class ChildState(State):
+        private_count: NotRequired[int]
+
+    def increment(state: ChildState):
+        counter = state.get("private_count", 0) + 1
+        return {
+            "private_count": counter,
+            "observed": counter,
+            "iterations": state["iterations"] + 1,
+        }
+
+    child = StateGraph(ChildState, input_schema=State, output_schema=State)
+    child.add_node("increment", increment)
+    child.add_edge(START, "increment")
+    child.add_edge("increment", END)
+    parent = StateGraph(State)
+    parent.add_node("counter", child.compile(checkpointer=True))
+    parent.add_edge(START, "counter")
+    parent.add_conditional_edges(
+        "counter", lambda state: "counter" if state["iterations"] < 2 else END
+    )
+    graph = parent.compile()
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    worker = _worker(url)
+    async with worker.worker_runtime.open():
+        created = await _create(worker, ctx)
+        run_id = created.run.run_id
+        context = ScenarioRunContext("live", ctx, created.snapshot, run_id)
+        saver = worker.run_store.saver
+        before = _runtime_counts(url)
+        bridge = LangGraphScenarioBridge(saver)
+        first, second = await asyncio.gather(
+            *(
+                bridge.advance(
+                    graph,
+                    context,
+                    None,
+                    None,
+                    initial_input=lambda: {"iterations": 0},
+                    result_payload=lambda state: {"observed": state["observed"]},
+                )
+                for _ in range(2)
+            )
+        )
+        assert first.kind == second.kind == "succeeded"
+        assert first.result_payload == second.result_payload == {"observed": 2}
+        assert (
+            first.checkpoint_batch.latest_checkpoint_id
+            != second.checkpoint_batch.latest_checkpoint_id
+        )
+        assert _runtime_counts(url) == before
+
+
+async def test_bridge_keeps_persistent_subgraph_across_root_approvals(migrated_temp_db):
+    class State(TypedDict):
+        observed: NotRequired[int]
+
+    class ChildState(State):
+        private_count: NotRequired[int]
+
+    def increment(state: ChildState):
+        count = state.get("private_count", 0) + 1
+        return {"private_count": count, "observed": count}
+
+    def review(_state: State):
+        interrupt(_draft())
+        return {}
+
+    child = StateGraph(ChildState, input_schema=State, output_schema=State)
+    child.add_node("increment", increment)
+    child.add_edge(START, "increment")
+    child.add_edge("increment", END)
+    parent = StateGraph(State)
+    parent.add_node("counter", child.compile(checkpointer=True))
+    parent.add_node("review_a", review)
+    parent.add_node("review_b", review)
+    parent.add_edge(START, "counter")
+    parent.add_conditional_edges(
+        "counter", lambda state: "review_a" if state["observed"] == 1 else END
+    )
+    parent.add_edge("review_a", "review_b")
+    parent.add_edge("review_b", "counter")
+    graph = parent.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph, context, checkpoint_id, signal, initial_input=dict, result_payload=dict
+            )
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        run_id = (await _create(worker, ctx, scene.scene_id)).run.run_id
+        thread = f"{TN}:{run_id}"
+        await _drain(worker.worker_runtime)
+        first_heads = None
+        root_ids = []
+        for _ in range(2):
+            saved = await repo.get_run(TN, run_id)
+            assert saved.status is RunStatus.WAITING_APPROVAL
+            root = await repo.saver.aget_tuple(_config(thread, saved.checkpoint_id))
+            heads = root.metadata["nexa_subgraph_heads"]
+            assert list(heads) == ["counter"]
+            if first_heads is None:
+                first_heads = heads
+            assert heads == first_heads
+            root_ids.append(saved.checkpoint_id)
+            events = await repo.list_events_after(TN, run_id, 0)
+            assert events[-1].event_type == "approval.requested"
+            approval = events[-1].payload
+            await worker.run_service.submit_approval_decision(
+                ctx,
+                run_id=run_id,
+                approval_id=approval["approval_id"],
+                decision="approved",
+                expected_state_version=saved.state_version,
+                interrupt_id=approval["interrupt_id"],
+            )
+            await _drain(worker.worker_runtime)
+
+        assert root_ids[0] != root_ids[1]
+        saved = await repo.get_run(TN, run_id)
+        assert saved.status is RunStatus.SUCCEEDED
+        assert saved.result_payload == {"observed": 2}
+        root = await repo.saver.aget_tuple(_config(thread, saved.checkpoint_id))
+        assert root.metadata["nexa_subgraph_heads"]["counter"] != first_heads["counter"]
+        events = await repo.list_events_after(TN, run_id, 0)
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            "approval.requested",
+            "approval.decided",
+            "run.succeeded",
+        ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "nul_reason", "surrogate_reason", "large_integer", "unsupported_extra", "uncopyable"],
+)
+async def test_bridge_approval_validates_storage_and_preserves_expiry(migrated_temp_db, case):
+    expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    draft = replace(
+        _draft(),
+        expires_at=expires_at,
+        reason={"nul_reason": "invalid\x00reason", "surrogate_reason": "invalid\ud800reason"}.get(
+            case, "review"
+        ),
+        arguments={"amount": 1 << 80} if case == "large_integer" else {},
+    )
+    if case in ("unsupported_extra", "uncopyable"):
+        payload = {**asdict(draft), "extra": Lock() if case == "uncopyable" else object()}
+    else:
+        payload = draft
+
+    class State(TypedDict):
+        text: str
+
+    def review(state: State):
+        interrupt(payload)
+        return state
+
+    builder = StateGraph(State)
+    builder.add_node("review", review)
+    builder.add_edge(START, "review")
+    builder.add_edge("review", END)
+    graph = builder.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph,
+                context,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: dict(context.snapshot.input_payload),
+                result_payload=dict,
+            )
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        created = await _create(worker, ctx, scene.scene_id)
+        run_id = created.run.run_id
+        await _drain(worker.worker_runtime)
+        saved = await repo.get_run(TN, run_id)
+        events = await repo.list_events_after(TN, run_id, 0)
+        with psycopg.connect(url) as conn:
+            approvals = conn.execute(
+                "SELECT expires_at FROM runtime.approvals WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchall()
+        if case != "valid":
+            assert saved.status is RunStatus.FAILED
+            assert saved.checkpoint_id is None
+            assert approvals == []
+            assert [event.event_type for event in events] == ["run.queued", "run.failed"]
+            assert events[-1].payload == {"error_code": "approval_mismatch"}
+        else:
+            assert saved.status is RunStatus.WAITING_APPROVAL
+            assert approvals == [(expires_at,)]
+            assert events[-1].event_type == "approval.requested"
+            assert events[-1].payload["reason"] == "review"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])
+@pytest.mark.parametrize(
+    "case", ["valid", "large_resume_integer", "unencodable_write", "invalid_jsonb"]
+)
+async def test_bridge_resume_commits_terminal_event(migrated_temp_db, nested, case):
+    class State(TypedDict):
+        text: str
+        observed: NotRequired[int]
+        extra: NotRequired[object]
+
+    consumed = []
+
+    def review(_state: State):
+        reply = interrupt(_draft())
+        consumed.append(reply)
+        if case == "unencodable_write":
+            return {"extra": object()}
+        if case == "invalid_jsonb":
+            return {"extra": "invalid\x00text"}
+        return {"observed": reply["amount"]}
+
+    builder = StateGraph(State)
+    builder.add_node("review", review)
+    builder.add_edge(START, "review")
+    builder.add_edge("review", END)
+    if nested:
+        parent = StateGraph(State)
+        parent.add_node("child", builder.compile(checkpointer=True))
+        parent.add_edge(START, "child")
+        parent.add_edge("child", END)
+        graph = parent.compile()
+    else:
+        graph = builder.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph,
+                context,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: dict(context.snapshot.input_payload),
+                result_payload=lambda state: {"observed": state.get("observed")},
+            )
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        run_id = (await _create(worker, ctx, scene.scene_id)).run.run_id
+        await _drain(worker.worker_runtime)
+        waiting = await repo.get_run(TN, run_id)
+        assert waiting.status is RunStatus.WAITING_APPROVAL
+        events = await repo.list_events_after(TN, run_id, 0)
+        approval = events[-1].payload
+        before = _runtime_counts(url)[:4]
+        amount = 1 << 80 if case == "large_resume_integer" else 50
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=approval["approval_id"],
+            decision="approved",
+            expected_state_version=waiting.state_version,
+            interrupt_id=approval["interrupt_id"],
+            payload={"amount": amount},
+        )
+        await _drain(worker.worker_runtime)
+
+        saved = await repo.get_run(TN, run_id)
+        events = await repo.list_events_after(TN, run_id, 0)
+        terminal = "run.succeeded" if case == "valid" else "run.failed"
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            terminal,
+        ]
+        if case == "valid":
+            assert saved.status is RunStatus.SUCCEEDED
+            assert saved.result_payload == {"observed": 50}
+            assert saved.checkpoint_id != waiting.checkpoint_id
+        else:
+            assert saved.status is RunStatus.FAILED
+            error = "approval_mismatch" if case == "large_resume_integer" else "checkpoint_encoding"
+            assert events[-1].payload == {"error_code": error}
+            assert saved.checkpoint_id == waiting.checkpoint_id
+            assert _runtime_counts(url)[:4] == before
+        assert [reply["amount"] for reply in consumed] == (
+            [] if case == "large_resume_integer" else [50]
+        )

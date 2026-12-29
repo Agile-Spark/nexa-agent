@@ -217,7 +217,18 @@ class CheckpointBatchPort(Protocol):
     def latest_checkpoint_id(self) -> str | None: ...
 
 
+class ScenarioCheckpointSession(Protocol):
+    @property
+    def saver(self) -> object: ...
+
+    def take_batch(self, *, thread_id: str) -> CheckpointBatchPort: ...
+
+
 class ScenarioCheckpointPort(Protocol):
+    def open_session(
+        self, thread_id: str, checkpoint_id: str | None
+    ) -> ScenarioCheckpointSession: ...
+
     async def stage_checkpoint(
         self,
         thread_id: str,

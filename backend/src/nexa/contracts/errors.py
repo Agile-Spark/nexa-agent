@@ -59,6 +59,10 @@ class ControlStoreUnavailableError(DomainError):
     code = "control_store_unavailable"
 
 
+class CheckpointEncodingError(DomainError):
+    code = "checkpoint_encoding"
+
+
 class ExactCheckpointRequiredError(DomainError):
     code = "exact_checkpoint_required"
 

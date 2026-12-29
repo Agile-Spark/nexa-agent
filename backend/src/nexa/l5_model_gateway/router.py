@@ -192,7 +192,15 @@ class ModelRouter:
         raise CircuitBreakerOpenError(f"All {capability} deployments for {model!r} are open")
 
     @asynccontextmanager
-    async def record(self, attempt: _Attempt, ledger: LedgerRecorder, run_id: str, call_id: str):
+    async def record(
+        self,
+        attempt: _Attempt,
+        ledger: LedgerRecorder,
+        run_id: str,
+        call_id: str,
+        *,
+        on_usage: Callable[[Usage], None] | None = None,
+    ):
         try:
             try:
                 yield
@@ -215,3 +223,7 @@ class ModelRouter:
                 attempt.usage,
                 attempt.error,
             )
+            if on_usage is not None and not isinstance(
+                attempt.error, (asyncio.CancelledError, GeneratorExit)
+            ):
+                on_usage(attempt.usage)
