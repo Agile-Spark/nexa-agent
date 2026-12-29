@@ -285,3 +285,27 @@ def test_scenario_layer_dependency_boundaries(layer, forbidden):
                 if any(module == name or module.startswith(f"{name}.") for name in forbidden)
             )
     assert not violations
+
+
+def test_l2_has_no_scenario_graph_node_names():
+    from nexa.l3_scenarios.catalog.knowledge_qa.graphs.adaptive import build_adaptive_graph
+    from nexa.l3_scenarios.catalog.knowledge_qa.graphs.agentic import build_agentic_graph
+    from nexa.l3_scenarios.catalog.knowledge_qa.graphs.rag_qa import build_rag_graph
+
+    names = {"reply"}
+    for graph in (build_rag_graph(), build_adaptive_graph(), build_agentic_graph()):
+        names.update(set(graph.get_graph().nodes) - {"__start__", "__end__"})
+    violations = []
+    for path in (BACKEND / "src/nexa/l2_application").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                value = node.value
+            elif isinstance(node, ast.Name):
+                value = node.id
+            elif isinstance(node, ast.Attribute):
+                value = node.attr
+            else:
+                continue
+            if value in names:
+                violations.append((path, node.lineno, value))
+    assert not violations

@@ -1,7 +1,7 @@
 # ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -212,6 +212,16 @@ class CandidateEvent:
     causality_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ScenarioCompletion:
+    event: CandidateEvent
+    result_payload: Mapping[str, Any]
+
+
+# Runs after the lease and version checks, inside the terminal transaction.
+FinalizeSuccess = Callable[[], Awaitable[ScenarioCompletion]]
+
+
 class CheckpointBatchPort(Protocol):
     @property
     def latest_checkpoint_id(self) -> str | None: ...
@@ -251,6 +261,7 @@ class TransitionCommand:
     candidate_events: tuple[CandidateEvent | Mapping[str, Any], ...] = ()
     result_payload: Mapping[str, Any] | None = None
     next_job: EnqueueSpec | None = None
+    finalize_success: FinalizeSuccess | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +392,7 @@ class ScenarioOutcome:
     approval_draft: ApprovalDraft | None = None
     result_payload: Mapping[str, Any] | None = None
     error_code: str | None = None
+    finalize_success: FinalizeSuccess | None = None
 
 
 class Scenario(Protocol):

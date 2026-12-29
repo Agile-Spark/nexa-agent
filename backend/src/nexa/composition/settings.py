@@ -35,7 +35,15 @@ class NexaSettings:
     local_embedding_dim: int = 1024
     local_embedding_batch_size: int = 8
 
+    knowledge_tenant_id: str | None = None
+    knowledge_kb_id: str | None = None
+    knowledge_schema: str | None = None
+    knowledge_rerank_model: str | None = None
+
     def validate_runtime(self) -> None:
+        binding = (self.knowledge_tenant_id, self.knowledge_kb_id, self.knowledge_schema)
+        if any(binding) and not all(binding):
+            raise ValueError("knowledge requires an explicit tenant ID, KB ID and schema")
         intervals = (
             self.run_lease_ttl_seconds,
             self.lease_sweeper_interval_seconds,
@@ -76,6 +84,11 @@ class NexaSettings:
             or "local",
             embedding_model=(model_setting("RAG_EMBEDDING_MODEL") or "").strip() or "bge-m3",
             local_embedding_model_dir=model_dir,
+            knowledge_tenant_id=(model_setting("NEXA_KNOWLEDGE_TENANT_ID") or "").strip() or None,
+            knowledge_kb_id=(model_setting("NEXA_KNOWLEDGE_KB_ID") or "").strip() or None,
+            knowledge_schema=(model_setting("NEXA_KNOWLEDGE_SCHEMA") or "").strip() or None,
+            knowledge_rerank_model=(model_setting("NEXA_KNOWLEDGE_RERANK_MODEL") or "").strip()
+            or None,
             local_embedding_device=(model_setting("RAG_EMBED_DEVICE") or "").strip().lower()
             or "auto",
             local_embedding_dim=int(model_setting("RAG_EMBEDDING_DIM") or "1024"),

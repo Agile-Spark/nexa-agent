@@ -135,9 +135,10 @@ class ModelRouter:
         structured: bool = False,
         tools: bool = False,
         preflight: Callable[[ModelDeploymentSpec], object] | None = None,
+        before_attempt: Callable[[], object] | None = None,
     ) -> AsyncIterator[_Attempt]:
         groups = self._candidates(model, capability, structured=structured, tools=tools)
-        return self._attempts(model, capability, groups, preflight)
+        return self._attempts(model, capability, groups, preflight, before_attempt)
 
     async def _attempts(
         self,
@@ -145,6 +146,7 @@ class ModelRouter:
         capability: ModelCapability,
         groups: list[list[ModelDeploymentSpec]],
         preflight: Callable[[ModelDeploymentSpec], object] | None,
+        before_attempt: Callable[[], object] | None,
     ) -> AsyncIterator[_Attempt]:
         number = 0
         last_error = None
@@ -175,6 +177,8 @@ class ModelRouter:
                             continue
                     # A concurrent call can open the circuit during async preflight.
                     if self._available(circuit):
+                        if before_attempt is not None:
+                            before_attempt()
                         circuit.probing = circuit.opened_at is not None
                         break
                 else:

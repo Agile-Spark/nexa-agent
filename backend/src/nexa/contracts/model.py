@@ -26,6 +26,11 @@ class Usage:
     total_tokens: int = 0
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RerankUsage(Usage):
+    search_units: int
+
+
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
     model: str

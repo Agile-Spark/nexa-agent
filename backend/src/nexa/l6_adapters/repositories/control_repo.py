@@ -22,6 +22,7 @@ from nexa.contracts.security import (
     PrincipalRecord,
     SecurityContext,
 )
+from nexa.l6_adapters.db.transition_transaction import transition_connection
 
 
 def _principal(row: DictRow) -> PrincipalRecord:
@@ -55,7 +56,7 @@ class PostgresControlRepository:
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
         try:
-            transaction = self._transaction.get()
+            transaction = self._transaction.get() or transition_connection(self._database_url)
             if transaction is not None:
                 yield transaction
             else:
@@ -100,10 +101,10 @@ class PostgresControlRepository:
         return tuple(_principal(row) for row in rows)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
-        row = await self._one(
-            "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s",
-            (tenant_id, principal_id),
-        )
+        statement = "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
+        if transition_connection(self._database_url) is not None:
+            statement += " FOR SHARE"
+        row = await self._one(statement, (tenant_id, principal_id))
         return _principal(row) if row is not None else None
 
     async def get_principal_by_username_key(

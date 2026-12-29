@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import uuid4
 
-from nexa.contracts.errors import ResourceNotFoundError, StaleLease
+from nexa.contracts.errors import AuthorizationError, ResourceNotFoundError, StaleLease
+from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
     ApprovalDecisionCommand,
@@ -59,12 +61,14 @@ class RunService:
         *,
         scenario_registry: Mapping[str, Mapping[str, Scenario]],
         lease_ttl_seconds: float = 30.0,
+        control_store: ControlStorePort | None = None,
     ):
         self.run_store = run_store
         self.session_service = session_service
         self.event_relay = event_relay
         self.scenario_registry = scenario_registry
         self.lease_ttl_seconds = lease_ttl_seconds
+        self.control_store = control_store
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         return await self.run_store.get_run(tenant_id, run_id)
@@ -224,25 +228,23 @@ class RunService:
                 "blocked_version", candidate_events=(CandidateEvent("run.blocked_version"),)
             )
         else:
-            now = datetime.now(UTC)
-            context = ScenarioRunContext(
-                "resume" if run.checkpoint_id is not None else run.mode,
-                SecurityContext(
-                    tenant_id=tenant_id,
-                    principal_id=run.principal_id,
-                    actor_id=run.principal_id,
-                    roles=frozenset(),
-                    scopes=frozenset(),
-                    allowed_kb_ids=frozenset(),
-                    request_id=f"run:{run_id}",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=1),
-                ),
-                snapshot,
-                run_id,
-                run.session_id,
-            )
-            outcome = await scenario.advance(context, run.checkpoint_id, signal)
+            security = await self._scenario_security(run)
+            if security is None:
+                code = AuthorizationError.code
+                outcome = ScenarioOutcome(
+                    "failed",
+                    candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
+                    error_code=code,
+                )
+            else:
+                context = ScenarioRunContext(
+                    "resume" if run.checkpoint_id is not None else run.mode,
+                    security,
+                    snapshot,
+                    run_id,
+                    run.session_id,
+                )
+                outcome = await scenario.advance(context, run.checkpoint_id, signal)
         return TransitionCommand(
             tenant_id,
             run_id,
@@ -261,6 +263,48 @@ class RunService:
             next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
             if outcome.kind == "continue"
             else None,
+            finalize_success=self._terminal_finalize(run, outcome.finalize_success),
+        )
+
+    def _terminal_finalize(
+        self, run: RunRecord, finalize_success: Callable[[], Awaitable[Any]] | None
+    ) -> Callable[[], Awaitable[Any]] | None:
+        if finalize_success is None:
+            return None
+
+        async def finalize() -> Any:
+            if self.control_store is not None:
+                security = await self._scenario_security(run)
+                if security is None:
+                    raise AuthorizationError("knowledge index is not accessible")
+            return await finalize_success()
+
+        return finalize
+
+    async def _scenario_security(self, run: RunRecord) -> SecurityContext | None:
+        now = datetime.now(UTC)
+        context = SecurityContext(
+            tenant_id=run.tenant_id,
+            principal_id=run.principal_id,
+            actor_id=run.principal_id,
+            roles=frozenset(),
+            scopes=frozenset(),
+            allowed_kb_ids=frozenset(),
+            request_id=f"run:{run.run_id}",
+            issued_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+        if self.control_store is None:
+            return context
+        principal = await self.control_store.get_principal(run.tenant_id, run.principal_id)
+        if principal is None or principal.status != "active":
+            return None
+        return replace(
+            context,
+            principal_kind=principal.principal_kind,
+            roles=principal.roles,
+            scopes=principal.scopes,
+            allowed_kb_ids=principal.allowed_kb_ids,
         )
 
     async def submit_approval_decision(

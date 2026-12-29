@@ -124,3 +124,7 @@ class ToolArgumentsValidationError(ModelResponseError):
 
 class CircuitBreakerOpenError(ModelUnavailableError):
     code = "circuit_breaker_open"
+
+
+class KnowledgeStoreUnavailableError(DomainError):
+    code = "knowledge_store_unavailable"

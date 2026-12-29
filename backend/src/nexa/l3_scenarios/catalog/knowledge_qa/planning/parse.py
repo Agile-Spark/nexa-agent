@@ -1,0 +1,40 @@
+"""解析快路由、规划与 Agentic 决策。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from nexa.l3_scenarios.catalog.knowledge_qa.planning.types import INTENTS
+from nexa.l3_scenarios.catalog.knowledge_qa.planning.validate import normalize_action_fields
+from nexa.l3_scenarios.catalog.knowledge_qa.prompts import extract_json
+
+
+def parse_fast_route(text: str) -> dict[str, Any] | None:
+    data = extract_json(text)
+    if data is None:
+        intent = text.strip().strip('"')
+        return {"intent": intent, "needs_plan": False} if intent in INTENTS else None
+    intent = str(data.get("intent", "")).strip()
+    if intent not in INTENTS:
+        return None
+    needs_plan = bool(data.get("needs_plan")) if intent == "knowledge_qa" else False
+    return {"intent": intent, "needs_plan": needs_plan}
+
+
+def parse_plan_draft(text: str) -> dict[str, Any] | None:
+    return extract_json(text)
+
+
+def parse_agentic_decision(text: str) -> dict[str, Any] | None:
+    data = extract_json(text)
+    if not data:
+        return None
+    action = str(data.get("action", "")).strip()
+    if action == "finish":
+        return {"action": "finish"}
+    if action != "tool":
+        return None
+    name = str(data.get("name", "")).strip()
+    if name not in ("search_passages", "list_documents", "search_in_docs"):
+        return None
+    return {"action": "tool", "name": name, **normalize_action_fields(data)}
