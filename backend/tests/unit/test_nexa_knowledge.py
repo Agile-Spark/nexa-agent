@@ -1,0 +1,126 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+from nexa.contracts.errors import AuthorizationError, ModelUnavailableError
+from nexa.contracts.model import EmbedResponse, RerankHit, RerankResponse
+from nexa.contracts.security import SecurityContext
+from nexa.l4_capabilities.knowledge.service import KnowledgeService
+
+
+@pytest.fixture
+def ctx():
+    now = datetime.now(UTC)
+    return SecurityContext(
+        "tenant",
+        "one",
+        "one",
+        frozenset(),
+        frozenset(),
+        frozenset({"kb"}),
+        "req",
+        now,
+        now + timedelta(minutes=1),
+    )
+
+
+@pytest.fixture
+def dependencies():
+    reader, policy, gateway, audit = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+    policy.authorize.return_value = True
+    gateway.aembed.return_value = EmbedResponse(((1.0, 0.0),), "embed")
+    reader.retrieve.return_value = [
+        {"doc_id": "a", "chunk_id": "1", "title": "A", "text": "first"},
+        {"doc_id": "b", "chunk_id": "2", "title": "B", "text": "second"},
+    ]
+    reader.documents.return_value = [
+        {"doc_id": "a", "title": "制度附录", "category": "policy"},
+        {"doc_id": "b", "title": "制度", "category": "policy"},
+    ]
+    service = KnowledgeService(
+        reader,
+        policy,
+        gateway,
+        tenant_id="tenant",
+        kb_id="kb",
+        embedding_model="embed",
+        embedding_dim=2,
+        rerank_model="rank",
+        audit=audit,
+    )
+    return service, reader, policy, gateway, audit
+
+
+@pytest.mark.parametrize(
+    "denied", ["tenant", "empty", "mixed", "version", "unknown_version_key", "policy"]
+)
+@pytest.mark.parametrize("operation", ["search", "list_documents", "resolve_titles"])
+async def test_denied_scope_opens_no_read_path(ctx, dependencies, operation, denied):
+    service, reader, policy, gateway, audit = dependencies
+    kb_ids = ()
+    versions = None
+    if denied == "tenant":
+        ctx = replace(ctx, tenant_id="other")
+    elif denied == "empty":
+        ctx = replace(ctx, allowed_kb_ids=frozenset())
+    elif denied == "mixed":
+        kb_ids = ("kb", "unknown")
+    elif denied == "version":
+        versions = {"default": "v2"}
+    elif denied == "unknown_version_key":
+        versions = {"unknown": "v1"}
+    else:
+        policy.authorize.return_value = False
+    args = {"search": ("query",), "resolve_titles": (["制度"],), "list_documents": ()}
+    with pytest.raises(AuthorizationError):
+        await getattr(service, operation)(ctx, kb_ids, *args[operation], index_versions=versions)
+    reader.retrieve.assert_not_awaited()
+    reader.documents.assert_not_awaited()
+    gateway.aembed.assert_not_awaited()
+    audit.append.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse", "hybrid"])
+@pytest.mark.parametrize("degraded", [False, True])
+async def test_search_passes_filters_and_rerank_audits_only_delivered_hits(
+    ctx, dependencies, mode, degraded
+):
+    service, reader, policy, gateway, audit = dependencies
+    if degraded:
+        gateway.arerank.side_effect = ModelUnavailableError("unavailable")
+    else:
+        gateway.arerank.return_value = RerankResponse((RerankHit(1, 0.9),), "rank")
+    results = await service.search(
+        ctx,
+        (),
+        "query",
+        {"default": "v1"},
+        1,
+        mode=mode,
+        category="policy",
+        doc_ids=("a", "b"),
+        run_id="run",
+    )
+    policy.authorize.assert_awaited_once_with(ctx, "kb:read", "kb:kb", {"kb_id": "kb"})
+    expected_embedding = None if mode == "sparse" else (1.0, 0.0)
+    reader.retrieve.assert_awaited_once_with(
+        "query", 20, mode=mode, embedding=expected_embedding, category="policy", doc_ids=("a", "b")
+    )
+    assert gateway.aembed.await_count == int(mode != "sparse")
+    assert gateway.arerank.await_args.args[0].run_id == "run"
+    (result,) = results
+    assert result["doc_id"] == ("a" if degraded else "b")
+    assert result.get("rerank_degraded", False) is degraded
+    assert audit.append.await_args.args[-1]["document_ids"] == [result["doc_id"]]
+
+
+async def test_title_matching_prefers_exact_and_reauthorizes_each_operation(ctx, dependencies):
+    service, reader, policy, _, audit = dependencies
+    assert await service.resolve_titles(ctx, ("kb",), ["制度"], category="policy") == ["b"]
+    assert audit.append.await_args.args[-1]["document_ids"] == ["b"]
+    policy.authorize.return_value = False
+    with pytest.raises(AuthorizationError):
+        await service.list_documents(ctx, ("kb",), category="policy", doc_ids=["a"])
+    reader.documents.assert_awaited_once_with(category="policy", doc_ids=None)

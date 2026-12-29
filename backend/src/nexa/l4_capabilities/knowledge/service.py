@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from nexa.contracts.errors import AuthorizationError, ModelGatewayError, ModelUnavailableError
+from nexa.contracts.model import EmbedRequest, RerankRequest
+from nexa.contracts.ports.control import PolicyEnginePort
+from nexa.contracts.ports.knowledge import KnowledgeReadPort, SearchMode
+from nexa.contracts.ports.model_gateway import ModelGatewayPort
+from nexa.contracts.security import SecurityContext
+from nexa.x1_governance.audit.service import AuditService
+
+
+class KnowledgeService:
+    def __init__(
+        self,
+        reader: KnowledgeReadPort,
+        policy: PolicyEnginePort,
+        model_gateway: ModelGatewayPort | None,
+        *,
+        tenant_id: str,
+        kb_id: str,
+        embedding_model: str,
+        embedding_dim: int = 1024,
+        rerank_model: str | None = None,
+        audit: AuditService | None = None,
+    ) -> None:
+        self._reader = reader
+        self._policy = policy
+        self._model_gateway = model_gateway
+        self._tenant_id = tenant_id
+        self._kb_id = kb_id
+        self._embedding_model = embedding_model
+        self._embedding_dim = embedding_dim
+        self._rerank_model = rerank_model
+        self._audit = audit
+
+    async def _authorize(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        index_versions: Mapping[str, str] | None,
+    ) -> None:
+        kb_id = self._kb_id
+        if (
+            ctx.tenant_id != self._tenant_id
+            or kb_id not in ctx.allowed_kb_ids
+            or any(requested != kb_id for requested in kb_ids)
+            or any(
+                key not in {kb_id, "default"} or version != "v1"
+                for key, version in (index_versions or {}).items()
+            )
+            or not await self._policy.authorize(ctx, "kb:read", f"kb:{kb_id}", {"kb_id": kb_id})
+        ):
+            raise AuthorizationError("knowledge index is not accessible")
+
+    async def _record_evidence(
+        self,
+        ctx: SecurityContext,
+        run_id: str | None,
+        operation: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        degraded: bool = False,
+    ) -> None:
+        if self._audit is not None:
+            await self._audit.append(
+                ctx,
+                "kb:read",
+                f"kb:{self._kb_id}",
+                "degraded" if degraded else "allowed",
+                {
+                    "run_id": run_id,
+                    "operation": operation,
+                    "index_version": "v1",
+                    "document_ids": list(dict.fromkeys(row["doc_id"] for row in rows)),
+                    "chunk_ids": [row["chunk_id"] for row in rows if "chunk_id" in row],
+                },
+            )
+
+    async def search(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        query: str,
+        index_versions: Mapping[str, str] | None = None,
+        top_k: int = 10,
+        *,
+        mode: SearchMode = "hybrid",
+        category: str = "",
+        doc_ids: Sequence[str] | None = None,
+        run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        await self._authorize(ctx, kb_ids, index_versions)
+        if mode not in ("hybrid", "dense", "sparse") or top_k < 1:
+            raise ValueError("invalid search mode or top_k")
+        if doc_ids is not None and not doc_ids:
+            return []
+        gateway = self._model_gateway
+        embedding = None
+        if mode != "sparse":
+            if gateway is None:
+                raise ModelUnavailableError("knowledge embedding is not configured")
+            vectors = (
+                await gateway.aembed(EmbedRequest(self._embedding_model, (query,), run_id))
+            ).vectors
+            if len(vectors) != 1 or len(vectors[0]) != self._embedding_dim:
+                raise ModelUnavailableError("invalid knowledge embedding dimensions")
+            embedding = vectors[0]
+        rerank = self._rerank_model is not None
+        hits = await self._reader.retrieve(
+            query,
+            max(top_k, 20) if rerank else top_k,
+            mode=mode,
+            embedding=embedding,
+            category=category,
+            doc_ids=doc_ids,
+        )
+        degraded = False
+        if self._rerank_model and hits:
+            try:
+                if gateway is None:
+                    raise ModelUnavailableError("knowledge reranking is not configured")
+                response = await gateway.arerank(
+                    RerankRequest(
+                        self._rerank_model,
+                        query,
+                        tuple(f"{hit['title']}\n{hit['text']}" for hit in hits),
+                        top_k,
+                        run_id,
+                    )
+                )
+                if not response.hits or any(
+                    not 0 <= hit.index < len(hits) for hit in response.hits
+                ):
+                    raise ModelUnavailableError("invalid knowledge rerank result")
+                hits = [{**hits[item.index], "rerank_score": item.score} for item in response.hits]
+            except ModelGatewayError:
+                degraded = True
+                hits = [{**hit, "rerank_degraded": True} for hit in hits[:top_k]]
+        hits = hits[:top_k]
+        await self._record_evidence(ctx, run_id, mode, hits, degraded=degraded)
+        return hits
+
+    async def list_documents(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        *,
+        index_versions: Mapping[str, str] | None = None,
+        category: str = "",
+        doc_ids: Sequence[str] | None = None,
+        title_keywords: Sequence[str] = (),
+        run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        await self._authorize(ctx, kb_ids, index_versions)
+        documents = [
+            doc
+            for doc in await self._reader.documents(category=category, doc_ids=doc_ids)
+            if all(keyword in doc["title"] for keyword in title_keywords)
+        ]
+        await self._record_evidence(ctx, run_id, "list_documents", documents)
+        return documents
+
+    async def resolve_titles(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        titles: Sequence[str],
+        *,
+        index_versions: Mapping[str, str] | None = None,
+        category: str = "",
+        run_id: str | None = None,
+    ) -> list[str]:
+        await self._authorize(ctx, kb_ids, index_versions)
+        documents = await self._reader.documents(category=category, doc_ids=None) if titles else []
+        resolved = {}
+        for title in titles:
+            title = title.strip()
+            if title:
+                match = next((doc for doc in documents if doc["title"] == title), None)
+                if match is None:
+                    match = next(
+                        (
+                            doc
+                            for doc in documents
+                            if doc["title"] and (title in doc["title"] or doc["title"] in title)
+                        ),
+                        None,
+                    )
+                if match is not None:
+                    resolved[match["doc_id"]] = match
+        await self._record_evidence(ctx, run_id, "resolve_titles", list(resolved.values()))
+        return list(resolved)

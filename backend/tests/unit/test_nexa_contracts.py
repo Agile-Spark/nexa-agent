@@ -520,7 +520,12 @@ def test_protocol_ports_and_scenario_signatures():
         CredentialResolverPort,
         DataLifecyclePort,
     )
-    from nexa.contracts.ports.knowledge import KnowledgeAdminPort, KnowledgeIndexPort
+    from nexa.contracts.ports.knowledge import (
+        KnowledgeAdminPort,
+        KnowledgeIndexPort,
+        KnowledgeReadPort,
+        SearchMode,
+    )
     from nexa.contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
     from nexa.contracts.ports.model_provider import ModelProviderPort
     from nexa.contracts.ports.queue import JobQueuePort
@@ -639,7 +644,41 @@ def test_protocol_ports_and_scenario_signatures():
         },
         "knowledge": {
             "KnowledgeIndexPort": {
-                "search": ["self", "ctx", "kb_ids", "query", "index_versions", "top_k"]
+                "search": [
+                    "self",
+                    "ctx",
+                    "kb_ids",
+                    "query",
+                    "index_versions",
+                    "top_k",
+                    "mode",
+                    "category",
+                    "doc_ids",
+                    "run_id",
+                ],
+                "list_documents": [
+                    "self",
+                    "ctx",
+                    "kb_ids",
+                    "index_versions",
+                    "category",
+                    "doc_ids",
+                    "title_keywords",
+                    "run_id",
+                ],
+                "resolve_titles": [
+                    "self",
+                    "ctx",
+                    "kb_ids",
+                    "titles",
+                    "index_versions",
+                    "category",
+                    "run_id",
+                ],
+            },
+            "KnowledgeReadPort": {
+                "retrieve": ["self", "query", "top_k", "mode", "embedding", "category", "doc_ids"],
+                "documents": ["self", "category", "doc_ids"],
             },
             "KnowledgeAdminPort": {
                 "list_kbs": ["self", "ctx"],
@@ -682,7 +721,12 @@ def test_protocol_ports_and_scenario_signatures():
                     "outcome",
                 ]
             },
-            "ModelGatewayPort": {"acomplete": ["self", "request"], "astream": ["self", "request"]},
+            "ModelGatewayPort": {
+                "acomplete": ["self", "request"],
+                "astream": ["self", "request"],
+                "aembed": ["self", "request"],
+                "arerank": ["self", "request"],
+            },
         },
         "extensions": {"CredentialResolverPort": {}, "DataLifecyclePort": {}, "BudgetPort": {}},
     }
@@ -859,7 +903,46 @@ def test_protocol_ports_and_scenario_signatures():
                 "query": str,
                 "index_versions": Mapping[str, str] | None,
                 "top_k": int,
+                "mode": SearchMode,
+                "category": str,
+                "doc_ids": Sequence[str] | None,
+                "run_id": str | None,
                 "return": Sequence[Mapping[str, Any]],
+            },
+            "list_documents": {
+                "ctx": SecurityContext,
+                "kb_ids": tuple[str, ...],
+                "index_versions": Mapping[str, str] | None,
+                "category": str,
+                "doc_ids": Sequence[str] | None,
+                "title_keywords": Sequence[str],
+                "run_id": str | None,
+                "return": Sequence[Mapping[str, Any]],
+            },
+            "resolve_titles": {
+                "ctx": SecurityContext,
+                "kb_ids": tuple[str, ...],
+                "titles": Sequence[str],
+                "index_versions": Mapping[str, str] | None,
+                "category": str,
+                "run_id": str | None,
+                "return": Sequence[str],
+            },
+        },
+        KnowledgeReadPort: {
+            "retrieve": {
+                "query": str,
+                "top_k": int,
+                "mode": SearchMode,
+                "embedding": Sequence[float] | None,
+                "category": str,
+                "doc_ids": Sequence[str] | None,
+                "return": list[dict[str, Any]],
+            },
+            "documents": {
+                "category": str,
+                "doc_ids": Sequence[str] | None,
+                "return": list[dict[str, Any]],
             },
         },
         KnowledgeAdminPort: {
@@ -923,12 +1006,25 @@ def test_protocol_ports_and_scenario_signatures():
         ModelGatewayPort: {
             "acomplete": {"request": ChatRequest, "return": ChatResponse},
             "astream": {"request": ChatRequest, "return": AsyncIterator[ChatStreamEvent]},
+            "aembed": {"request": EmbedRequest, "return": EmbedResponse},
+            "arerank": {"request": RerankRequest, "return": RerankResponse},
         },
         CredentialResolverPort: {},
         DataLifecyclePort: {},
         BudgetPort: {},
     }
     keyword_only_parameters = {
+        ("KnowledgeIndexPort", "search"): {"mode", "category", "doc_ids", "run_id"},
+        ("KnowledgeIndexPort", "list_documents"): {
+            "index_versions",
+            "category",
+            "doc_ids",
+            "title_keywords",
+            "run_id",
+        },
+        ("KnowledgeIndexPort", "resolve_titles"): {"index_versions", "category", "run_id"},
+        ("KnowledgeReadPort", "retrieve"): {"mode", "embedding", "category", "doc_ids"},
+        ("KnowledgeReadPort", "documents"): {"category", "doc_ids"},
         ("ModelProviderPort", "arerank"): {"deployment"},
         ("ModelProviderPort", "aembed"): {"deployment"},
         ("ModelProviderPort", "astream"): {"deployment"},
@@ -964,7 +1060,26 @@ def test_protocol_ports_and_scenario_signatures():
             "password_hash": None,
         },
         ("PolicyEnginePort", "authorize"): {"attrs": None},
-        ("KnowledgeIndexPort", "search"): {"index_versions": None, "top_k": 10},
+        ("KnowledgeIndexPort", "search"): {
+            "index_versions": None,
+            "top_k": 10,
+            "mode": "hybrid",
+            "category": "",
+            "doc_ids": None,
+            "run_id": None,
+        },
+        ("KnowledgeIndexPort", "list_documents"): {
+            "index_versions": None,
+            "category": "",
+            "doc_ids": None,
+            "title_keywords": (),
+            "run_id": None,
+        },
+        ("KnowledgeIndexPort", "resolve_titles"): {
+            "index_versions": None,
+            "category": "",
+            "run_id": None,
+        },
         ("RunStorePort", "acquire_lease"): {"expected_state_version": None},
         ("RunStorePort", "list_unconsumed_signals"): {"limit": 100},
         ("EventStreamPort", "list_events_after"): {

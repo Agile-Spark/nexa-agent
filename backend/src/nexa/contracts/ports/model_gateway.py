@@ -5,7 +5,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Protocol
 
-from ..model import ChatRequest, ChatResponse, ChatStreamEvent, LedgerOutcome, Usage
+from ..model import (
+    ChatRequest,
+    ChatResponse,
+    ChatStreamEvent,
+    EmbedRequest,
+    EmbedResponse,
+    LedgerOutcome,
+    RerankRequest,
+    RerankResponse,
+    Usage,
+)
 
 _attempt_observer: ContextVar[
     tuple[ChatRequest, Callable[[Usage], None], Callable[[], int] | None] | None
@@ -52,3 +62,5 @@ class RunLedgerHook(Protocol):
 class ModelGatewayPort(Protocol):
     async def acomplete(self, request: ChatRequest) -> ChatResponse: ...
     def astream(self, request: ChatRequest) -> AsyncIterator[ChatStreamEvent]: ...
+    async def aembed(self, request: EmbedRequest) -> EmbedResponse: ...
+    async def arerank(self, request: RerankRequest) -> RerankResponse: ...

@@ -109,14 +109,28 @@ class Bm25Corpus:
 
 
 class ZhBm25Retriever(BaseRetriever):
-    def __init__(self, corpus: Bm25Corpus, similarity_top_k: int = 5) -> None:
+    def __init__(
+        self,
+        corpus: Bm25Corpus,
+        similarity_top_k: int = 5,
+        *,
+        doc_ids: frozenset[str] | None = None,
+    ) -> None:
         self._corpus = corpus
         self._top_k = similarity_top_k
+        self._doc_ids = doc_ids
         super().__init__()
 
     def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
         index, nodes = self._corpus.snapshot()
-        hits = index.search(self._corpus.tokenize(query_bundle.query_str), self._top_k)
+        candidates = (
+            {i for i, node in enumerate(nodes) if node.ref_doc_id in self._doc_ids}
+            if self._doc_ids is not None
+            else None
+        )
+        hits = index.search(
+            self._corpus.tokenize(query_bundle.query_str), self._top_k, candidates=candidates
+        )
         return [NodeWithScore(node=nodes[i], score=score) for i, score in hits]
 
 

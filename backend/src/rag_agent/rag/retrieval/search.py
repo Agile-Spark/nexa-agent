@@ -13,7 +13,8 @@ from typing import Any
 from llama_index.core import VectorStoreIndex
 from llama_index.core.llms import MockLLM
 from llama_index.core.retrievers.fusion_retriever import FUSION_MODES
-from llama_index.core.schema import BaseNode, MetadataMode, NodeWithScore
+from llama_index.core.schema import BaseNode, MetadataMode, NodeWithScore, QueryBundle
+from llama_index.core.vector_stores.types import FilterOperator, MetadataFilter, MetadataFilters
 from llama_index.vector_stores.postgres import PGVectorStore
 
 from rag_agent.rag.adapters.embedding import LlamaEmbedding
@@ -108,24 +109,39 @@ class SearchService:
         self._corpus = Bm25Corpus(vector_store, docs, tokenizer)
         self._hydrate = HydrateDocInfo(docs)
 
-    def _vector_retriever(self, top_k: int):
+    def _vector_retriever(self, top_k: int, doc_ids: frozenset[str] | None = None):
         index = VectorStoreIndex.from_vector_store(
             self._vector_store, embed_model=self._embed_model()
         )
-        return index.as_retriever(similarity_top_k=top_k)
+        filters = (
+            MetadataFilters(
+                filters=[
+                    MetadataFilter(key="doc_id", operator=FilterOperator.IN, value=sorted(doc_ids))
+                ]
+            )
+            if doc_ids is not None
+            else None
+        )
+        return index.as_retriever(similarity_top_k=top_k, filters=filters)
 
-    def dense(self, query: str, top_k: int) -> list[dict[str, Any]]:
+    def dense(
+        self, query: str | QueryBundle, top_k: int, *, doc_ids: frozenset[str] | None = None
+    ) -> list[dict[str, Any]]:
         """只走向量路。命中带 vector_rank / vector_score。"""
-        nodes = self._hydrate.postprocess_nodes(self._vector_retriever(top_k).retrieve(query))
+        nodes = self._hydrate.postprocess_nodes(
+            self._vector_retriever(top_k, doc_ids).retrieve(query)
+        )
         return [
             _hit(item, vector=(rank, float(item.score or 0.0)), bm25=None)
             for rank, item in enumerate(nodes, start=1)
         ]
 
-    def sparse(self, query: str, top_k: int) -> list[dict[str, Any]]:
+    def sparse(
+        self, query: str, top_k: int, *, doc_ids: frozenset[str] | None = None
+    ) -> list[dict[str, Any]]:
         """只走 BM25 路。命中带 bm25_rank / bm25_score。"""
         nodes = self._hydrate.postprocess_nodes(
-            ZhBm25Retriever(self._corpus, top_k).retrieve(query)
+            ZhBm25Retriever(self._corpus, top_k, doc_ids=doc_ids).retrieve(query)
         )
         return [
             _hit(item, vector=None, bm25=(rank, float(item.score or 0.0)))

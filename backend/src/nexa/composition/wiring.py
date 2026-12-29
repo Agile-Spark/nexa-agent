@@ -14,6 +14,9 @@ from ..contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
 from ..contracts.run import Scenario
 from ..l5_model_gateway import ModelGateway, ModelHook, ModelRouter
 from ..l3_scenarios.catalog.general_chat import GeneralChatScenario
+from ..l3_scenarios.catalog.knowledge_qa import KnowledgeQAScenario
+from ..l4_capabilities.knowledge.service import KnowledgeService
+from ..x1_governance.audit.service import AuditService
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
 from ..l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
@@ -133,6 +136,7 @@ def build_container(
             legacy_user_ids=legacy_schema is not None,
             clock=clock,
         )
+    knowledge = None
     run_store = job_queue = session_service = run_service = event_relay = lease_sweeper = (
         worker_runtime
     ) = pool = None
@@ -154,8 +158,33 @@ def build_container(
         )
         session_service = SessionService(run_store)
         event_relay = EventRelay(run_store, max_attempts=settings.event_relay_max_attempts)
+        if settings.knowledge_schema:
+            from ..l6_adapters.knowledge.legacy import LegacyKnowledgeReader
+
+            assert policy is not None and store is not None
+            assert settings.knowledge_tenant_id and settings.knowledge_kb_id
+            knowledge = KnowledgeService(
+                LegacyKnowledgeReader(
+                    settings.database_url,
+                    settings.knowledge_schema,
+                    model_name="BAAI/bge-m3",
+                    dim=settings.local_embedding_dim,
+                ),
+                policy,
+                model_gateway,
+                tenant_id=settings.knowledge_tenant_id,
+                kb_id=settings.knowledge_kb_id,
+                embedding_model=settings.embedding_model,
+                embedding_dim=settings.local_embedding_dim,
+                rerank_model=settings.knowledge_rerank_model,
+                audit=AuditService(store),
+            )
         if scenario_registry is None:
-            scenarios = (ControlledScenario(saver), GeneralChatScenario(model_gateway, saver))
+            scenarios = (
+                ControlledScenario(saver),
+                GeneralChatScenario(model_gateway, saver),
+                KnowledgeQAScenario(knowledge, model_gateway, saver),
+            )
             scenario_registry = {
                 scenario.scene_id: {scenario.scene_version: scenario} for scenario in scenarios
             }
@@ -165,6 +194,7 @@ def build_container(
             event_relay,
             scenario_registry=scenario_registry,
             lease_ttl_seconds=settings.run_lease_ttl_seconds,
+            control_store=store,
         )
         if role == "worker":
             lease_sweeper = LeaseSweeper(
@@ -180,6 +210,7 @@ def build_container(
         settings,
         PlaceholderReadPort(),
         ReplayBlockedWritePort() if role == "offline_replay" else PlaceholderWritePort(),
+        knowledge=knowledge,
         model_gateway=model_gateway,
         control_store=store,
         policy_engine=policy,

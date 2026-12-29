@@ -36,6 +36,7 @@ class LangGraphScenarioBridge:
         initial_input: Callable[[], Mapping[str, Any]],
         result_payload: Callable[[Any], Mapping[str, Any]],
         graph_context: Any = None,
+        client_payload: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> ScenarioOutcome:
         thread_id = f"{ctx.security.tenant_id}:{ctx.run_id}"
         session = self.checkpoints.open_session(thread_id, checkpoint_id)
@@ -98,7 +99,11 @@ class LangGraphScenarioBridge:
             return ScenarioOutcome(
                 "succeeded",
                 checkpoint_batch=session.take_batch(thread_id=thread_id),
-                candidate_events=(CandidateEvent("run.succeeded", payload),),
+                candidate_events=(
+                    CandidateEvent(
+                        "run.succeeded", client_payload(payload) if client_payload else payload
+                    ),
+                ),
                 result_payload=payload,
             )
         except (DomainError, GraphRecursionError) as exc:
