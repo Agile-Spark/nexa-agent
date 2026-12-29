@@ -1,9 +1,10 @@
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from nexa.contracts.errors import (
     AuthorizationError,
@@ -144,3 +145,64 @@ async def test_handler_and_audit_only_after_realtime_policy(fail):
     row = audit.append.await_args.args[1]
     assert (row["target"], row["result"]) == ("kb:target", "error" if fail else "ok")
     assert row["payload_jsonb"] == {"tool_name": "sample", "tool_version": "1"}
+
+
+async def test_strict_validator_cannot_mutate_arguments_past_json_schema():
+    class NormalizingArgs(Args):
+        @model_validator(mode="before")
+        @classmethod
+        def double_value(cls, args):
+            args["value"] *= 2
+            return args
+
+    schema = {**SPEC.input_schema, "properties": {"value": {"type": "integer", "maximum": 5}}}
+    registry = ToolRegistry()
+    handler, policy, audit = AsyncMock(), AsyncMock(), AsyncMock()
+    policy.authorize.return_value = True
+    registry.register(replace(SPEC, input_schema=schema), handler, args_model=NormalizingArgs)
+    executor = ToolExecutor(registry, policy, AuditService(audit))
+    ctx = _security()
+    arguments = {"value": 4}
+    await executor.execute(ctx, SPEC.name, arguments)
+    handler.assert_awaited_once_with(ctx, {"value": 4})
+    assert arguments == {"value": 4}
+
+
+async def test_cancelled_handler_is_audited_even_if_cancellation_repeats():
+    entered, auditing, finish_audit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx, args):
+        entered.set()
+        await asyncio.Future()
+
+    async def append(ctx, row):
+        auditing.set()
+        await finish_audit.wait()
+
+    registry = ToolRegistry()
+    registry.register(SPEC, handler)
+    policy, audit = AsyncMock(), AsyncMock()
+    policy.authorize.return_value = True
+    audit.append.side_effect = append
+    executor = ToolExecutor(registry, policy, AuditService(audit))
+    task = asyncio.create_task(executor.execute(_security(), SPEC.name, {"value": 1}))
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            task.cancel()
+            await auditing.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            finish_audit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        finish_audit.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    audit.append.assert_awaited_once()
+    row = audit.append.await_args.args[1]
+    assert row["result"] == "error"
+    assert row["action"] == "tool:execute:sample"

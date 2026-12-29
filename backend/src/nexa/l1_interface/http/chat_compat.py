@@ -72,6 +72,9 @@ def project_error(
     elif error_code in _MODEL_UNAVAILABLE:
         http, code = 503, "model_unavailable"
         message = PUBLIC_ERROR_MESSAGES[code]
+    elif error_code == "control_store_unavailable":
+        http = 503
+        message = "对话服务暂不可用，请稍后重试。"
     else:
         http = 500
         if error_code.startswith("model_") or error_code == "structured_output_validation_error":

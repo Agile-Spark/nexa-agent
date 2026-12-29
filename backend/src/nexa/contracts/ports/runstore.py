@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Protocol
 
@@ -38,6 +38,7 @@ class RunStorePort(RunReaderPort, Protocol):
         idempotency_key: str | None,
         next_job: EnqueueSpec,
         chat_compat: bool = False,
+        legacy_chat_history: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
     ) -> CreateRunResult: ...
     async def get_snapshot(self, tenant_id: str, run_id: str) -> RunSnapshot | None: ...
     async def acquire_lease(

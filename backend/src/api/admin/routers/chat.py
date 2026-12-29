@@ -442,19 +442,19 @@ class _CompatChatResponse(Response):
         scene, payload = route_chat(self.params.question, self.params.category)
         started = monotonic()
         try:
-            if self.params.session_id:
-                messages = await _compat_history(self.request, self.params.session_id, limit=4)
-                if messages:
-                    payload["history"] = [
-                        {"role": message["role"], "content": message["content"]}
-                        for message in messages[-8:]
-                    ]
+            session_id = self.params.session_id
+            if session_id:
+                # Legacy lease recovery may lock that row on its own connection.
+                await _authorize_legacy_history(self.request, session_id)
             result = await service.create_run(
                 ctx,
                 scene_id=scene,
                 input_payload=payload,
-                session_id=self.params.session_id,
+                session_id=session_id,
                 chat_compat=True,
+                legacy_chat_history=partial(_legacy_history, self.request, session_id)
+                if session_id
+                else None,
             )
         except (
             AuthorizationError,
@@ -485,6 +485,8 @@ class _CompatChatResponse(Response):
                     return await _wait_for_run(service, stream, run, poll)
             except TimeoutError:
                 return None, "chat_compat_timeout"
+            except ControlStoreUnavailableError as exc:
+                return None, exc.code
             except Exception:
                 logger.exception("读取兼容对话终态失败 request_id=%s", ctx.request_id)
                 return None, "internal"
@@ -627,17 +629,28 @@ async def list_sessions(
     return {"sessions": await run_in_threadpool(summarize)}
 
 
+async def _authorize_legacy_history(request: Request, session_id: str) -> AuthorizedChat | None:
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            get_search_executor(request),
+            _sessions(request).authorize_read,
+            _owner(request),
+            session_id,
+        )
+    except NotFoundError:
+        return None
+    except (PostgresError, PoolClosed, PoolTimeout, OSError) as exc:
+        raise ControlStoreUnavailableError("chat history store unavailable") from exc
+
+
 async def _legacy_history(request: Request, session_id: str) -> list[dict[str, Any]] | None:
     executor = get_search_executor(request)
     loop = asyncio.get_running_loop()
     sessions = _sessions(request)
     owner = _owner(request)
     try:
-        try:
-            authorized = await loop.run_in_executor(
-                executor, sessions.authorize_read, owner, session_id
-            )
-        except NotFoundError:
+        authorized = await _authorize_legacy_history(request, session_id)
+        if authorized is None:
             return None
         messages = await ahistory_from_checkpointer(get_checkpointer(request), authorized.thread_id)
         await loop.run_in_executor(executor, sessions.require_visible, owner, session_id)
@@ -646,16 +659,14 @@ async def _legacy_history(request: Request, session_id: str) -> list[dict[str, A
     return [project_history_message(item) for item in messages]
 
 
-async def _compat_history(
-    request: Request, session_id: str, *, limit: int | None = None
-) -> list[dict[str, Any]] | None:
+async def _compat_history(request: Request, session_id: str) -> list[dict[str, Any]] | None:
     try:
         legacy = await _legacy_history(request, session_id)
     except NotFoundError as exc:
         raise ResourceNotFoundError("会话不存在。") from exc
     if not (projection := _projection(request)):
         return legacy
-    turns = await projection.turns(request.state.security_context, session_id, limit=limit)
+    turns = await projection.turns(request.state.security_context, session_id)
     if any(row["status"] not in TERMINAL_RUN_STATUSES for row in turns):
         raise ChatSessionBusyError("该会话正在生成回答，请稍后再试。")
     if legacy is None and not turns:

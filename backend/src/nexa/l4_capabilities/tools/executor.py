@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -17,6 +19,8 @@ from nexa.contracts.security import SecurityContext
 from nexa.x1_governance.audit.service import AuditService
 
 from .registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class ToolExecutor:
@@ -49,7 +53,8 @@ class ToolExecutor:
             try:
                 validator_for(schema)(schema).validate(args)
                 if tool.args_model is not None:
-                    tool.args_model.model_validate(args, strict=True)
+                    # A before validator can mutate its input. Keep the handler's schema-valid args.
+                    tool.args_model.model_validate(deepcopy(args), strict=True)
             except (SchemaValidationError, ValidationError):
                 raise ToolArgumentsValidationError("Invalid tool arguments.") from None
             # X1 checks current policy, including explicit grants and denies.
@@ -76,6 +81,21 @@ class ToolExecutor:
 
         try:
             result = await tool.handler(ctx, args)
+        except asyncio.CancelledError:
+            audit = asyncio.create_task(
+                self._audit.append(ctx, action, resource, "error", audit_fields)
+            )
+            while True:
+                try:
+                    await asyncio.shield(audit)
+                    break
+                except asyncio.CancelledError:
+                    if audit.cancelled():
+                        break
+                except Exception:
+                    logger.exception("Failed to audit cancelled tool execution")
+                    break
+            raise
         except Exception:
             await self._audit.append(ctx, action, resource, "error", audit_fields)
             raise

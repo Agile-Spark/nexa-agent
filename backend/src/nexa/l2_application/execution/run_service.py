@@ -84,6 +84,7 @@ class RunService:
         session_id: str | None = None,
         idempotency_key: str | None = None,
         chat_compat: bool = False,
+        legacy_chat_history: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
     ) -> CreateRunResult:
         versions = self.scenario_registry.get(scene_id, {})
         version = scene_version or next(iter(versions), None)
@@ -132,6 +133,7 @@ class RunService:
             idempotency_key=idempotency_key,
             next_job=_advance_job(ctx.tenant_id, run_id, 0),
             chat_compat=chat_compat,
+            legacy_chat_history=legacy_chat_history,
         )
         if result.created:
             await self.event_relay.notify_committed(result.events)

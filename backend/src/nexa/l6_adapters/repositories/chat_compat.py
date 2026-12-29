@@ -8,7 +8,7 @@ from psycopg import AsyncConnection, sql
 from psycopg.rows import DictRow
 
 from nexa.contracts.errors import ChatSessionBusyError, ResourceNotFoundError
-from nexa.contracts.run import TERMINAL_RUN_STATUSES, ChatSessionRecord
+from nexa.contracts.run import TERMINAL_RUN_STATUSES, ChatSessionRecord, RunStatus
 from nexa.contracts.security import SecurityContext
 
 _CHAT_SCENES = ["general_chat", "knowledge_qa"]
@@ -26,7 +26,7 @@ class PostgresChatCompatibility:
         self._legacy = sql.Identifier(schema, "chat_sessions")
         self.tenant_id = tenant_id
 
-    async def _lock(self, conn: AsyncConnection[DictRow], session_id: str) -> None:
+    async def lock_session(self, conn: AsyncConnection[DictRow], session_id: str) -> None:
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (f"chat-compat:{self.tenant_id}:{session_id}",),
@@ -47,8 +47,7 @@ class PostgresChatCompatibility:
 
     async def prepare_create(
         self, conn: AsyncConnection[DictRow], session: ChatSessionRecord, *, compat: bool
-    ) -> None:
-        await self._lock(conn, session.session_id)
+    ) -> bool:
         legacy = await (
             await conn.execute(
                 sql.SQL("SELECT * FROM {} WHERE session_id=%s FOR UPDATE").format(self._legacy),
@@ -61,9 +60,9 @@ class PostgresChatCompatibility:
                 "deleting",
             }:
                 raise ResourceNotFoundError("会话不存在。")
+            if legacy["state"] == "running":
+                raise ChatSessionBusyError("该会话正在生成回答，请稍后再试。")
             if compat:
-                if legacy["state"] == "running":
-                    raise ChatSessionBusyError("该会话正在生成回答，请稍后再试。")
                 await conn.execute(
                     """INSERT INTO runtime.chat_sessions
                        (tenant_id,session_id,principal_id,title,created_at)
@@ -86,7 +85,23 @@ class PostgresChatCompatibility:
             ).fetchone()
             if not owner or owner["principal_id"] != session.principal_id:
                 raise ResourceNotFoundError("会话不存在。")
+        if compat or legacy or await self._has_chat_turns(conn, session):
             await self._require_idle(conn, session)
+        return legacy is not None
+
+    async def _has_chat_turns(
+        self, conn: AsyncConnection[DictRow], session: ChatSessionRecord
+    ) -> bool:
+        owner = await (
+            await conn.execute(
+                """SELECT 1 FROM runtime.runs r JOIN runtime.run_snapshots p
+                     ON (p.tenant_id,p.snapshot_id)=(r.tenant_id,r.snapshot_id)
+                   WHERE (r.tenant_id,r.session_id,r.principal_id)=(%s,%s,%s)
+                     AND p.manifest_jsonb->>'scene_id'=ANY(%s) LIMIT 1""",
+                (session.tenant_id, session.session_id, session.principal_id, _CHAT_SCENES),
+            )
+        ).fetchone()
+        return owner is not None
 
     async def list_sessions(self, ctx: SecurityContext, limit: int) -> list[dict[str, Any]]:
         if ctx.tenant_id != self.tenant_id:
@@ -125,10 +140,17 @@ class PostgresChatCompatibility:
         if ctx.tenant_id != self.tenant_id:
             return []
         async with self._connection() as conn:
-            rows = await (
-                await conn.execute(
-                    sql.SQL(
-                        """SELECT r.run_id,r.status,r.result_payload,
+            return await self._turns(
+                conn, ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id), limit
+            )
+
+    async def _turns(
+        self, conn: AsyncConnection[DictRow], session: ChatSessionRecord, limit: int | None
+    ) -> list[dict[str, Any]]:
+        rows = await (
+            await conn.execute(
+                sql.SQL(
+                    """SELECT r.run_id,r.status,r.result_payload,
                                   p.manifest_jsonb #>> '{{input_payload,question}}' AS question
                            FROM runtime.runs r JOIN runtime.run_snapshots p
                              ON (p.tenant_id,p.snapshot_id)=(r.tenant_id,r.snapshot_id)
@@ -139,11 +161,33 @@ class PostgresChatCompatibility:
                                   (old.owner_id::text=r.principal_id
                                    AND old.state IN ('ready','running')))
                            ORDER BY r.created_at DESC,r.run_id DESC LIMIT %s"""
-                    ).format(self._legacy),
-                    (ctx.tenant_id, session_id, ctx.principal_id, _CHAT_SCENES, limit),
+                ).format(self._legacy),
+                (session.tenant_id, session.session_id, session.principal_id, _CHAT_SCENES, limit),
+            )
+        ).fetchall()
+        return list(reversed(rows))
+
+    async def history(
+        self,
+        conn: AsyncConnection[DictRow],
+        session: ChatSessionRecord,
+        legacy_messages: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        messages = list(legacy_messages or ())
+        for row in await self._turns(conn, session, 4):
+            if row["status"] == RunStatus.SUCCEEDED and isinstance(row["question"], str):
+                messages.extend(
+                    (
+                        {"role": "user", "content": row["question"]},
+                        {
+                            "role": "assistant",
+                            "content": (row["result_payload"] or {}).get("answer", ""),
+                        },
+                    )
                 )
-            ).fetchall()
-            return list(reversed(rows))
+        return [
+            {"role": message["role"], "content": message["content"]} for message in messages[-8:]
+        ]
 
     async def begin_delete(
         self,
@@ -154,20 +198,11 @@ class PostgresChatCompatibility:
         if ctx.tenant_id != self.tenant_id:
             raise ResourceNotFoundError("会话不存在。")
         async with self._connection() as conn, conn.transaction():
-            await self._lock(conn, session_id)
-            owner = await (
-                await conn.execute(
-                    """SELECT 1 FROM runtime.runs r JOIN runtime.run_snapshots p
-                         ON (p.tenant_id,p.snapshot_id)=(r.tenant_id,r.snapshot_id)
-                       WHERE (r.tenant_id,r.session_id,r.principal_id)=(%s,%s,%s)
-                         AND p.manifest_jsonb->>'scene_id'=ANY(%s) LIMIT 1""",
-                    (ctx.tenant_id, session_id, ctx.principal_id, _CHAT_SCENES),
-                )
-            ).fetchone()
+            await self.lock_session(conn, session_id)
+            session = ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
+            owner = await self._has_chat_turns(conn, session)
             if owner:
-                await self._require_idle(
-                    conn, ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
-                )
+                await self._require_idle(conn, session)
             if await begin_legacy():
                 return
             if not owner:

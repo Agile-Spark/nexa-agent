@@ -174,6 +174,7 @@ def create_app(
             replace(
                 NexaSettings.from_env(),
                 database_url=loaded.database_url,
+                chat_model=loaded.chat_model,
                 default_tenant_id="default",
             ),
             chat_schema=loaded.schema,

@@ -8,6 +8,7 @@
 |---|---|---|
 | `db` | `pgvector/pgvector:pg17` | PostgreSQL + pgvector，数据在命名卷 `pgdata`；首次初始化时执行 `payload/docker/db-init/01-vector.sql` 安装 `vector` 扩展（应用本身只检查不创建） |
 | `backend` | `backend/Dockerfile` | FastAPI 管理后台；入库 worker 仍由 API 按需拉起（同一镜像、同一容器内的子进程，全局仅 1 个） |
+| `runtime-worker` | 与 `backend` 相同 | API 就绪后运行 `python -m entrypoints.worker`，消费 `/chat` 和 `/runs` 入队的 Run |
 | `web` | `frontend/Dockerfile` | nginx 托管前端静态资源，并把 `/api/` 反代到 `backend:8000`（SSE 已关闭缓冲） |
 
 对外只暴露 `web`（默认 `8080`）；`backend` 仅绑定 `127.0.0.1:8000` 方便调试；`db` 默认不暴露。
@@ -57,6 +58,8 @@ docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.y
 docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity
 ```
 
+API 和 `runtime-worker` 共用数据库、模型配置和 `RAG_CHAT_MODEL`。启用知识问答时，须在同一份 `.env` 设置 `NEXA_KNOWLEDGE_TENANT_ID`、`NEXA_KNOWLEDGE_KB_ID`、`NEXA_KNOWLEDGE_SCHEMA`，并在切流前为有资格的账号配置 KB 白名单与 X1 权限。
+
 首位管理员只需在首次部署初始化。打开 <http://localhost:8080> 登录。当前 Compose 对外是 HTTP；正式试点需在受信入口终止 TLS，并限制直接访问后端。
 
 常用命令：
@@ -65,7 +68,7 @@ docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.y
 docker compose -f payload/docker/docker-compose.yml ps
 docker compose -f payload/docker/docker-compose.yml down            # 停止，保留数据库卷
 docker compose -f payload/docker/docker-compose.yml down -v         # 连数据库卷一起删（会清空知识库，谨慎）
-docker compose -f payload/docker/docker-compose.yml up -d --build backend   # 只重建已完成预迁移的后端
+docker compose -f payload/docker/docker-compose.yml up -d --build backend runtime-worker   # 重建已完成预迁移的后端及 Run 消费者
 ```
 
 ## 挂载与路径
@@ -83,7 +86,7 @@ docker compose -f payload/docker/docker-compose.yml up -d --build backend   # �
 
 - **torch 默认装 CPU 版**：`backend/Dockerfile` 通过 `TORCH_BACKEND=cpu`（构建参数）避免拉取 nvidia-* 依赖，镜像小几个 GB。要 GPU 时在 `payload/docker/.env` 设 `TORCH_BACKEND=auto`（或 `cu128` 等）重新构建，并自行配置 NVIDIA container runtime；`RAG_EMBED_DEVICE` 容器内默认 `cpu`（没有 MPS）。
 - **内存**：API 与入库 worker 各加载一份 BGE-M3，建议 8 GB 以上。
-- **迁移并复用已有数据库**：compose 内的库是全新的。想沿用外部 PostgreSQL，可去掉 `db` 服务与 `depends_on`，把 `backend.environment.DATABASE_URL` 改成外部连接串（库需自行安装 `vector` 扩展）。
+- **迁移并复用已有数据库**：compose 内的库是全新的。想沿用外部 PostgreSQL，可去掉 `db` 服务与 `backend` 对它的依赖，把共享的 `backend.environment.DATABASE_URL` 改成外部连接串（库需自行安装 `vector` 扩展）。
 - **HTTPS / 域名**：`web` 只提供 HTTP，生产环境请在前面再放一层反向代理或负载均衡终结 TLS。
 - **安全**：`payload/docker/.env`、`backend/model_config.yaml` 含密钥，已被 `.gitignore` 忽略，不要提交；镜像构建时它们也被 `.dockerignore` 排除。
 - 镜像尚未在真实 Docker 守护进程上完整构建验证过（编写时本机 Docker daemon 未运行）：`docker compose config` 解析通过，torch CPU 依赖解析已用 `uv pip install --dry-run` 验证。首次构建如遇问题请反馈。

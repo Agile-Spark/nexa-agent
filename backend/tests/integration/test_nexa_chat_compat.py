@@ -1,10 +1,15 @@
 import asyncio
 import json
+import os
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import psycopg
 import pytest
+import yaml
+from psycopg import sql
 from tests.integration.conftest import (
     ADMIN_PASSWORD,
     TEST_ORIGIN,
@@ -93,12 +98,27 @@ async def _create_legacy(settings):
         return frames[-1]["data"]["session_id"]
 
 
-async def test_default_compat_sse_json_knowledge_and_reopen(configured, offline_models):
+async def test_default_compat_sse_json_knowledge_and_reopen(
+    configured, offline_models, monkeypatch
+):
     offline_models(OfflineProvider("standard"))
+    model_file = Path(os.environ["RAG_MODEL_CONFIG"])
+    model_file.write_text(model_file.read_text().replace("chat-default", "corporate-chat"))
+    monkeypatch.setenv("RAG_CHAT_MODEL", "corporate-chat")
+    configured = replace(configured, chat_model="corporate-chat")
     await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
     url = configured.database_url
     async with _browsers(configured, live=True) as (app, employee, other):
         legacy_id = await _create_legacy(configured)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                sql.SQL(
+                    """UPDATE {} SET state='running', active_request_id='abandoned',
+                       lease_expires_at=now()-interval '1 day', updated_at=now()-interval '1 day'
+                       WHERE session_id=%s"""
+                ).format(sql.Identifier(configured.schema, "chat_sessions")),
+                (legacy_id,),
+            )
         _grant(url)
         worker = _worker(configured)
         assert not app.state.use_legacy_chat
@@ -194,6 +214,14 @@ async def test_default_compat_sse_json_knowledge_and_reopen(configured, offline_
             ).fetchone()[0] == [
                 {"role": "user", "content": "你好"},
                 {"role": "assistant", "content": ANSWER},
+            ]
+            legacy_memory = conn.execute(
+                """SELECT manifest_jsonb #> '{input_payload,history}'
+                   FROM runtime.run_snapshots WHERE run_id=%s""",
+                (category_priority.json()["run_id"],),
+            ).fetchone()[0]
+            assert legacy_memory == [
+                {"role": message["role"], "content": message["content"]} for message in previous[:2]
             ]
         for id_, target in ((session, path), (legacy_id, legacy_path)):
             assert (await employee.delete(target)).status_code == 204
@@ -297,6 +325,15 @@ async def test_busy_disconnect_and_timeout_leave_run_to_worker(
                     "/chat", json={"question": "你好", "session_id": session}
                 )
                 assert idem.status_code == 409, idem.text
+                other_entry = await employee.post(
+                    "/runs",
+                    json={
+                        "scene_id": "runtime_check",
+                        "session_id": session,
+                        "input": {},
+                    },
+                )
+                assert other_entry.status_code == 409, other_entry.text
                 assert (await employee.delete(f"/chat/sessions/{session}")).status_code == 409
                 inner = asyncio.create_task(
                     other.post("/chat", json={"question": "你好"}, headers=JSON)
@@ -318,12 +355,167 @@ async def test_busy_disconnect_and_timeout_leave_run_to_worker(
                 await asyncio.gather(first, return_exceptions=True)
         with psycopg.connect(settings.database_url) as conn:
             assert conn.execute(
-                "SELECT status FROM runtime.runs WHERE session_id=%s", (session,)
-            ).fetchone() == ("queued",)
+                """SELECT r.status FROM runtime.runs r JOIN runtime.chat_sessions s
+                     USING (tenant_id,session_id)
+                   WHERE r.session_id=%s AND r.run_id=s.active_run_id""",
+                (session,),
+            ).fetchall() == [("queued",)]
+            assert conn.execute(
+                "SELECT count(*) FROM runtime.runs WHERE session_id=%s", (session,)
+            ).fetchone() == (1,)
         worker = _worker(settings)
         async with worker.open():
             await _drain(worker)
+            accepted = await employee.post(
+                "/runs",
+                json={
+                    "scene_id": "general_chat",
+                    "session_id": session,
+                    "input": {"question": "hi"},
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            blocked = await employee.post("/chat", json={"question": "你好", "session_id": session})
+            assert blocked.status_code == 409, blocked.text
+            await _drain(worker)
         assert (await employee.get(f"/chat/sessions/{session}/messages")).status_code == 200
+
+
+async def test_run_creation_reads_history_after_concurrent_chat_commit(
+    kb_settings, offline_models, monkeypatch
+):
+    offline_models(OfflineProvider("standard"))
+    url = kb_settings.database_url
+    async with _browsers(kb_settings) as (app, employee, _):
+        worker = _worker(kb_settings)
+        async with worker.open(), asyncio.timeout(20):
+            first = await _ask(employee, worker, url, {"question": "你好"})
+            assert first.status_code == 200, first.text
+            session = first.json()["session_id"]
+
+            create = app.state.run_service.create_run
+            creating, resume = asyncio.Event(), asyncio.Event()
+
+            async def pause_create(*args, **kwargs):
+                if kwargs["input_payload"]["question"] == "你是谁":
+                    creating.set()
+                    await resume.wait()
+                return await create(*args, **kwargs)
+
+            monkeypatch.setattr(app.state.run_service, "create_run", pause_create)
+            delayed = asyncio.create_task(
+                employee.post(
+                    "/chat", json={"question": "你是谁", "session_id": session}, headers=JSON
+                )
+            )
+            try:
+                await creating.wait()
+                intervening = await _ask(
+                    employee, worker, url, {"question": "谢谢", "session_id": session}
+                )
+                assert intervening.status_code == 200, intervening.text
+                resume.set()
+                await _queued(url, 1)
+                await _drain(worker)
+                last = await delayed
+            finally:
+                if not delayed.done():
+                    delayed.cancel()
+                    await asyncio.gather(delayed, return_exceptions=True)
+        assert last.status_code == 200, last.text
+        with psycopg.connect(url) as conn:
+            history = conn.execute(
+                """SELECT manifest_jsonb #> '{input_payload,history}'
+                   FROM runtime.run_snapshots WHERE run_id=%s""",
+                (last.json()["run_id"],),
+            ).fetchone()[0]
+        assert history == [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": ANSWER},
+            {"role": "user", "content": "谢谢"},
+            {"role": "assistant", "content": ANSWER},
+        ]
+
+
+@pytest.mark.parametrize("accept", ["application/json", "text/event-stream"])
+async def test_wait_maps_real_run_pool_outage(kb_settings, offline_models, monkeypatch, accept):
+    offline_models(OfflineProvider("standard"))
+    async with _browsers(kb_settings) as (app, employee, _):
+        create = app.state.run_service.create_run
+
+        async def create_then_close_pool(*args, **kwargs):
+            result = await create(*args, **kwargs)
+            await app.state.nexa_container.run_pool.close()
+            return result
+
+        monkeypatch.setattr(app.state.run_service, "create_run", create_then_close_pool)
+        response = await employee.post(
+            "/chat", json={"question": "你好"}, headers={"Accept": accept}
+        )
+        if accept == "application/json":
+            assert response.status_code == 503, response.text
+            error = response.json()
+        else:
+            assert response.status_code == 200, response.text
+            frames = parse_sse(response.text)
+            assert [frame["event"] for frame in frames] == ["meta", "error"]
+            error = frames[-1]["data"]
+            assert error["request_id"] == frames[0]["data"]["request_id"]
+        assert error["code"] == "internal"
+        assert set(error) == {"code", "message", "request_id"}
+        with psycopg.connect(kb_settings.database_url) as conn:
+            assert conn.execute("SELECT status FROM runtime.runs").fetchall() == [("queued",)]
+
+
+async def test_compose_worker_command_consumes_default_chat(kb_settings, tmp_path, monkeypatch):
+    backend = Path(__file__).resolve().parents[2]
+    compose = backend.parent / "payload/docker/docker-compose.yml"
+    services = yaml.safe_load(compose.read_text())["services"]
+    api, worker = services["backend"], services["runtime-worker"]
+    assert worker["image"] == api["image"]
+    assert worker["environment"] == api["environment"]
+    assert worker["env_file"] == api["env_file"]
+    assert worker["volumes"] == api["volumes"]
+    assert worker["depends_on"] == {"backend": {"condition": "service_healthy"}}
+    assert worker["healthcheck"] == {"disable": True}
+    python, *command = worker["command"]
+    assert python == "python"
+
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """model_list:
+  - model_name: corporate-chat
+    litellm_params: {model: openai/gpt-4o-mini, api_key: offline, mock_response: "离线回答"}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DATABASE_URL", kb_settings.database_url)
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(config))
+    monkeypatch.setenv("RAG_CHAT_MODEL", "corporate-chat")
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "litellm")
+    monkeypatch.setenv("NEXA_CHAT_COMPAT_TIMEOUT_SECONDS", "30")
+    settings = replace(kb_settings, chat_model="corporate-chat")
+    log = tmp_path / "runtime-worker.log"
+    async with _browsers(settings, live=True) as (_, employee, _):
+        with log.open("wb") as output:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, *command, cwd=backend, stdout=output, stderr=output
+            )
+        try:
+            async with asyncio.timeout(35):
+                response = await employee.post(
+                    "/chat", json={"question": "你好"}, headers=JSON, timeout=35
+                )
+            assert response.status_code == 200, (response.text, log.read_text())
+            assert response.json()["response"]["answer"] == "离线回答"
+        finally:
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=8)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
 
 
 @pytest.mark.parametrize(("case", "http_status"), [("denied", 403), ("version", 409)])

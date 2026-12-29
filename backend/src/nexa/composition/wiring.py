@@ -193,8 +193,8 @@ def build_container(
         if scenario_registry is None:
             scenarios = (
                 ControlledScenario(saver),
-                GeneralChatScenario(model_gateway, saver),
-                KnowledgeQAScenario(knowledge, model_gateway, saver),
+                GeneralChatScenario(model_gateway, saver, model=settings.chat_model),
+                KnowledgeQAScenario(knowledge, model_gateway, saver, model=settings.chat_model),
             )
             scenario_registry = {
                 scenario.scene_id: {scenario.scene_version: scenario} for scenario in scenarios

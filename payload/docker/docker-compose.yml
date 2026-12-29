@@ -1,14 +1,14 @@
-# nexa-agent 的 Docker 部署：db（PostgreSQL + pgvector）、backend（FastAPI + 入库 worker）、web（nginx + 前端）。
+# nexa-agent 的 Docker 部署：db（PostgreSQL + pgvector）、backend（FastAPI + 入库 worker）、runtime-worker（Nexa Run 消费者）、web（nginx + 前端）。
 #
 # 用法（在仓库根或本目录均可）：
 #   cp payload/docker/.env.example payload/docker/.env        # 按注释修改数据库密码
 #   cp backend/model_config.example.yaml backend/model_config.yaml   # 配好 chat 模型
 #   # 把 BGE-M3 权重放到 models/BAAI/bge-m3（容器运行时不联网下载）
-#   docker compose -f payload/docker/docker-compose.yml up -d --build
+#   按 docs/docker.md 构建镜像、启动数据库并执行预迁移，再启动完整服务。
 #   docker compose -f payload/docker/docker-compose.yml exec backend python -m rag_agent.identity
 #   打开 http://localhost:8080，用首位管理员登录名和密码登录
 #
-# payload/docker/.env 同时用于：compose 变量替换，以及作为 backend 容器的环境变量文件。
+# payload/docker/.env 同时用于：compose 变量替换，以及作为 backend 和 runtime-worker 容器的环境变量文件。
 name: nexa-agent
 
 services:
@@ -37,10 +37,10 @@ services:
       args:
         # cpu（默认，镜像小）| auto | cu128 ...（GPU 构建）
         TORCH_BACKEND: ${TORCH_BACKEND:-cpu}
-    image: ${IMAGE_REGISTRY:-}nexa-agent-backend:${IMAGE_TAG:-latest}
+    image: &backend-image ${IMAGE_REGISTRY:-}nexa-agent-backend:${IMAGE_TAG:-latest}
     restart: unless-stopped
     env_file: .env
-    environment:
+    environment: &backend-environment
       # 以下由 compose 固定，容器内路径与卷挂载一一对应，.env 里同名变量不生效
       DATABASE_URL: postgresql://${POSTGRES_USER:-nexa}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-nexa}
       RAG_DATA_DIR: /data
@@ -48,7 +48,7 @@ services:
       RAG_MODEL_CONFIG: /app/model_config.yaml
       # 容器里没有 MPS，默认用 CPU；GPU 构建且已配好 NVIDIA runtime 时可在 .env 里改
       RAG_EMBED_DEVICE: ${RAG_EMBED_DEVICE:-cpu}
-    volumes:
+    volumes: &backend-volumes
       # 上传的 PDF：$RAG_DATA_DIR/uploads
       - ${DATA_DIR:-../../data}:/data
       # BGE-M3 权重：/models/BAAI/bge-m3，只读
@@ -66,6 +66,19 @@ services:
     # 仅绑定本机，方便直接调试 API；对外访问请走 web
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+
+  runtime-worker:
+    image: *backend-image
+    restart: unless-stopped
+    command: ["python", "-m", "entrypoints.worker"]
+    env_file: .env
+    environment: *backend-environment
+    volumes: *backend-volumes
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      disable: true
 
   web:
     build:

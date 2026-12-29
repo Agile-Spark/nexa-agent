@@ -17,6 +17,7 @@ class NexaSettings:
     environment: str = "dev"
     database_url: str | None = None
     model_config_path: str | None = None
+    chat_model: str = "chat-default"
     enable_production_write_connectors: bool = False
     run_lease_ttl_seconds: float = 30.0
     lease_sweeper_interval_seconds: float = 15.0
@@ -83,6 +84,7 @@ class NexaSettings:
             database_url=os.getenv("DATABASE_URL"),
             default_tenant_id=os.getenv("NEXA_DEFAULT_TENANT_ID", "default"),
             model_config_path=str(Path(model_config).expanduser()) if model_config else None,
+            chat_model=(model_setting("RAG_CHAT_MODEL") or "").strip() or "chat-default",
             embedding_provider=(model_setting("RAG_EMBEDDING_PROVIDER") or "").strip().lower()
             or "local",
             embedding_model=(model_setting("RAG_EMBEDDING_MODEL") or "").strip() or "bge-m3",

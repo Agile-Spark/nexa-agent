@@ -96,6 +96,7 @@ def test_model_settings_file_is_read_with_process_environment_priority(
     )
     values = {
         "RAG_MODEL_CONFIG": str(path),
+        "RAG_CHAT_MODEL": "file-chat",
         "RAG_EMBEDDING_PROVIDER": "local",
         "RAG_EMBEDDING_MODEL": "bge-m3",
         "RAG_MODEL_CACHE": str(tmp_path / "cache"),
@@ -116,11 +117,14 @@ def test_model_settings_file_is_read_with_process_environment_priority(
     monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", "3")
     parsed = settings.NexaSettings.from_env()
     assert parsed.model_config_path == str(path)
+    assert parsed.chat_model == "file-chat"
     assert parsed.local_embedding_model_dir == str(tmp_path / "cache/BAAI/bge-m3")
     assert parsed.embedding_provider == "local" and parsed.embedding_model == "bge-m3"
     assert parsed.local_embedding_device == "cpu" and parsed.local_embedding_dim == 1024
     assert parsed.local_embedding_batch_size == 3
     assert build_container("api", parsed).model_gateway is not None
+    monkeypatch.setenv("RAG_CHAT_MODEL", "environment-chat")
+    assert settings.NexaSettings.from_env().chat_model == "environment-chat"
     monkeypatch.setenv("RAG_MODEL_CONFIG", "")
     assert build_container("api").model_gateway is None
 
