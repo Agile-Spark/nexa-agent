@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import Mapping
 from typing import Any, NotRequired, TypedDict
 
@@ -6,8 +5,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from nexa.contracts.errors import DomainError, ModelTimeoutError, ModelUnavailableError
-from nexa.contracts.model import ChatRequest
-from nexa.contracts.ports.model_gateway import ModelGatewayPort
+from nexa.contracts.model import ChatRequest, Usage
+from nexa.contracts.ports.model_gateway import ModelGatewayPort, observe_chat_attempts
 from nexa.contracts.run import (
     ResumeSignal,
     ScenarioCheckpointPort,
@@ -100,29 +99,36 @@ class GeneralChatScenario:
     ) -> dict[str, str]:
         budget = runtime.context["budget"]
         budget.step()
-        if self._model_gateway is None:
+        gateway = self._model_gateway
+        if gateway is None:
             raise ModelUnavailableError("chat model gateway is not configured")
         budget.model_call()
-        remaining = budget.remaining_seconds()
-        try:
-            async with asyncio.timeout(remaining):
-                response = await self._model_gateway.acomplete(
-                    ChatRequest(
-                        self._model,
-                        (
-                            {"role": "system", "content": _SYSTEM_PROMPT},
-                            *state["history"],
-                            {"role": "user", "content": state["question"]},
-                        ),
-                        max_tokens=self._budget.max_total_tokens - budget.total_tokens,
-                        run_id=runtime.context["run_id"],
-                        timeout=remaining,
-                    )
-                )
-        except (TimeoutError, ModelTimeoutError):
-            budget.remaining_seconds()
-            raise
-        budget.record_usage(response.usage)
+        observed_usage = False
+
+        def record_attempt(usage: Usage) -> None:
+            nonlocal observed_usage
+            observed_usage = True
+            budget.record_usage(usage)
+
+        request = ChatRequest(
+            self._model,
+            (
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                *state["history"],
+                {"role": "user", "content": state["question"]},
+            ),
+            max_tokens=self._budget.max_total_tokens - budget.total_tokens,
+            run_id=runtime.context["run_id"],
+            timeout=budget.remaining_seconds(),
+        )
+        with observe_chat_attempts(request, record_attempt):
+            try:
+                response = await budget.wait(lambda: gateway.acomplete(request))
+            except ModelTimeoutError:
+                budget.remaining_seconds()
+                raise
+        if not observed_usage:
+            budget.record_usage(response.usage)
         answer = (response.content or "").strip()
         result = self._validation.validate(answer)
         if not result.passed:

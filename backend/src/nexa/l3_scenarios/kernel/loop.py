@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 from .budget import BudgetTracker
 
@@ -11,6 +12,5 @@ async def run_steps[State](
 ) -> State:
     while not is_done(state):
         budget.step()
-        state = await step(state)
-        budget.remaining_seconds()
+        state = await budget.wait(partial(step, state))
     return state

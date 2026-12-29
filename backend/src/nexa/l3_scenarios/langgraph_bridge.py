@@ -5,7 +5,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt
 
 from nexa.contracts.errors import ApprovalMismatch, DomainError
 from nexa.contracts.run import (
@@ -53,23 +53,42 @@ class LangGraphScenarioBridge:
                     raise ApprovalMismatch("approval resume requires an exact checkpoint")
                 state = await execution.aget_state(config)
                 pending_ids = tuple(interruption.id for interruption in state.interrupts)
-                graph_input = Command(resume=self.hitl.resume_payload(signal, pending_ids))
+                interrupt_id = signal.interrupt_id
+                if interrupt_id is None or pending_ids != (interrupt_id,):
+                    raise ApprovalMismatch("approval signal does not match the pending interrupt")
+                payload = self.hitl.resume_payload(signal, pending_ids)
+                graph_input = Command(resume={interrupt_id: payload})
             else:
                 graph_input = initial_input() if checkpoint_id is None else None
-            output = await execution.ainvoke(
-                graph_input, config, context=graph_context, version="v2"
-            )
-            if output.interrupts:
-                if len(output.interrupts) != 1:
+            value = None
+            interrupts: list[Interrupt] = []
+            static_pause = False
+            async for part in execution.astream(
+                graph_input,
+                config,
+                context=graph_context,
+                stream_mode=["values", "updates"],
+                version="v2",
+            ):
+                if part["type"] == "values":
+                    value = part["data"]
+                elif "__interrupt__" in part["data"]:
+                    interruptions = part["data"]["__interrupt__"]
+                    static_pause |= not interruptions
+                    interrupts.extend(interruptions)
+            if static_pause:
+                raise ApprovalMismatch("graph paused without an approval interrupt")
+            if interrupts:
+                if len(interrupts) != 1:
                     raise ApprovalMismatch("an advance can request one approval")
-                interruption = output.interrupts[0]
+                interruption = interrupts[0]
                 draft = self.hitl.approval_draft(interruption.value, interruption.id)
                 return ScenarioOutcome(
                     "wait_approval",
                     checkpoint_batch=session.take_batch(thread_id=thread_id),
                     approval_draft=draft,
                 )
-            payload = result_payload(output.value)
+            payload = result_payload(value)
             return ScenarioOutcome(
                 "succeeded",
                 checkpoint_batch=session.take_batch(thread_id=thread_id),
@@ -78,9 +97,15 @@ class LangGraphScenarioBridge:
             )
         except (DomainError, GraphRecursionError) as exc:
             code = exc.code if isinstance(exc, DomainError) else "graph_recursion_limit"
+            # An invalid interrupt can contain values the checkpoint serializer
+            # cannot write. Commit the terminal event without its staged writes.
             return ScenarioOutcome(
                 "failed",
-                checkpoint_batch=session.take_batch(thread_id=thread_id),
+                checkpoint_batch=(
+                    None
+                    if isinstance(exc, ApprovalMismatch)
+                    else session.take_batch(thread_id=thread_id)
+                ),
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
                 error_code=code,
             )

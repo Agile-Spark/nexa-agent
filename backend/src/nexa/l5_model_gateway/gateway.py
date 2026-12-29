@@ -30,7 +30,7 @@ from ..contracts.model import (
     ToolCall,
     ToolCallDelta,
 )
-from ..contracts.ports.model_gateway import RunLedgerHook
+from ..contracts.ports.model_gateway import RunLedgerHook, chat_attempt_observer
 from ..contracts.ports.model_provider import ModelProviderPort
 from .hooks import ModelHook
 from .ledger import LedgerRecorder
@@ -474,9 +474,12 @@ class ModelGateway:
     ) -> ChatResponse:
         call_id = self._ledger.new_call_id()
         run_id = request.run_id or ""
+        on_usage = chat_attempt_observer(request)
         request, attempts = await self._prepare_chat(request, response_model)
         async for attempt in attempts:
-            async with self._router.record(attempt, self._ledger, run_id, call_id):
+            async with self._router.record(
+                attempt, self._ledger, run_id, call_id, on_usage=on_usage
+            ):
                 response = await self._provider.acomplete(
                     request, deployment=attempt.deployment.deployment_id
                 )

@@ -7,11 +7,12 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from nexa.contracts.errors import ModelUnavailableError
-from nexa.contracts.model import ChatResponse, Usage
+from nexa.contracts.model import ChatResponse, ModelDeploymentSpec, ModelRouterConfig, Usage
 from nexa.contracts.run import RunSnapshot, ScenarioRunContext
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.catalog.general_chat import GeneralChatScenario
 from nexa.l3_scenarios.kernel.budget import BudgetLimits
+from nexa.l5_model_gateway import ModelGateway, ModelRouter
 
 
 class _Checkpoints:
@@ -164,3 +165,52 @@ async def test_model_unavailable_is_controlled(context, configured):
     outcome = await GeneralChatScenario(model, _Checkpoints()).advance(context, None, None)
     assert outcome.kind == "failed"
     assert outcome.candidate_events[0].payload == {"error_code": "model_unavailable"}
+
+
+@pytest.mark.parametrize("routing", ["retry", "fallback"])
+@pytest.mark.parametrize(
+    ("usages", "expected"), [((4, 3), "failed"), ((3, 2), "succeeded"), ((6,), "failed")]
+)
+async def test_general_chat_budgets_every_gateway_attempt(context, routing, usages, expected):
+    class OfflineProvider:
+        def __init__(self):
+            self.deployments = []
+
+        async def acomplete(self, request, *, deployment):
+            self.deployments.append(deployment)
+            assert request.run_id == "run"
+            if len(self.deployments) == 1:
+                error = ModelUnavailableError("retryable")
+                error.observed_usage = Usage(total_tokens=usages[0])
+                raise error
+            return ChatResponse(content="ok", usage=Usage(total_tokens=usages[1]))
+
+    class Ledger:
+        def __init__(self):
+            self.attempts = []
+
+        async def record(self, run_id, call_id, attempt, provider, model, usage, outcome):
+            self.attempts.append((run_id, call_id, attempt, provider, model, usage, outcome))
+
+    primary = ModelDeploymentSpec("primary", "chat-default", "offline", "primary-model")
+    backup = ModelDeploymentSpec("backup", "backup", "offline", "backup-model")
+    if routing == "retry":
+        config = ModelRouterConfig((primary,), num_retries=1)
+        second_deployment = "primary"
+    else:
+        config = ModelRouterConfig((primary, backup), fallbacks={"chat-default": ("backup",)})
+        second_deployment = "backup"
+
+    provider, ledger = OfflineProvider(), Ledger()
+    gateway = ModelGateway(provider, ModelRouter(config), ledger_hook=ledger)
+    scenario = GeneralChatScenario(gateway, _Checkpoints(), BudgetLimits(max_total_tokens=5))
+    outcome = await scenario.advance(context, None, None)
+    assert outcome.kind == expected
+    assert outcome.error_code == ("budget_exceeded" if expected == "failed" else None)
+    assert [event.event_type for event in outcome.candidate_events] == [f"run.{expected}"]
+    assert provider.deployments == ["primary", second_deployment][: len(usages)]
+    assert [(row[0], row[2], row[5].total_tokens, row[6]) for row in ledger.attempts] == [
+        ("run", index, tokens, "error" if index == 1 else "success")
+        for index, tokens in enumerate(usages, 1)
+    ]
+    assert len({row[1] for row in ledger.attempts}) == 1

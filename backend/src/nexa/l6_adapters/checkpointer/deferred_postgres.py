@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
@@ -15,15 +16,19 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
     empty_checkpoint,
     get_serializable_checkpoint_metadata,
+    writes_sort_key,
 )
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.pregel._checkpoint import acheckpoint_superseded
 from langgraph.pregel._task_status import read_task_statuses
 from langgraph.types import Interrupt
 from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from nexa.contracts.errors import ExactCheckpointNotFoundError, ExactCheckpointRequiredError
+
+_SUBGRAPH_HEADS = "nexa_subgraph_heads"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +45,12 @@ class _Writes:
     writes: tuple[tuple[str, Any], ...]
     task_id: str
     task_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RootBindings:
+    config: RunnableConfig
+    heads: dict[str, str]
 
 
 class CheckpointBatch:
@@ -136,7 +147,8 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         self.require_exact_checkpoint_id = require_exact_checkpoint_id
         self._operations: dict[tuple[str, str], list[_CheckpointWrite | _Writes]] = {}
         self._session_thread: str | None = None
-        self._starting_fresh = False
+        self._start_id: str | None = None
+        self._subgraph_heads: dict[str, str] | None = None
 
     @property
     def saver(self) -> DeferredPostgresSaver:
@@ -145,7 +157,8 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
     def open_session(self, thread_id: str, checkpoint_id: str | None) -> DeferredPostgresSaver:
         saver = DeferredPostgresSaver(self.backing)
         saver._session_thread = thread_id
-        saver._starting_fresh = checkpoint_id is None
+        saver._start_id = checkpoint_id
+        saver._subgraph_heads = {} if checkpoint_id is None else None
         return saver
 
     @property
@@ -203,10 +216,25 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         if self._session_thread is not None:
             if thread_id != self._session_thread or checkpoint_ns:
                 raise ValueError("select the session's root checkpoint scope")
+            heads = dict(self._subgraph_heads or {})
+            for (scope_thread, ns), operations in self._operations.items():
+                if scope_thread == thread_id and ns:
+                    if latest := self._staged_checkpoint(operations):
+                        heads[ns] = latest.checkpoint["id"]
+            root = self._staged_checkpoint(self._operations.get((thread_id, ""), ()))
+            operations: list[_CheckpointWrite | _Writes | _RootBindings] = [
+                operation for ops in self._operations.values() for operation in ops
+            ]
+            if root is not None:
+                root.metadata[_SUBGRAPH_HEADS] = heads
+            elif self._start_id is not None and heads != (self._subgraph_heads or {}):
+                # A child can pause again while the root is still in the same
+                # superstep. Update the existing root's bindings with its writes.
+                operations.append(_RootBindings(self._root_config(), heads))
             batch = CheckpointBatch(
                 thread_id=thread_id,
                 checkpoint_ns="",
-                operations=[operation for ops in self._operations.values() for operation in ops],
+                operations=operations,
                 _include_subgraphs=True,
             )
             batch.validate_scope(thread_id, "")
@@ -222,29 +250,205 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
             operations=self._operations.pop((thread_id, checkpoint_ns), ()),
         )
 
-    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        configurable = config.get("configurable", {})
-        if self._session_thread is not None:
-            if configurable.get("thread_id") != self._session_thread:
-                raise ExactCheckpointRequiredError("checkpoint thread must match the session")
-            if not configurable.get("checkpoint_id") and self._starting_fresh:
-                return None
-        if self.require_exact_checkpoint_id and not configurable.get("checkpoint_id"):
-            # LangGraph compares an addressed snapshot with the head. Subgraph reads
-            # without an ID are scoped by the parent task's checkpoint namespace.
-            subgraph = self._session_thread is not None and configurable.get("checkpoint_ns")
-            if not subgraph and sys._getframe(1).f_code is not acheckpoint_superseded.__code__:
-                raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
-        result = await self.backing.aget_tuple(config)
-        if (
-            self.require_exact_checkpoint_id
-            and configurable.get("checkpoint_id")
-            and result is None
-        ):
-            raise ExactCheckpointNotFoundError(
-                f"checkpoint_id was not found: {config['configurable']['checkpoint_id']}"
+    @staticmethod
+    def _staged_checkpoint(
+        operations: Sequence[_CheckpointWrite | _Writes], checkpoint_id: str | None = None
+    ) -> _CheckpointWrite | None:
+        checkpoints = (
+            op
+            for op in operations
+            if isinstance(op, _CheckpointWrite)
+            and (checkpoint_id is None or op.checkpoint["id"] == checkpoint_id)
+        )
+        return max(checkpoints, key=lambda op: op.checkpoint["id"], default=None)
+
+    def _check_session_scope(self, config: RunnableConfig) -> tuple[str, str]:
+        thread_id, ns = _scope(config)
+        if self._session_thread is not None and thread_id != self._session_thread:
+            raise ExactCheckpointRequiredError("checkpoint thread must match the session")
+        return thread_id, ns
+
+    def _root_config(self) -> RunnableConfig:
+        return {
+            "configurable": {
+                "thread_id": self._session_thread,
+                "checkpoint_ns": "",
+                "checkpoint_id": self._start_id,
+            }
+        }
+
+    async def _load_subgraph_heads(self) -> dict[str, str] | None:
+        if self._subgraph_heads is None and self._start_id is not None:
+            root = await self.backing.aget_tuple(self._root_config())
+            if root is None:
+                raise ExactCheckpointNotFoundError("session root checkpoint was not found")
+            heads = root.metadata.get(_SUBGRAPH_HEADS)
+            if heads is not None:
+                self._subgraph_heads = dict(heads)
+        return self._subgraph_heads
+
+    def _with_staged_writes(self, saved: CheckpointTuple) -> CheckpointTuple:
+        operations = self._operations.get(_scope(saved.config), ())
+        writes = [
+            op
+            for op in operations
+            if isinstance(op, _Writes)
+            and op.config["configurable"]["checkpoint_id"] == saved.checkpoint["id"]
+        ]
+        if not writes:
+            return saved
+
+        # PostgreSQL returns pending writes in task-path order. Keep existing
+        # regular writes and upsert the reserved channels as its saver does.
+        pending = list(saved.pending_writes or ())
+        paths: dict[str, str] = {}
+        offsets: dict[str, int] = {}
+        slots: dict[tuple[str, int], int] = {}
+        for offset, (task, channel, _) in enumerate(pending):
+            idx = WRITES_IDX_MAP.get(channel)
+            if idx is None:
+                idx = offsets.get(task, 0)
+                offsets[task] = idx + 1
+            slots[task, idx] = offset
+        for op in writes:
+            upsert = all(channel in WRITES_IDX_MAP for channel, _ in op.writes)
+            paths[op.task_id] = op.task_path
+            for idx, (channel, value) in enumerate(op.writes):
+                key = (op.task_id, WRITES_IDX_MAP.get(channel, idx))
+                write = (op.task_id, channel, deepcopy(value))
+                if key not in slots:
+                    slots[key] = len(pending)
+                    pending.append(write)
+                elif upsert:
+                    pending[slots[key]] = write
+        if not saved.pending_writes:
+            pending = [
+                pending[slots[key]]
+                for key in sorted(slots, key=lambda key: writes_sort_key(paths[key[0]], *key))
+            ]
+        return saved._replace(pending_writes=pending)
+
+    async def _read_checkpoint(
+        self, config: RunnableConfig, *, use_staged: bool = True
+    ) -> CheckpointTuple | None:
+        if not use_staged:
+            return await self.backing.aget_tuple(config)
+        checkpoint_id = config["configurable"].get("checkpoint_id")
+        staged = self._staged_checkpoint(self._operations.get(_scope(config), ()), checkpoint_id)
+        if staged is not None:
+            address = _checkpoint_address(staged.config)
+            address["configurable"]["checkpoint_id"] = staged.checkpoint["id"]
+            saved = CheckpointTuple(
+                address,
+                deepcopy(staged.checkpoint),
+                deepcopy(staged.metadata),
+                deepcopy(staged.config) if staged.config["configurable"]["checkpoint_id"] else None,
+                [],
             )
+        else:
+            saved = await self.backing.aget_tuple(config)
+        return self._with_staged_writes(saved) if saved is not None else None
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        thread_id, ns = self._check_session_scope(config)
+        checkpoint_id = config["configurable"].get("checkpoint_id")
+        checking_head = sys._getframe(1).f_code is acheckpoint_superseded.__code__
+        original_id = checkpoint_id
+        if not checkpoint_id:
+            if self._session_thread is not None:
+                if staged := self._staged_checkpoint(self._operations.get((thread_id, ns), ())):
+                    checkpoint_id = staged.checkpoint["id"]
+                elif ns:
+                    heads = await self._load_subgraph_heads()
+                    if heads is None:
+                        raise ExactCheckpointRequiredError("root has no bound subgraph checkpoints")
+                    checkpoint_id = heads.get(ns)
+                    if checkpoint_id is None:
+                        return None
+                elif self._start_id is None:
+                    return None
+            if not checkpoint_id and self.require_exact_checkpoint_id and not checking_head:
+                raise ExactCheckpointRequiredError("checkpoint_id is required for restore")
+
+        address = _checkpoint_address(config)
+        address["configurable"]["checkpoint_id"] = checkpoint_id
+        result = await self._read_checkpoint(address, use_staged=self._session_thread is not None)
+        if (
+            checkpoint_id
+            and result is None
+            and (self.require_exact_checkpoint_id or not original_id)
+        ):
+            raise ExactCheckpointNotFoundError(f"checkpoint_id was not found: {checkpoint_id}")
         return result
+
+    async def alist(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> AsyncIterator[CheckpointTuple]:
+        if self._session_thread is None:
+            async for saved in self.backing.alist(
+                config, filter=filter, before=before, limit=limit
+            ):
+                yield saved
+            return
+        if config is None:
+            raise ExactCheckpointRequiredError("checkpoint history requires a thread and namespace")
+        thread_id, ns = self._check_session_scope(config)
+        if before is not None:
+            boundary = before["configurable"]
+            if boundary.get("thread_id", thread_id) != thread_id:
+                raise ExactCheckpointRequiredError(
+                    "checkpoint history boundary must match the session"
+                )
+        else:
+            boundary = {}
+        bound = boundary.get("checkpoint_id")
+        if before is not None and not bound:
+            raise ExactCheckpointRequiredError(
+                "checkpoint history boundary requires a checkpoint_id"
+            )
+        address = _checkpoint_address(config)
+        exact = address["configurable"]["checkpoint_id"]
+        heads = await self._load_subgraph_heads()
+        head = (heads or {}).get(ns) if ns else self._start_id
+        if staged := self._staged_checkpoint(self._operations.get((thread_id, ns), ())):
+            head = staged.checkpoint["id"]
+        if head is None and ns and heads is None and bound is not None:
+            # Legacy roots have no namespace bindings. LangGraph may still
+            # replay from its explicit, exclusive historical boundary.
+            if self._start_id is not None and bound > self._start_id:
+                raise ExactCheckpointRequiredError("history boundary exceeds the session root")
+            async for saved in self.backing.alist(
+                address, filter=filter, before=before, limit=limit
+            ):
+                yield self._with_staged_writes(saved)
+            return
+
+        while head is not None and (limit is None or limit > 0):
+            address["configurable"]["checkpoint_id"] = head
+            saved = await self._read_checkpoint(_checkpoint_address(address))
+            if saved is None:
+                raise ExactCheckpointNotFoundError(f"checkpoint_id was not found: {head}")
+            if (
+                (bound is None or head < bound)
+                and (exact is None or head == exact)
+                and (
+                    not filter
+                    or all(saved.metadata.get(key) == value for key, value in filter.items())
+                )
+            ):
+                yield saved
+                if limit is not None:
+                    limit -= 1
+            head = (
+                saved.parent_config["configurable"]["checkpoint_id"]
+                if saved.parent_config
+                else None
+            )
 
     async def has_pending_interrupt(
         self,
@@ -289,6 +493,12 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
                 )
                 if _scope(config)[1] == batch.checkpoint_ns:
                     checkpoint_id = config["configurable"]["checkpoint_id"]
+            elif isinstance(operation, _RootBindings):
+                await conn.execute(
+                    """UPDATE runtime.checkpoints SET metadata = metadata || %s
+                       WHERE thread_id = %s AND checkpoint_ns = '' AND checkpoint_id = %s""",
+                    (Jsonb({_SUBGRAPH_HEADS: operation.heads}), batch.thread_id, checkpoint_id),
+                )
             else:
                 await saver.aput_writes(
                     operation.config, list(operation.writes), operation.task_id, operation.task_path

@@ -1,4 +1,5 @@
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from math import isfinite
 from time import monotonic
@@ -41,6 +42,20 @@ class BudgetTracker:
         if remaining <= 0:
             raise BudgetExceeded("max_wall_seconds")
         return remaining
+
+    async def wait[Result](self, operation: Callable[[], Awaitable[Result]]) -> Result:
+        deadline = asyncio.timeout(self.remaining_seconds())
+        try:
+            async with deadline:
+                result = await operation()
+        except TimeoutError as exc:
+            if deadline.expired():
+                raise BudgetExceeded("max_wall_seconds") from exc
+            raise
+        if deadline.expired():
+            raise BudgetExceeded("max_wall_seconds")
+        self.remaining_seconds()
+        return result
 
     def _check(self, used: int, maximum: int, limit: str) -> None:
         self.remaining_seconds()

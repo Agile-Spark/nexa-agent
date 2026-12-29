@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import NotRequired, TypedDict
@@ -7,10 +8,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from nexa.contracts.errors import ApprovalMismatch
 from nexa.contracts.model import Usage
 from nexa.contracts.run import ResumeSignal, RunSnapshot, ScenarioRunContext, canonical_digest
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.kernel.budget import BudgetExceeded, BudgetLimits, BudgetTracker
+from nexa.l3_scenarios.kernel.hitl import ApprovalHook
 from nexa.l3_scenarios.kernel.loop import run_steps
 from nexa.l3_scenarios.kernel.memory import MemoryAssembler
 from nexa.l3_scenarios.kernel.validation import ValidationOutcome, ValidationPipeline
@@ -184,3 +187,91 @@ async def test_bridge_maps_real_graph_interrupt_and_validates_exact_resume(run_c
         ("tenant:run", checkpoint_id),
         ("tenant:run", checkpoint_id),
     ]
+
+
+async def test_loop_cancels_a_step_at_its_wall_deadline():
+    cancelled = asyncio.Event()
+
+    async def stalled(_):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    budget = BudgetTracker(BudgetLimits(max_wall_seconds=0.02))
+    with pytest.raises(BudgetExceeded, match="max_wall_seconds"):
+        await asyncio.wait_for(run_steps(0, stalled, lambda _: False, budget), timeout=0.5)
+    assert cancelled.is_set()
+
+
+async def test_loop_preserves_a_step_timeout_inside_the_wall_budget():
+    async def timed_out(_):
+        raise TimeoutError("step dependency")
+
+    with pytest.raises(TimeoutError, match="step dependency"):
+        await run_steps(0, timed_out, lambda _: False, BudgetTracker(BudgetLimits()))
+
+
+@pytest.mark.parametrize("position", ["before", "after", "nested"])
+async def test_bridge_static_interrupt_does_not_publish_success(run_context, position):
+    class State(TypedDict):
+        text: str
+
+    observed = []
+
+    def child(state: State):
+        observed.append(state["text"])
+        return state
+
+    builder = StateGraph(State)
+    builder.add_node("child", child)
+    builder.add_edge(START, "child")
+    builder.add_edge("child", END)
+    if position == "nested":
+        parent = StateGraph(State)
+        parent.add_node("nested", builder.compile(interrupt_before=["child"]))
+        parent.add_edge(START, "nested")
+        parent.add_edge("nested", END)
+        graph = parent.compile()
+    else:
+        graph = builder.compile(**{f"interrupt_{position}": ["child"]})
+
+    outcome = await LangGraphScenarioBridge(MemoryPort()).advance(
+        graph,
+        run_context,
+        None,
+        None,
+        initial_input=lambda: {"text": "original"},
+        result_payload=dict,
+    )
+    assert outcome.kind == "failed"
+    assert outcome.approval_draft is None
+    assert outcome.result_payload is None
+    assert [event.event_type for event in outcome.candidate_events] == ["run.failed"]
+    assert outcome.error_code == "approval_mismatch"
+    assert observed == (["original"] if position == "after" else [])
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"tool_name": "bad\x00name"},
+        {"target_resource": "bad\ud800target"},
+        {"reason": "bad\x00reason"},
+        {"arguments": {"nested": ["bad\ud800argument"]}},
+        {"expires_at": "yesterday"},
+        {"expires_at": datetime(2026, 12, 28)},
+    ],
+)
+def test_approval_hook_rejects_invalid_persistence_fields(invalid):
+    with pytest.raises(ApprovalMismatch):
+        ApprovalHook().approval_draft({**APPROVAL, **invalid}, "interrupt")
+
+
+def test_approval_hook_preserves_mapping_expiry_and_authors_interrupt_id():
+    expiry = datetime(2026, 12, 28, tzinfo=UTC)
+    draft = ApprovalHook().approval_draft(
+        {**APPROVAL, "expires_at": expiry, "reason": "review", "interrupt_id": "untrusted"},
+        "actual",
+    )
+    assert (draft.expires_at, draft.reason, draft.interrupt_id) == (expiry, "review", "actual")
