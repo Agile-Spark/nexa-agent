@@ -8,6 +8,7 @@ from nexa.contracts.model import ChatResponse
 from nexa.contracts.run import RunSnapshot, ScenarioRunContext
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.catalog.knowledge_qa import KnowledgeQAScenario
+from nexa.l3_scenarios.catalog.knowledge_qa.nodes.adaptive import adaptive_merge
 from nexa.l3_scenarios.catalog.knowledge_qa.planning.validate import validate_plan
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import FALLBACK_HEADER
 from nexa.l3_scenarios.kernel.budget import BudgetLimits
@@ -58,6 +59,68 @@ def test_malformed_plan_uses_original_standard_query_and_category(broken):
     assert plan["need"]["scope"]["category"] == "travel"
     assert plan["actions"] == [
         {"id": "a1", "type": "search_passages", "query": QUESTION, "titles": []}
+    ]
+
+
+def test_validate_plan_rewrites_duplicate_action_ids():
+    plan = validate_plan(
+        {
+            "mode": "adaptive",
+            "rewritten_query": QUESTION,
+            "actions": [
+                {"id": "a1", "type": "search_passages", "query": QUESTION, "category": ""},
+                {
+                    "id": "a1",
+                    "type": "search_passages",
+                    "query": f"{QUESTION}报销凭证",
+                    "category": "travel",
+                },
+            ],
+        },
+        question=QUESTION,
+        category="",
+    )
+    assert [action["id"] for action in plan["actions"]] == ["a1", "a2"]
+    assert [action["category"] for action in plan["actions"]] == ["", "travel"]
+
+
+async def test_adaptive_merge_keeps_each_duplicate_id_lane_scope():
+    class Runtime:
+        context = type(
+            "Ctx",
+            (),
+            {"budget": type("Budget", (), {"step": staticmethod(lambda: None)})()},
+        )()
+
+    hits = []
+    for category in ("", "travel"):
+        hits.append(
+            {
+                **HIT,
+                "evidence_scope": {"category": category, "doc_ids": None},
+            }
+        )
+    merged = await adaptive_merge(
+        {
+            "actions": [
+                {"id": "a1", "type": "search_passages", "query": QUESTION, "category": ""},
+                {
+                    "id": "a1",
+                    "type": "search_passages",
+                    "query": f"{QUESTION}报销凭证",
+                    "category": "travel",
+                },
+            ],
+            "round_lanes": [
+                {"order": 0, "id": "a1", "hits": [hits[0]]},
+                {"order": 1, "id": "a1", "hits": [hits[1]]},
+            ],
+        },
+        Runtime(),
+    )
+    assert merged["reranked_results"][0]["evidence_scopes"] == [
+        {"category": "", "doc_ids": None},
+        {"category": "travel", "doc_ids": None},
     ]
 
 

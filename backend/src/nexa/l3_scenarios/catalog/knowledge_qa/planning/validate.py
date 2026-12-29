@@ -111,6 +111,22 @@ def _normalize_action(raw: dict[str, Any], index: int, fallback_query: str) -> d
     }
 
 
+def _unique_action_ids(actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    used: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    next_index = 1
+    for action in actions:
+        action_id = str(action.get("id") or "")
+        if not action_id or action_id in used:
+            while f"a{next_index}" in used:
+                next_index += 1
+            action_id = f"a{next_index}"
+        used.add(action_id)
+        unique.append({**action, "id": action_id})
+        next_index += 1
+    return unique
+
+
 def choose_mode(need: dict[str, Any], requested: str) -> str:
     signals = need.get("signals") or {}
     if requested == "agentic" and signals.get("needs_iteration"):
@@ -192,10 +208,12 @@ def validate_plan(
     need = normalize_need(draft, category=category)
     requested = str(draft.get("mode", "")).strip()
     mode = choose_mode(need, requested)
-    actions = [
-        _normalize_action(raw, index, query)
-        for index, raw in enumerate(draft.get("actions", [])[:MAX_ACTIONS], start=1)
-    ]
+    actions = _unique_action_ids(
+        [
+            _normalize_action(raw, index, query)
+            for index, raw in enumerate(draft.get("actions", [])[:MAX_ACTIONS], start=1)
+        ]
+    )
     if not actions:
         if need["evidence_kind"] == "documents" or need["task"] == "enumerate":
             actions = [

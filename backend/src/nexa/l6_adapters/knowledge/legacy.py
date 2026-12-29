@@ -188,6 +188,33 @@ class LegacyKnowledgeReader:
         )
         return await cursor.fetchall()
 
+    async def lock_chunks(self, chunk_ids: Sequence[str]) -> list[dict[str, Any]]:
+        if not chunk_ids:
+            return []
+        conn = transition_connection(self._database_url)
+        if conn is None:
+            raise RuntimeError("delivery requires an active transition transaction")
+        cursor = await conn.execute(
+            sql.SQL(
+                "SELECT node_id, text, metadata_ FROM {}.data_chunks "
+                "WHERE node_id = ANY(%s) ORDER BY node_id, id FOR SHARE"
+            ).format(sql.Identifier(self._schema)),
+            (list(chunk_ids),),
+        )
+        rows = []
+        for row in await cursor.fetchall():
+            metadata = row["metadata_"] or {}
+            rows.append(
+                {
+                    "chunk_id": row["node_id"],
+                    "doc_id": metadata.get("doc_id"),
+                    "text": row["text"],
+                    "page": metadata.get("page"),
+                    "chunk_index": metadata.get("chunk_index"),
+                }
+            )
+        return rows
+
     async def retrieve(
         self,
         query: str,

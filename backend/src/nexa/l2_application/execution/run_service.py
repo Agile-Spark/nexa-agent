@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -263,8 +263,23 @@ class RunService:
             next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
             if outcome.kind == "continue"
             else None,
-            finalize_success=outcome.finalize_success,
+            finalize_success=self._terminal_finalize(run, outcome.finalize_success),
         )
+
+    def _terminal_finalize(
+        self, run: RunRecord, finalize_success: Callable[[], Awaitable[Any]] | None
+    ) -> Callable[[], Awaitable[Any]] | None:
+        if finalize_success is None:
+            return None
+
+        async def finalize() -> Any:
+            if self.control_store is not None:
+                security = await self._scenario_security(run)
+                if security is None:
+                    raise AuthorizationError("knowledge index is not accessible")
+            return await finalize_success()
+
+        return finalize
 
     async def _scenario_security(self, run: RunRecord) -> SecurityContext | None:
         now = datetime.now(UTC)

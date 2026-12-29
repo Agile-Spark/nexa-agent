@@ -1,12 +1,12 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from nexa.contracts.errors import AuthorizationError, ModelUnavailableError
 from nexa.contracts.model import EmbedResponse, RerankHit, RerankResponse, Usage
-from nexa.contracts.security import SecurityContext
+from nexa.contracts.security import PrincipalKind, SecurityContext
 from nexa.l3_scenarios.kernel.budget import BudgetExceeded, BudgetLimits, BudgetTracker
 from nexa.l4_capabilities.knowledge.service import KnowledgeService
 
@@ -157,3 +157,124 @@ async def test_search_model_budget_with_gateway_port(
     assert gateway.arerank.await_count == int(expected_calls == 2)
     assert budget.model_calls == expected_calls
     assert budget.total_tokens == expected_tokens
+
+
+def _delivery_hit(**overrides):
+    hit = {
+        "doc_id": "a",
+        "chunk_id": "chunk-1",
+        "chunk_index": 0,
+        "title": "制度附录",
+        "category": "policy",
+        "text": "first",
+        "metadata": {"page": 2},
+        "evidence_scope": {"category": "", "doc_ids": None},
+    }
+    hit.update(overrides)
+    return hit
+
+
+def _locked_chunk(**overrides):
+    chunk = {
+        "chunk_id": "chunk-1",
+        "doc_id": "a",
+        "text": "first",
+        "page": 2,
+        "chunk_index": 0,
+    }
+    chunk.update(overrides)
+    return chunk
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [],
+        [_locked_chunk(text="rewritten")],
+        [_locked_chunk(page=9)],
+    ],
+)
+async def test_confirm_delivery_rejects_missing_or_changed_chunks(ctx, dependencies, chunks):
+    service, reader, _, _, audit = dependencies
+    reader.lock_documents.return_value = [
+        {"doc_id": "a", "title": "制度附录", "category": "policy"}
+    ]
+    reader.lock_chunks.return_value = chunks
+    assert (
+        await service.confirm_delivery(
+            ctx,
+            (),
+            [_delivery_hit()],
+            index_versions={"default": "v1"},
+            run_id="run",
+            cited_chunk_ids=["chunk-1"],
+        )
+        == []
+    )
+    reader.lock_chunks.assert_awaited_once_with(["chunk-1"])
+    audit.append.assert_not_awaited()
+
+
+async def test_confirm_delivery_reloads_latest_principal_permissions(ctx, dependencies):
+    service, reader, policy, _, audit = dependencies
+    control = AsyncMock()
+    service._control_store = control
+    reader.lock_documents.return_value = [
+        {"doc_id": "a", "title": "制度附录", "category": "policy"}
+    ]
+    reader.lock_chunks.return_value = [_locked_chunk()]
+    control.get_principal.return_value = Mock(
+        status="active",
+        principal_kind=PrincipalKind.USER,
+        roles=frozenset(),
+        scopes=frozenset(),
+        allowed_kb_ids=frozenset(),
+    )
+    with pytest.raises(AuthorizationError):
+        await service.confirm_delivery(
+            ctx,
+            (),
+            [_delivery_hit()],
+            index_versions={"default": "v1"},
+            run_id="run",
+            cited_chunk_ids=["chunk-1"],
+        )
+    control.get_principal.assert_awaited_once_with("tenant", "one")
+    policy.authorize.assert_not_awaited()
+    reader.lock_documents.assert_not_awaited()
+    audit.append.assert_not_awaited()
+
+    control.get_principal.return_value = Mock(
+        status="disabled",
+        principal_kind=PrincipalKind.USER,
+        roles=frozenset(),
+        scopes=frozenset(),
+        allowed_kb_ids=frozenset({"kb"}),
+    )
+    with pytest.raises(AuthorizationError):
+        await service.confirm_delivery(
+            ctx,
+            (),
+            [_delivery_hit()],
+            index_versions={"default": "v1"},
+            run_id="run",
+            cited_chunk_ids=["chunk-1"],
+        )
+
+
+async def test_confirm_delivery_audits_when_locked_chunks_still_match(ctx, dependencies):
+    service, reader, _, _, audit = dependencies
+    reader.lock_documents.return_value = [
+        {"doc_id": "a", "title": "制度附录", "category": "policy"}
+    ]
+    reader.lock_chunks.return_value = [_locked_chunk()]
+    valid = await service.confirm_delivery(
+        ctx,
+        (),
+        [_delivery_hit()],
+        index_versions={"default": "v1"},
+        run_id="run",
+        cited_chunk_ids=["chunk-1"],
+    )
+    assert [hit["chunk_id"] for hit in valid] == ["chunk-1"]
+    audit.append.assert_awaited_once()

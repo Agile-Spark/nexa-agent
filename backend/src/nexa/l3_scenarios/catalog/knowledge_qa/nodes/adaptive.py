@@ -78,12 +78,14 @@ async def adaptive_merge(
 ) -> dict[str, Any]:
     runtime.context.budget.step()
     actions = list(state.get("actions") or [])
-    merged: dict[str, dict[str, Any]] = {lane["id"]: lane for lane in state.get("lanes") or []}
+    merged: dict[int, dict[str, Any]] = {
+        int(lane["order"]): lane for lane in state.get("lanes") or [] if "order" in lane
+    }
     for lane in state.get("round_lanes") or []:
-        merged[lane["id"]] = lane
+        merged[int(lane["order"])] = lane
     lanes: list[dict[str, Any]] = []
     for index, action in enumerate(actions):
-        lane = merged.get(action["id"])
+        lane = merged.get(index)
         if lane is None:
             lane = {
                 "order": index,
@@ -94,8 +96,7 @@ async def adaptive_merge(
                 "hits": [],
             }
         else:
-            # 同 ID 的最新 lane 覆盖该 ID 的所有动作，但每个位置保留原动作下标，避免重排。
-            lane = {**lane, "order": index}
+            lane = {**lane, "order": index, "id": action["id"]}
         lanes.append(lane)
     hits = merge_evidence(hit for lane in lanes for hit in lane.get("hits") or [])
     return {"lanes": lanes, "reranked_results": hits, "pending_tasks": []}

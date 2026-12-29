@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event
 
+import httpx
 import litellm
 import psycopg
 import pytest
@@ -12,6 +13,7 @@ from litellm.types.rerank import RerankResponse as SDKRerankResponse
 from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 from psycopg import sql
 from psycopg.types.json import Jsonb
+from tests.integration.conftest import ADMIN_PASSWORD, ADMIN_USER, AsyncBrowserClient
 from tests.integration.test_runs_api_and_sse import TENANT, _browsers, _next_frame
 from tests.support.fake_embedder import FakeEmbedder
 
@@ -1306,3 +1308,274 @@ async def test_real_worker_preserves_all_scopes_for_duplicate_evidence(
             assert delivered == [([DOC], [f"{DOC}:0"])]
         else:
             assert (public["answer"], public["citations"], delivered) == (NO_EVIDENCE_REPLY, [], [])
+
+
+async def _create_knowledge_run(configured, employee):
+    url = configured.database_url
+    worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+    created = await employee.post(
+        "/runs",
+        json={
+            "scene_id": "knowledge_qa",
+            "input": {"question": QUESTION, "category": "travel"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    return worker, created.json()["run_id"]
+
+
+@pytest.mark.parametrize("case", ["delete_chunks", "rebuild_chunks"])
+async def test_real_worker_rejects_changed_chunks_in_terminal_transaction(
+    configured, offline_models, monkeypatch, case
+):
+    url = configured.database_url
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    judging = asyncio.Event()
+    finish_judging = asyncio.Event()
+    vectors_deleted = Event()
+    resume_delete = Event()
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            if "语义裁判" in request.messages[0]["content"]:
+                judging.set()
+                await finish_judging.wait()
+            return await super().acomplete(request, deployment=deployment)
+
+    offline_models(Provider("standard"))
+    original_delete = DocumentStore.delete_document
+
+    def pause_after_vectors(self, doc_id):
+        vectors_deleted.set()
+        assert resume_delete.wait(10)
+        return original_delete(self, doc_id)
+
+    if case == "delete_chunks":
+        monkeypatch.setattr(DocumentStore, "delete_document", pause_after_vectors)
+
+    async with _browsers(configured, live=True) as (app, employee, _):
+        _grant(url)
+        worker, run_id = await _create_knowledge_run(configured, employee)
+        async with (
+            worker.worker_runtime.open(),
+            await psycopg.AsyncConnection.connect(url) as locker,
+            await psycopg.AsyncConnection.connect(url, autocommit=True) as monitor,
+            httpx.AsyncClient(base_url=str(employee.inner.base_url)) as admin_http,
+            asyncio.timeout(20),
+        ):
+            admin = AsyncBrowserClient(admin_http, app)
+            assert (await admin.login(ADMIN_USER, ADMIN_PASSWORD)).status_code == 200
+            task = asyncio.create_task(
+                worker.worker_runtime.app.run_worker_async(
+                    wait=False, install_signal_handlers=False, listen_notify=False
+                )
+            )
+            delete_task = None
+            try:
+                await asyncio.wait_for(judging.wait(), 5)
+                await locker.execute(
+                    "SELECT run_id FROM runtime.runs WHERE run_id=%s FOR UPDATE", (run_id,)
+                )
+                finish_judging.set()
+                await _wait_for_blocked_query(monitor, locker, "FROM runtime.runs WHERE tenant_id")
+                assert await _evidence_audit(monitor, run_id, "deliver") == []
+                if case == "delete_chunks":
+                    delete_task = asyncio.create_task(admin.delete(f"/documents/{DOC}"))
+                    await asyncio.to_thread(vectors_deleted.wait, 5)
+                    remaining = await monitor.execute(
+                        sql.SQL("SELECT 1 FROM {}.data_chunks WHERE node_id=%s").format(
+                            sql.Identifier(configured.schema)
+                        ),
+                        (f"{DOC}:0",),
+                    )
+                    assert await remaining.fetchone() is None
+                    document = await monitor.execute(
+                        sql.SQL("SELECT status FROM {}.documents WHERE doc_id=%s").format(
+                            sql.Identifier(configured.schema)
+                        ),
+                        (DOC,),
+                    )
+                    assert await document.fetchone() == ("ok",)
+                else:
+                    for status in ("queued", "processing"):
+                        await monitor.execute(
+                            sql.SQL("UPDATE {}.documents SET status=%s WHERE doc_id=%s").format(
+                                sql.Identifier(configured.schema)
+                            ),
+                            (status, DOC),
+                        )
+                    await monitor.execute(
+                        sql.SQL(
+                            "UPDATE {}.data_chunks SET text=%s, "
+                            "metadata_=jsonb_set(metadata_, '{{page}}', %s) WHERE node_id=%s"
+                        ).format(sql.Identifier(configured.schema)),
+                        ("重建后的差旅报销条款。", Jsonb(9), f"{DOC}:0"),
+                    )
+                    await monitor.execute(
+                        sql.SQL("UPDATE {}.documents SET status='ok' WHERE doc_id=%s").format(
+                            sql.Identifier(configured.schema)
+                        ),
+                        (DOC,),
+                    )
+                await locker.commit()
+                await task
+            finally:
+                resume_delete.set()
+                await locker.rollback()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if delete_task is not None:
+                    response = await delete_task
+                    assert response.status_code == 204
+
+            terminal, public = await _last_run_event(monitor, run_id)
+            delivered = await _evidence_audit(monitor, run_id, "deliver")
+            assert (terminal, public["answer"], public["citations"], delivered) == (
+                "run.succeeded",
+                NO_EVIDENCE_REPLY,
+                [],
+                [],
+            )
+
+
+@pytest.mark.parametrize("case", ["allowed_kb_ids", "disabled"])
+async def test_real_worker_reloads_principal_in_terminal_transaction(
+    configured, offline_models, case
+):
+    url = configured.database_url
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    judging = asyncio.Event()
+    finish_judging = asyncio.Event()
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            if "语义裁判" in request.messages[0]["content"]:
+                judging.set()
+                await finish_judging.wait()
+            return await super().acomplete(request, deployment=deployment)
+
+    offline_models(Provider("standard"))
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker, run_id = await _create_knowledge_run(configured, employee)
+        async with (
+            worker.worker_runtime.open(),
+            await psycopg.AsyncConnection.connect(url) as locker,
+            await psycopg.AsyncConnection.connect(url, autocommit=True) as monitor,
+            asyncio.timeout(15),
+        ):
+            task = asyncio.create_task(
+                worker.worker_runtime.app.run_worker_async(
+                    wait=False, install_signal_handlers=False, listen_notify=False
+                )
+            )
+            try:
+                await asyncio.wait_for(judging.wait(), 5)
+                await locker.execute(
+                    "SELECT run_id FROM runtime.runs WHERE run_id=%s FOR UPDATE", (run_id,)
+                )
+                finish_judging.set()
+                await _wait_for_blocked_query(monitor, locker, "FROM runtime.runs WHERE tenant_id")
+                await monitor.execute(
+                    """
+                    UPDATE control.principals SET status=%s, allowed_kb_ids=%s
+                    WHERE tenant_id=%s AND username_key='employee-one'
+                    """,
+                    (
+                        "disabled" if case == "disabled" else "active",
+                        [] if case == "allowed_kb_ids" else [KB],
+                        TENANT,
+                    ),
+                )
+                await locker.commit()
+                await task
+            finally:
+                await locker.rollback()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            cursor = await monitor.execute(
+                "SELECT status, result_payload FROM runtime.runs WHERE run_id=%s", (run_id,)
+            )
+            status, result = await cursor.fetchone()
+            terminal, public = await _last_run_event(monitor, run_id)
+            delivered = await _evidence_audit(monitor, run_id, "deliver")
+            assert (status, result, terminal, public, delivered) == (
+                "failed",
+                None,
+                "run.failed",
+                {"error_code": "authorization_error"},
+                [],
+            )
+
+
+@pytest.mark.parametrize("categories", [("", "travel"), ("travel", "")])
+async def test_real_worker_preserves_scopes_for_duplicate_adaptive_action_ids(
+    configured, offline_models, monkeypatch, categories
+):
+    url = configured.database_url
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    actions = [
+        {"id": "a1", "type": "search_passages", "query": query, "category": category}
+        for query, category in zip((QUESTION, f"{QUESTION}报销凭证"), categories, strict=True)
+    ]
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            prompt = request.messages[0]["content"]
+            if "查询规划器" in prompt:
+                return ChatResponse(
+                    content=json.dumps(
+                        {
+                            "mode": "adaptive",
+                            "rewritten_query": QUESTION,
+                            "actions": actions,
+                        }
+                    )
+                )
+            return await super().acomplete(request, deployment=deployment)
+
+    original_recheck = KnowledgeService.recheck_evidence
+    changed = False
+
+    async def recheck_after_category_change(self, ctx, kb_ids, hits, **kwargs):
+        nonlocal changed
+        if not changed:
+            async with await psycopg.AsyncConnection.connect(url) as conn:
+                run_id = ctx.request_id.removeprefix("run:")
+                assert await _evidence_audit(conn, run_id, "hybrid") == [([DOC], [f"{DOC}:0"])] * 2
+                await conn.execute(
+                    sql.SQL("UPDATE {}.documents SET category='other' WHERE doc_id=%s").format(
+                        sql.Identifier(configured.schema)
+                    ),
+                    (DOC,),
+                )
+            changed = True
+        return await original_recheck(self, ctx, kb_ids, hits, **kwargs)
+
+    monkeypatch.setattr(KnowledgeService, "recheck_evidence", recheck_after_category_change)
+    offline_models(Provider("adaptive"))
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        created = await employee.post(
+            "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with worker.worker_runtime.open(), asyncio.timeout(15):
+            await worker.worker_runtime.app.run_worker_async(
+                wait=False, install_signal_handlers=False, listen_notify=False
+            )
+        async with await psycopg.AsyncConnection.connect(url) as conn:
+            terminal, public = await _last_run_event(conn, run_id)
+            delivered = await _evidence_audit(conn, run_id, "deliver")
+        assert changed
+        assert terminal == "run.succeeded"
+        assert public["answer"] == ANSWER
+        assert [(item["category"], item["text"]) for item in public["citations"]] == [
+            ("other", PASSAGE)
+        ]
+        assert delivered == [([DOC], [f"{DOC}:0"])]

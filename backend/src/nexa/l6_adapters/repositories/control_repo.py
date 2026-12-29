@@ -101,10 +101,10 @@ class PostgresControlRepository:
         return tuple(_principal(row) for row in rows)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
-        row = await self._one(
-            "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s",
-            (tenant_id, principal_id),
-        )
+        statement = "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
+        if transition_connection(self._database_url) is not None:
+            statement += " FOR SHARE"
+        row = await self._one(statement, (tenant_id, principal_id))
         return _principal(row) if row is not None else None
 
     async def get_principal_by_username_key(

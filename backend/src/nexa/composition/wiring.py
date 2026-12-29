@@ -181,6 +181,7 @@ def build_container(
                 embedding_dim=settings.local_embedding_dim,
                 rerank_model=settings.knowledge_rerank_model,
                 audit=AuditService(store),
+                control_store=store,
             )
         if scenario_registry is None:
             scenarios = (

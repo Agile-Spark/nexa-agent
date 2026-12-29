@@ -699,6 +699,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "retrieve": ["self", "query", "top_k", "mode", "embedding", "category", "doc_ids"],
                 "documents": ["self", "category", "doc_ids"],
                 "lock_documents": ["self", "doc_ids"],
+                "lock_chunks": ["self", "chunk_ids"],
             },
             "KnowledgeAdminPort": {
                 "list_kbs": ["self", "ctx"],
@@ -986,6 +987,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "return": list[dict[str, Any]],
             },
             "lock_documents": {"doc_ids": Sequence[str], "return": list[dict[str, Any]]},
+            "lock_chunks": {"chunk_ids": Sequence[str], "return": list[dict[str, Any]]},
         },
         KnowledgeAdminPort: {
             "list_kbs": {"ctx": SecurityContext, "return": Sequence[Mapping[str, Any]]},

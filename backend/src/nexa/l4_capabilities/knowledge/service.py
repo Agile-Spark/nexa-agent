@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from nexa.contracts.errors import AuthorizationError, ModelGatewayError, ModelUnavailableError
 from nexa.contracts.model import EmbedRequest, EmbedResponse, RerankRequest, RerankResponse, Usage
-from nexa.contracts.ports.control import PolicyEnginePort
+from nexa.contracts.ports.control import ControlStorePort, PolicyEnginePort
 from nexa.contracts.ports.knowledge import KnowledgeModelBudget, KnowledgeReadPort, SearchMode
 from nexa.contracts.ports.model_gateway import ModelGatewayPort, observe_model_attempts
 from nexa.contracts.security import SecurityContext
@@ -62,6 +63,44 @@ def _scope_matches(scope: Mapping[str, Any], doc: Mapping[str, Any]) -> bool:
     )
 
 
+def _vector_chunk_id(hit: Mapping[str, Any]) -> str | None:
+    chunk_id = hit.get("chunk_id")
+    if not isinstance(chunk_id, str) or chunk_id.endswith(":meta"):
+        return None
+    return chunk_id
+
+
+def _hit_page(hit: Mapping[str, Any]) -> Any:
+    metadata = hit.get("metadata") or {}
+    return metadata.get("page", hit.get("page"))
+
+
+def _chunks_match(hits: Sequence[Mapping[str, Any]], chunks: Sequence[Mapping[str, Any]]) -> bool:
+    current: dict[str, Mapping[str, Any]] = {}
+    for chunk in chunks:
+        chunk_id = chunk["chunk_id"]
+        if chunk_id in current:
+            return False
+        current[chunk_id] = chunk
+    for hit in hits:
+        chunk_id = _vector_chunk_id(hit)
+        if chunk_id is None:
+            continue
+        chunk = current.get(chunk_id)
+        if (
+            chunk is None
+            or chunk.get("doc_id") != hit["doc_id"]
+            or chunk.get("text") != hit["text"]
+            or chunk.get("page") != _hit_page(hit)
+            or (
+                hit.get("chunk_index") is not None
+                and chunk.get("chunk_index") != hit.get("chunk_index")
+            )
+        ):
+            return False
+    return True
+
+
 def _refresh_evidence(
     hits: Sequence[Mapping[str, Any]], documents: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -92,6 +131,7 @@ class KnowledgeService:
         embedding_dim: int = 1024,
         rerank_model: str | None = None,
         audit: AuditService | None = None,
+        control_store: ControlStorePort | None = None,
     ) -> None:
         self._reader = reader
         self._policy = policy
@@ -102,6 +142,21 @@ class KnowledgeService:
         self._embedding_dim = embedding_dim
         self._rerank_model = rerank_model
         self._audit = audit
+        self._control_store = control_store
+
+    async def _delivery_context(self, ctx: SecurityContext) -> SecurityContext:
+        if self._control_store is None:
+            return ctx
+        principal = await self._control_store.get_principal(ctx.tenant_id, ctx.principal_id)
+        if principal is None or principal.status != "active":
+            raise AuthorizationError("knowledge index is not accessible")
+        return replace(
+            ctx,
+            principal_kind=principal.principal_kind,
+            roles=principal.roles,
+            scopes=principal.scopes,
+            allowed_kb_ids=principal.allowed_kb_ids,
+        )
 
     async def _authorize(
         self,
@@ -248,14 +303,21 @@ class KnowledgeService:
         run_id: str,
         cited_chunk_ids: Sequence[str],
     ) -> list[dict[str, Any]]:
+        ctx = await self._delivery_context(ctx)
         await self._authorize(ctx, kb_ids, index_versions)
         documents = await self._reader.lock_documents(
             list(dict.fromkeys(hit["doc_id"] for hit in hits))
         )
+        chunks = await self._reader.lock_chunks(
+            list(dict.fromkeys(chunk_id for hit in hits if (chunk_id := _vector_chunk_id(hit))))
+        )
+        if not _chunks_match(hits, chunks):
+            return []
         valid = _refresh_evidence(hits, documents)
         # The generated answer can depend on any passage or title in the prompt.
         if len(valid) != len(hits) or any(
-            (old["title"], old["text"]) != (new["title"], new["text"])
+            (old["title"], old["text"], _hit_page(old))
+            != (new["title"], new["text"], _hit_page(new))
             for old, new in zip(hits, valid, strict=True)
         ):
             return []

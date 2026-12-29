@@ -100,6 +100,10 @@ class KnowledgeReadPort(Protocol):
         """Hold current indexed documents through the terminal transaction."""
         ...
 
+    async def lock_chunks(self, chunk_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Hold current vector passages through the terminal transaction."""
+        ...
+
 
 class KnowledgeAdminPort(Protocol):
     async def list_kbs(self, ctx: SecurityContext) -> Sequence[Mapping[str, Any]]: ...
