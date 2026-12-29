@@ -7,28 +7,33 @@ from typing import Protocol
 
 from ..model import ChatRequest, ChatResponse, ChatStreamEvent, LedgerOutcome, Usage
 
-_attempt_observer: ContextVar[tuple[ChatRequest, Callable[[Usage], None]] | None] = ContextVar(
-    "chat_attempt_observer", default=None
-)
+_attempt_observer: ContextVar[
+    tuple[ChatRequest, Callable[[Usage], None], Callable[[], object] | None] | None
+] = ContextVar("chat_attempt_observer", default=None)
 
 
 @contextmanager
 def observe_chat_attempts(
-    request: ChatRequest, observer: Callable[[Usage], None]
+    request: ChatRequest,
+    observer: Callable[[Usage], None],
+    *,
+    before_attempt: Callable[[], object] | None = None,
 ) -> Iterator[None]:
-    """Observe usage for one completion without changing the model request DTO."""
-    token = _attempt_observer.set((request, observer))
+    """Register per-attempt callbacks for one completion."""
+    token = _attempt_observer.set((request, observer, before_attempt))
     try:
         yield
     finally:
         _attempt_observer.reset(token)
 
 
-def chat_attempt_observer(request: ChatRequest) -> Callable[[Usage], None] | None:
+def chat_attempt_callbacks(
+    request: ChatRequest,
+) -> tuple[Callable[[Usage], None] | None, Callable[[], object] | None]:
     registered = _attempt_observer.get()
     if registered is not None and registered[0] is request:
-        return registered[1]
-    return None
+        return registered[1], registered[2]
+    return None, None
 
 
 class RunLedgerHook(Protocol):

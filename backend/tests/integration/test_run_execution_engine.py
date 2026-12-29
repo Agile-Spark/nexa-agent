@@ -4,8 +4,9 @@ import asyncio
 import os
 import sys
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import NotRequired, TypedDict
 
 import psycopg
@@ -1355,16 +1356,123 @@ async def test_bridge_reads_persistent_subgraph_writes_within_one_advance(migrat
         assert _runtime_counts(url) == before
 
 
-@pytest.mark.parametrize("reason", ["review", "invalid\x00reason", "invalid\ud800reason"])
-async def test_bridge_approval_validates_storage_and_preserves_expiry(migrated_temp_db, reason):
+async def test_bridge_keeps_persistent_subgraph_across_root_approvals(migrated_temp_db):
+    class State(TypedDict):
+        observed: NotRequired[int]
+
+    class ChildState(State):
+        private_count: NotRequired[int]
+
+    def increment(state: ChildState):
+        count = state.get("private_count", 0) + 1
+        return {"private_count": count, "observed": count}
+
+    def review(_state: State):
+        interrupt(_draft())
+        return {}
+
+    child = StateGraph(ChildState, input_schema=State, output_schema=State)
+    child.add_node("increment", increment)
+    child.add_edge(START, "increment")
+    child.add_edge("increment", END)
+    parent = StateGraph(State)
+    parent.add_node("counter", child.compile(checkpointer=True))
+    parent.add_node("review_a", review)
+    parent.add_node("review_b", review)
+    parent.add_edge(START, "counter")
+    parent.add_conditional_edges(
+        "counter", lambda state: "review_a" if state["observed"] == 1 else END
+    )
+    parent.add_edge("review_a", "review_b")
+    parent.add_edge("review_b", "counter")
+    graph = parent.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph, context, checkpoint_id, signal, initial_input=dict, result_payload=dict
+            )
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        run_id = (await _create(worker, ctx, scene.scene_id)).run.run_id
+        thread = f"{TN}:{run_id}"
+        await _drain(worker.worker_runtime)
+        first_heads = None
+        root_ids = []
+        for _ in range(2):
+            saved = await repo.get_run(TN, run_id)
+            assert saved.status is RunStatus.WAITING_APPROVAL
+            root = await repo.saver.aget_tuple(_config(thread, saved.checkpoint_id))
+            heads = root.metadata["nexa_subgraph_heads"]
+            assert list(heads) == ["counter"]
+            if first_heads is None:
+                first_heads = heads
+            assert heads == first_heads
+            root_ids.append(saved.checkpoint_id)
+            events = await repo.list_events_after(TN, run_id, 0)
+            assert events[-1].event_type == "approval.requested"
+            approval = events[-1].payload
+            await worker.run_service.submit_approval_decision(
+                ctx,
+                run_id=run_id,
+                approval_id=approval["approval_id"],
+                decision="approved",
+                expected_state_version=saved.state_version,
+                interrupt_id=approval["interrupt_id"],
+            )
+            await _drain(worker.worker_runtime)
+
+        assert root_ids[0] != root_ids[1]
+        saved = await repo.get_run(TN, run_id)
+        assert saved.status is RunStatus.SUCCEEDED
+        assert saved.result_payload == {"observed": 2}
+        root = await repo.saver.aget_tuple(_config(thread, saved.checkpoint_id))
+        assert root.metadata["nexa_subgraph_heads"]["counter"] != first_heads["counter"]
+        events = await repo.list_events_after(TN, run_id, 0)
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            "approval.requested",
+            "approval.decided",
+            "run.succeeded",
+        ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "nul_reason", "surrogate_reason", "large_integer", "unsupported_extra", "uncopyable"],
+)
+async def test_bridge_approval_validates_storage_and_preserves_expiry(migrated_temp_db, case):
     expires_at = datetime.now(UTC) - timedelta(minutes=1)
-    draft = replace(_draft(), expires_at=expires_at, reason=reason)
+    draft = replace(
+        _draft(),
+        expires_at=expires_at,
+        reason={"nul_reason": "invalid\x00reason", "surrogate_reason": "invalid\ud800reason"}.get(
+            case, "review"
+        ),
+        arguments={"amount": 1 << 80} if case == "large_integer" else {},
+    )
+    if case in ("unsupported_extra", "uncopyable"):
+        payload = {**asdict(draft), "extra": Lock() if case == "uncopyable" else object()}
+    else:
+        payload = draft
 
     class State(TypedDict):
         text: str
 
     def review(state: State):
-        interrupt(draft)
+        interrupt(payload)
         return state
 
     builder = StateGraph(State)
@@ -1405,11 +1513,11 @@ async def test_bridge_approval_validates_storage_and_preserves_expiry(migrated_t
                 "SELECT expires_at FROM runtime.approvals WHERE tenant_id=%s AND run_id=%s",
                 (TN, run_id),
             ).fetchall()
-        if reason != "review":
+        if case != "valid":
             assert saved.status is RunStatus.FAILED
             assert saved.checkpoint_id is None
             assert approvals == []
-            assert events[-1].event_type == "run.failed"
+            assert [event.event_type for event in events] == ["run.queued", "run.failed"]
             assert events[-1].payload == {"error_code": "approval_mismatch"}
         else:
             assert saved.status is RunStatus.WAITING_APPROVAL

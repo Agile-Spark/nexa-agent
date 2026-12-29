@@ -57,10 +57,15 @@ class BudgetTracker:
         self.remaining_seconds()
         return result
 
-    def _check(self, used: int, maximum: int, limit: str) -> None:
+    def remaining_tokens(self) -> int:
         self.remaining_seconds()
-        if self.total_tokens >= self.limits.max_total_tokens:
+        remaining = self.limits.max_total_tokens - self.total_tokens
+        if remaining <= 0:
             raise BudgetExceeded("max_total_tokens")
+        return remaining
+
+    def _check(self, used: int, maximum: int, limit: str) -> None:
+        self.remaining_tokens()
         if used >= maximum:
             raise BudgetExceeded(limit)
 

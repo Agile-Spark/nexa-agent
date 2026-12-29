@@ -169,9 +169,18 @@ async def test_model_unavailable_is_controlled(context, configured):
 
 @pytest.mark.parametrize("routing", ["retry", "fallback"])
 @pytest.mark.parametrize(
-    ("usages", "expected"), [((4, 3), "failed"), ((3, 2), "succeeded"), ((6,), "failed")]
+    ("usages", "first_fails", "attempts", "expected"),
+    [
+        ((4, 3), True, 2, "failed"),
+        ((3, 2), True, 2, "succeeded"),
+        ((6,), True, 1, "failed"),
+        ((5, 0), True, 1, "failed"),
+        ((5,), False, 1, "succeeded"),
+    ],
 )
-async def test_general_chat_budgets_every_gateway_attempt(context, routing, usages, expected):
+async def test_general_chat_budgets_every_gateway_attempt(
+    context, routing, usages, first_fails, attempts, expected
+):
     class OfflineProvider:
         def __init__(self):
             self.deployments = []
@@ -179,11 +188,14 @@ async def test_general_chat_budgets_every_gateway_attempt(context, routing, usag
         async def acomplete(self, request, *, deployment):
             self.deployments.append(deployment)
             assert request.run_id == "run"
-            if len(self.deployments) == 1:
+            assert request.max_tokens == 5
+            if first_fails and len(self.deployments) == 1:
                 error = ModelUnavailableError("retryable")
                 error.observed_usage = Usage(total_tokens=usages[0])
                 raise error
-            return ChatResponse(content="ok", usage=Usage(total_tokens=usages[1]))
+            return ChatResponse(
+                content="ok", usage=Usage(total_tokens=usages[len(self.deployments) - 1])
+            )
 
     class Ledger:
         def __init__(self):
@@ -208,9 +220,9 @@ async def test_general_chat_budgets_every_gateway_attempt(context, routing, usag
     assert outcome.kind == expected
     assert outcome.error_code == ("budget_exceeded" if expected == "failed" else None)
     assert [event.event_type for event in outcome.candidate_events] == [f"run.{expected}"]
-    assert provider.deployments == ["primary", second_deployment][: len(usages)]
+    assert provider.deployments == ["primary", second_deployment][:attempts]
     assert [(row[0], row[2], row[5].total_tokens, row[6]) for row in ledger.attempts] == [
-        ("run", index, tokens, "error" if index == 1 else "success")
-        for index, tokens in enumerate(usages, 1)
+        ("run", index, tokens, "error" if index == 1 and first_fails else "success")
+        for index, tokens in enumerate(usages[:attempts], 1)
     ]
     assert len({row[1] for row in ledger.attempts}) == 1

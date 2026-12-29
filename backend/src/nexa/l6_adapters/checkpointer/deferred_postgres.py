@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    INTERRUPT,
     WRITES_IDX_MAP,
     BaseCheckpointSaver,
     ChannelVersions,
@@ -26,7 +27,11 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from nexa.contracts.errors import ExactCheckpointNotFoundError, ExactCheckpointRequiredError
+from nexa.contracts.errors import (
+    ApprovalMismatch,
+    ExactCheckpointNotFoundError,
+    ExactCheckpointRequiredError,
+)
 
 _SUBGRAPH_HEADS = "nexa_subgraph_heads"
 
@@ -191,8 +196,11 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         address = _checkpoint_address(config)
+        scope = _scope(address)
+        if self._session_thread is not None and not scope[1]:
+            await self._load_subgraph_heads()
         persisted_metadata = get_serializable_checkpoint_metadata(config, metadata)
-        self._operations.setdefault(_scope(address), []).append(
+        self._operations.setdefault(scope, []).append(
             _CheckpointWrite(
                 address, deepcopy(checkpoint), deepcopy(persisted_metadata), deepcopy(new_versions)
             )
@@ -206,8 +214,17 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        try:
+            staged = tuple(deepcopy(writes))
+            for channel, value in staged:
+                if channel == INTERRUPT:
+                    self.serde.dumps_typed(value)
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            if not any(channel == INTERRUPT for channel, _ in writes):
+                raise
+            raise ApprovalMismatch("interrupt cannot be staged for checkpoint storage") from exc
         self._operations.setdefault(_scope(config), []).append(
-            _Writes(_checkpoint_address(config), tuple(deepcopy(writes)), task_id, task_path)
+            _Writes(_checkpoint_address(config), staged, task_id, task_path)
         )
 
     def take_batch(

@@ -25,12 +25,13 @@ from ..contracts.model import (
     EmbedRequest,
     EmbedResponse,
     ModelCapability,
+    ModelDeploymentSpec,
     RerankRequest,
     RerankResponse,
     ToolCall,
     ToolCallDelta,
 )
-from ..contracts.ports.model_gateway import RunLedgerHook, chat_attempt_observer
+from ..contracts.ports.model_gateway import RunLedgerHook, chat_attempt_callbacks
 from ..contracts.ports.model_provider import ModelProviderPort
 from .hooks import ModelHook
 from .ledger import LedgerRecorder
@@ -407,10 +408,14 @@ class ModelGateway:
         self._hooks = tuple(hooks)
 
     async def _prepare_chat(
-        self, request: ChatRequest, model: type[BaseModel] | None
+        self,
+        request: ChatRequest,
+        model: type[BaseModel] | None,
+        *,
+        before_attempt: Callable[[], object] | None = None,
     ) -> tuple[ChatRequest, AsyncIterator[_Attempt]]:
         request = _prepare_response_format(request, model)
-        attempts = self._chat_attempts(request)
+        attempts = self._chat_attempts(request, before_attempt)
         if not self._hooks:
             return request, attempts
         required_format = request.response_format is not None
@@ -434,7 +439,7 @@ class ModelGateway:
         ):
             raise ModelRequestError("A model hook changed the required tool calling parameters")
         request = _prepare_response_format(request, model)
-        return request, self._chat_attempts(request)
+        return request, self._chat_attempts(request, before_attempt)
 
     async def _finalize_response(
         self,
@@ -451,18 +456,24 @@ class ModelGateway:
             response = await hook.after_response(request, response)
         return _validate_hook_response(response, original, original_fields, model, tools)
 
-    def _chat_attempts(self, request: ChatRequest) -> AsyncIterator[_Attempt]:
+    def _chat_attempts(
+        self, request: ChatRequest, before_attempt: Callable[[], object] | None
+    ) -> AsyncIterator[_Attempt]:
         validate = getattr(self._provider, "validate_chat_request", None)
+
+        def preflight(deployment: ModelDeploymentSpec) -> object:
+            if before_attempt is not None:
+                before_attempt()
+            if validate is not None:
+                return validate(request, deployment=deployment.deployment_id)
+            return None
+
         return self._router.attempts(
             request.model,
             "chat",
             structured=request.response_format is not None,
             tools=bool(request.tools or request.tool_choice),
-            preflight=(
-                (lambda deployment: validate(request, deployment=deployment.deployment_id))
-                if validate is not None
-                else None
-            ),
+            preflight=preflight if validate is not None or before_attempt is not None else None,
         )
 
     async def acomplete(
@@ -474,8 +485,10 @@ class ModelGateway:
     ) -> ChatResponse:
         call_id = self._ledger.new_call_id()
         run_id = request.run_id or ""
-        on_usage = chat_attempt_observer(request)
-        request, attempts = await self._prepare_chat(request, response_model)
+        on_usage, before_attempt = chat_attempt_callbacks(request)
+        request, attempts = await self._prepare_chat(
+            request, response_model, before_attempt=before_attempt
+        )
         async for attempt in attempts:
             async with self._router.record(
                 attempt, self._ledger, run_id, call_id, on_usage=on_usage

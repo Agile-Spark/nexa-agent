@@ -117,11 +117,11 @@ class GeneralChatScenario:
                 *state["history"],
                 {"role": "user", "content": state["question"]},
             ),
-            max_tokens=self._budget.max_total_tokens - budget.total_tokens,
+            max_tokens=budget.remaining_tokens(),
             run_id=runtime.context["run_id"],
             timeout=budget.remaining_seconds(),
         )
-        with observe_chat_attempts(request, record_attempt):
+        with observe_chat_attempts(request, record_attempt, before_attempt=budget.remaining_tokens):
             try:
                 response = await budget.wait(lambda: gateway.acomplete(request))
             except ModelTimeoutError:
