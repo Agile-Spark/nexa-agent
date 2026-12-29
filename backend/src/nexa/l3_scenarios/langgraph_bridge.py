@@ -10,6 +10,7 @@ from langgraph.types import Command, Interrupt
 from nexa.contracts.errors import ApprovalMismatch, CheckpointEncodingError, DomainError
 from nexa.contracts.run import (
     CandidateEvent,
+    FinalizeSuccess,
     ResumeSignal,
     ScenarioCheckpointPort,
     ScenarioOutcome,
@@ -37,6 +38,7 @@ class LangGraphScenarioBridge:
         result_payload: Callable[[Any], Mapping[str, Any]],
         graph_context: Any = None,
         client_payload: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        finalize_success: Callable[[Any, Mapping[str, Any]], FinalizeSuccess | None] | None = None,
     ) -> ScenarioOutcome:
         thread_id = f"{ctx.security.tenant_id}:{ctx.run_id}"
         session = self.checkpoints.open_session(thread_id, checkpoint_id)
@@ -96,6 +98,7 @@ class LangGraphScenarioBridge:
                     approval_draft=draft,
                 )
             payload = result_payload(value)
+            finalizer = finalize_success(value, payload) if finalize_success else None
             return ScenarioOutcome(
                 "succeeded",
                 checkpoint_batch=session.take_batch(thread_id=thread_id),
@@ -105,6 +108,7 @@ class LangGraphScenarioBridge:
                     ),
                 ),
                 result_payload=payload,
+                finalize_success=finalizer,
             )
         except (DomainError, GraphRecursionError) as exc:
             code = exc.code if isinstance(exc, DomainError) else "graph_recursion_limit"

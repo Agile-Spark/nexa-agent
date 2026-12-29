@@ -38,7 +38,6 @@ class AgenticState(TypedDict, total=False):
     consecutive_dups: int
     observations: list[str]
     seen_calls: list[str]
-    seen_chunks: list[str]
     hits: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
     stop_reason: str

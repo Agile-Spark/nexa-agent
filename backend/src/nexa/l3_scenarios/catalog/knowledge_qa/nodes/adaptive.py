@@ -13,6 +13,7 @@ from langgraph.types import Overwrite
 
 from nexa.l3_scenarios.catalog.knowledge_qa.actions import aexecute_action
 from nexa.l3_scenarios.catalog.knowledge_qa.deps import KnowledgeQAExecution
+from nexa.l3_scenarios.catalog.knowledge_qa.evidence import merge_evidence
 from nexa.l3_scenarios.catalog.knowledge_qa.evidence_audit import (
     audit_evidence,
     documents_mode,
@@ -96,14 +97,7 @@ async def adaptive_merge(
             # 同 ID 的最新 lane 覆盖该 ID 的所有动作，但每个位置保留原动作下标，避免重排。
             lane = {**lane, "order": index}
         lanes.append(lane)
-    hits: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for lane in lanes:
-        for hit in lane.get("hits") or []:
-            chunk_id = str(hit.get("chunk_id"))
-            if chunk_id not in seen:
-                seen.add(chunk_id)
-                hits.append(hit)
+    hits = merge_evidence(hit for lane in lanes for hit in lane.get("hits") or [])
     return {"lanes": lanes, "reranked_results": hits, "pending_tasks": []}
 
 

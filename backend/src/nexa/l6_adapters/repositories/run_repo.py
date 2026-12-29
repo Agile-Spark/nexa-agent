@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 from nexa.contracts.errors import (
     ControlStoreUnavailableError,
+    DomainError,
     ExactCheckpointRequiredError,
     IdempotencyConflictError,
     ResourceNotFoundError,
@@ -42,6 +44,7 @@ from nexa.contracts.run import (
     validate_persistable_string,
 )
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
+from nexa.l6_adapters.db.transition_transaction import transition_transaction
 from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
 
 
@@ -469,6 +472,32 @@ class PostgresRunRepository:
             ):
                 raise StaleLease("stale lease")
 
+            status = cmd.next_status
+            candidates = cmd.candidate_events
+            result_payload = cmd.result_payload
+            if cmd.finalize_success is not None:
+                if status != RunStatus.SUCCEEDED:
+                    raise ValueError("success finalizer requires a successful candidate transition")
+                token = transition_transaction.set((self.database_url, conn))
+                try:
+                    # A rejected candidate must also roll back effects staged by its finalizer.
+                    async with conn.transaction():
+                        async with asyncio.timeout(3):
+                            completion = await cmd.finalize_success()
+                except (ControlStoreUnavailableError, StaleLease):
+                    raise
+                except TimeoutError as exc:
+                    raise ControlStoreUnavailableError("terminal completion timed out") from exc
+                except DomainError as exc:
+                    status = RunStatus.FAILED
+                    candidates = (CandidateEvent("run.failed", {"error_code": exc.code}),)
+                    result_payload = None
+                else:
+                    candidates = (completion.event,)
+                    result_payload = completion.result_payload
+                finally:
+                    transition_transaction.reset(token)
+
             version = cmd.expected_state_version + 1
             checkpoint_id = row["checkpoint_id"]
             if new_checkpoint_id is None and (batch is not None or waiting):
@@ -500,7 +529,6 @@ class PostgresRunRepository:
                     (cmd.tenant_id, cmd.run_id, checkpoint_id, version, thread_id),
                 )
 
-            candidates = cmd.candidate_events
             approval_id = None
             if draft is not None:
                 if self.saver is None:
@@ -543,11 +571,11 @@ class PostgresRunRepository:
                    WHERE tenant_id=%s AND run_id=%s AND status='running' AND state_version=%s
                      AND lease_owner=%s AND fencing_token=%s AND lease_until > clock_timestamp()""",
                 (
-                    cmd.next_status.value,
+                    status.value,
                     version,
                     checkpoint_id,
                     last_seq,
-                    Jsonb(dict(cmd.result_payload)) if cmd.result_payload is not None else None,
+                    Jsonb(dict(result_payload)) if result_payload is not None else None,
                     cmd.tenant_id,
                     cmd.run_id,
                     cmd.expected_state_version,
@@ -593,7 +621,7 @@ class PostgresRunRepository:
                 await self.before_commit_hook(conn, cmd.run_id)
             return TransitionResult(
                 version,
-                cmd.next_status,
+                status,
                 checkpoint_id,
                 last_seq,
                 events,

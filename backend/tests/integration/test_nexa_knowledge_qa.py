@@ -35,6 +35,7 @@ from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.catalog.knowledge_qa.graphs.rag_qa import build_rag_graph
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
 from nexa.l3_scenarios.kernel.budget import BudgetLimits
+from nexa.l4_capabilities.knowledge.service import KnowledgeService
 from nexa.l6_adapters.knowledge.legacy import LegacyKnowledgeReader
 from nexa.l6_adapters.model_runtime import LiteLLMModelProvider
 from rag_agent.infrastructure.db.migrate import migrate
@@ -1036,3 +1037,272 @@ async def test_real_worker_rechecks_combined_evidence(configured, offline_models
                 ("travel", other_passage)
             ]
             assert delivered == [([other], [f"{other}:0"])]
+
+
+async def _evidence_audit(conn, run_id, operation):
+    cursor = await conn.execute(
+        "SELECT payload_jsonb->'document_ids', payload_jsonb->'chunk_ids' "
+        "FROM control.audit_logs WHERE action='kb:read' AND target=%s "
+        "AND payload_jsonb->>'run_id'=%s AND payload_jsonb->>'operation'=%s",
+        (f"kb:{KB}", run_id, operation),
+    )
+    return await cursor.fetchall()
+
+
+async def _wait_for_blocked_query(monitor, locker, fragment):
+    async with asyncio.timeout(2):
+        while True:
+            cursor = await monitor.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+                "AND %s = ANY(pg_blocking_pids(pid)) AND strpos(query, %s) > 0",
+                (locker.info.backend_pid, fragment),
+            )
+            if await cursor.fetchone():
+                return
+            await asyncio.sleep(0.01)
+
+
+async def _last_run_event(conn, run_id):
+    cursor = await conn.execute(
+        "SELECT event_type, payload_jsonb FROM runtime.run_events "
+        "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
+        (run_id,),
+    )
+    return await cursor.fetchone()
+
+
+@pytest.mark.parametrize(
+    "case", ["success", "pending", "category", "oversized", "fenced", "expired"]
+)
+async def test_real_worker_confirms_evidence_in_terminal_transaction(
+    configured, offline_models, monkeypatch, case
+):
+    url = configured.database_url
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    judging = asyncio.Event()
+    finish_judging = asyncio.Event()
+    audit_staged = asyncio.Event()
+    finish_delivery = asyncio.Event()
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            prompt = request.messages[0]["content"]
+            if "语义裁判" in prompt:
+                judging.set()
+                await finish_judging.wait()
+            elif case == "oversized" and "快路由" not in prompt:
+                return ChatResponse(content=ANSWER + "好" * 16_000, usage=Usage(total_tokens=4))
+            return await super().acomplete(request, deployment=deployment)
+
+    offline_models(Provider("standard"))
+    if case == "expired":
+        original_confirm = KnowledgeService.confirm_delivery
+
+        async def wait_after_audit(self, *args, **kwargs):
+            evidence = await original_confirm(self, *args, **kwargs)
+            assert evidence
+            audit_staged.set()
+            await finish_delivery.wait()
+            return evidence
+
+        monkeypatch.setattr(KnowledgeService, "confirm_delivery", wait_after_audit)
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        created = await employee.post(
+            "/runs",
+            json={
+                "scene_id": "knowledge_qa",
+                "input": {"question": QUESTION, "category": "travel"},
+            },
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with (
+            worker.worker_runtime.open(),
+            await psycopg.AsyncConnection.connect(url) as locker,
+            await psycopg.AsyncConnection.connect(url, autocommit=True) as monitor,
+            asyncio.timeout(15),
+        ):
+            task = asyncio.create_task(
+                worker.worker_runtime.app.run_worker_async(
+                    wait=False, install_signal_handlers=False, listen_notify=False
+                )
+            )
+            try:
+                await asyncio.wait_for(judging.wait(), 5)
+                if case == "expired":
+                    await monitor.execute(
+                        "UPDATE runtime.runs SET lease_until=clock_timestamp()"
+                        "+interval '1.5 seconds' WHERE run_id=%s",
+                        (run_id,),
+                    )
+                    finish_judging.set()
+                    await asyncio.wait_for(audit_staged.wait(), 1.5)
+                    assert await _evidence_audit(monitor, run_id, "deliver") == []
+                    async with asyncio.timeout(2):
+                        while True:
+                            cursor = await monitor.execute(
+                                "SELECT lease_until <= clock_timestamp() "
+                                "FROM runtime.runs WHERE run_id=%s",
+                                (run_id,),
+                            )
+                            if await cursor.fetchone() == (True,):
+                                break
+                            await asyncio.sleep(0.01)
+                    finish_delivery.set()
+                else:
+                    await locker.execute(
+                        "SELECT run_id FROM runtime.runs WHERE run_id=%s FOR UPDATE", (run_id,)
+                    )
+                    finish_judging.set()
+                    await _wait_for_blocked_query(
+                        monitor, locker, "FROM runtime.runs WHERE tenant_id"
+                    )
+                    assert await _evidence_audit(monitor, run_id, "deliver") == []
+                    if case in ("pending", "category"):
+                        column, value = (
+                            ("status", "pending") if case == "pending" else ("category", "other")
+                        )
+                        await monitor.execute(
+                            sql.SQL("UPDATE {}.documents SET {}=%s WHERE doc_id=%s").format(
+                                sql.Identifier(configured.schema), sql.Identifier(column)
+                            ),
+                            (value, DOC),
+                        )
+                    elif case == "fenced":
+                        await locker.execute(
+                            "UPDATE runtime.runs SET fencing_token=fencing_token+1 WHERE run_id=%s",
+                            (run_id,),
+                        )
+                    await locker.commit()
+                await task
+            finally:
+                await locker.rollback()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            cursor = await monitor.execute(
+                "SELECT status, result_payload, checkpoint_id FROM runtime.runs WHERE run_id=%s",
+                (run_id,),
+            )
+            status, result, checkpoint_id = await cursor.fetchone()
+            terminal, public = await _last_run_event(monitor, run_id)
+            delivered = await _evidence_audit(monitor, run_id, "deliver")
+            if case == "oversized":
+                assert (status, result, terminal, public) == (
+                    "failed",
+                    None,
+                    "run.failed",
+                    {"error_code": "invalid_answer"},
+                )
+                assert delivered == []
+            elif case in ("fenced", "expired"):
+                assert (status, result, checkpoint_id, terminal) == (
+                    "running",
+                    None,
+                    None,
+                    "run.queued",
+                )
+                assert delivered == []
+            else:
+                assert (status, terminal) == ("succeeded", "run.succeeded")
+                assert public == {
+                    key: result[key] for key in ("scene_id", "answer", "citations", "partial")
+                }
+                if case == "success":
+                    assert public["answer"] == ANSWER
+                    assert [item["category"] for item in public["citations"]] == ["travel"]
+                    assert delivered == [([DOC], [f"{DOC}:0"])]
+                else:
+                    assert (public["answer"], public["citations"], public["partial"]) == (
+                        NO_EVIDENCE_REPLY,
+                        [],
+                        False,
+                    )
+                    assert delivered == []
+
+
+@pytest.mark.parametrize("mode", ["adaptive", "agentic"])
+@pytest.mark.parametrize("categories", [("travel", ""), ("", "travel"), ("travel", "travel")])
+async def test_real_worker_preserves_all_scopes_for_duplicate_evidence(
+    configured, offline_models, monkeypatch, mode, categories
+):
+    url = configured.database_url
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    actions = [
+        {"type": "search_passages", "query": query, "category": category}
+        for query, category in zip((QUESTION, f"{QUESTION}报销凭证"), categories, strict=True)
+    ]
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            prompt = request.messages[0]["content"]
+            if "查询规划器" in prompt:
+                return ChatResponse(
+                    content=json.dumps(
+                        {
+                            "mode": mode,
+                            "rewritten_query": QUESTION,
+                            "signals": {"needs_iteration": mode == "agentic"},
+                            "actions": actions,
+                        }
+                    )
+                )
+            if "收集证据" in prompt:
+                index = self.agent_calls
+                self.agent_calls += 1
+                decision = (
+                    {**actions[index], "action": "tool", "name": "search_passages"}
+                    if index < len(actions)
+                    else {"action": "finish"}
+                )
+                return ChatResponse(content=json.dumps(decision))
+            return await super().acomplete(request, deployment=deployment)
+
+    original_recheck = KnowledgeService.recheck_evidence
+    changed = False
+
+    async def recheck_after_category_change(self, ctx, kb_ids, hits, **kwargs):
+        nonlocal changed
+        if not changed:
+            async with await psycopg.AsyncConnection.connect(url) as conn:
+                run_id = ctx.request_id.removeprefix("run:")
+                assert await _evidence_audit(conn, run_id, "hybrid") == [([DOC], [f"{DOC}:0"])] * 2
+                await conn.execute(
+                    sql.SQL("UPDATE {}.documents SET category='other' WHERE doc_id=%s").format(
+                        sql.Identifier(configured.schema)
+                    ),
+                    (DOC,),
+                )
+            changed = True
+        return await original_recheck(self, ctx, kb_ids, hits, **kwargs)
+
+    monkeypatch.setattr(KnowledgeService, "recheck_evidence", recheck_after_category_change)
+    offline_models(Provider(mode))
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        created = await employee.post(
+            "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with worker.worker_runtime.open(), asyncio.timeout(15):
+            await worker.worker_runtime.app.run_worker_async(
+                wait=False, install_signal_handlers=False, listen_notify=False
+            )
+        async with await psycopg.AsyncConnection.connect(url) as conn:
+            terminal, public = await _last_run_event(conn, run_id)
+            delivered = await _evidence_audit(conn, run_id, "deliver")
+        assert changed
+        assert terminal == "run.succeeded"
+        if "" in categories:
+            assert public["answer"] == ANSWER
+            assert [(item["category"], item["text"]) for item in public["citations"]] == [
+                ("other", PASSAGE)
+            ]
+            assert delivered == [([DOC], [f"{DOC}:0"])]
+        else:
+            assert (public["answer"], public["citations"], delivered) == (NO_EVIDENCE_REPLY, [], [])

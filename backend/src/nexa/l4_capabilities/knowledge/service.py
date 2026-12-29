@@ -53,6 +53,32 @@ def _refresh_hit(hit: Mapping[str, Any], doc: Mapping[str, Any]) -> dict[str, An
     }
 
 
+def _scope_matches(scope: Mapping[str, Any], doc: Mapping[str, Any]) -> bool:
+    category, doc_ids = scope["category"], scope.get("doc_ids")
+    return (
+        (not category or category == doc["category"])
+        and (doc_ids is None or doc["doc_id"] in doc_ids)
+        and all(word in doc["title"] for word in scope.get("title_keywords", ()))
+    )
+
+
+def _refresh_evidence(
+    hits: Sequence[Mapping[str, Any]], documents: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    current = {doc["doc_id"]: doc for doc in documents}
+    valid = []
+    for hit in hits:
+        doc = current.get(hit["doc_id"])
+        scopes = hit.get("evidence_scopes") or (hit.get("evidence_scope"),)
+        if doc is None or not any(scope and _scope_matches(scope, doc) for scope in scopes):
+            continue
+        refreshed = _refresh_hit(hit, doc)
+        if any(scope and "title_keywords" in scope for scope in scopes):
+            refreshed["text"] = f"文档标题：{doc['title']}；类别：{doc['category']}"
+        valid.append(refreshed)
+    return valid
+
+
 class KnowledgeService:
     def __init__(
         self,
@@ -205,35 +231,35 @@ class KnowledgeService:
         hits: Sequence[Mapping[str, Any]],
         *,
         index_versions: Mapping[str, str] | None = None,
-        run_id: str | None = None,
-        cited_chunk_ids: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         await self._authorize(ctx, kb_ids, index_versions)
         documents = await self._reader.documents(
             category="", doc_ids=list(dict.fromkeys(hit["doc_id"] for hit in hits))
         )
-        current = {doc["doc_id"]: doc for doc in documents}
-        valid = []
-        for hit in hits:
-            scope = hit.get("evidence_scope")
-            doc = current.get(hit["doc_id"])
-            if scope is None or doc is None:
-                continue
-            category, doc_ids = scope["category"], scope.get("doc_ids")
-            keywords = scope.get("title_keywords")
-            if (
-                (category and category != doc["category"])
-                or (doc_ids is not None and doc["doc_id"] not in doc_ids)
-                or (keywords is not None and not all(word in doc["title"] for word in keywords))
-            ):
-                continue
-            refreshed = _refresh_hit(hit, doc)
-            if keywords is not None:
-                refreshed["text"] = f"文档标题：{doc['title']}；类别：{doc['category']}"
-            valid.append(refreshed)
-        # A generated answer can depend on any passage in its prompt.
-        # Audit delivery only if the full prompt evidence is still current.
-        if cited_chunk_ids and valid == list(hits):
+        return _refresh_evidence(hits, documents)
+
+    async def confirm_delivery(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        hits: Sequence[Mapping[str, Any]],
+        *,
+        index_versions: Mapping[str, str],
+        run_id: str,
+        cited_chunk_ids: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        await self._authorize(ctx, kb_ids, index_versions)
+        documents = await self._reader.lock_documents(
+            list(dict.fromkeys(hit["doc_id"] for hit in hits))
+        )
+        valid = _refresh_evidence(hits, documents)
+        # The generated answer can depend on any passage or title in the prompt.
+        if len(valid) != len(hits) or any(
+            (old["title"], old["text"]) != (new["title"], new["text"])
+            for old, new in zip(hits, valid, strict=True)
+        ):
+            return []
+        if cited_chunk_ids:
             await self._record_evidence(
                 ctx, run_id, "deliver", [hit for hit in valid if hit["chunk_id"] in cited_chunk_ids]
             )

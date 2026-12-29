@@ -43,12 +43,8 @@ def after_agentic(state: KnowledgeQAState) -> str:
 
 
 def after_gate(state: KnowledgeQAState) -> str:
-    return "assemble_context" if state.get("next_action") == "regenerate" else "confirm_delivery"
+    return "assemble_context" if state.get("next_action") == "regenerate" else "__end__"
 
 
 def after_context(state: KnowledgeQAState) -> str:
     return "reply_fixed" if state.get("fixed_reply") else "generate_answer"
-
-
-def after_delivery(state: KnowledgeQAState) -> str:
-    return "reply_fixed" if state.get("fixed_reply") else "__end__"

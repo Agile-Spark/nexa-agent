@@ -1,13 +1,15 @@
 from collections.abc import Mapping
 from typing import Any
 
-from nexa.contracts.errors import DomainError
+from nexa.contracts.errors import AuthorizationError, DomainError
 from nexa.contracts.ports.knowledge import KnowledgeIndexPort
 from nexa.contracts.ports.model_gateway import ModelGatewayPort
 from nexa.contracts.run import (
     CandidateEvent,
+    FinalizeSuccess,
     ResumeSignal,
     ScenarioCheckpointPort,
+    ScenarioCompletion,
     ScenarioManifest,
     ScenarioOutcome,
     ScenarioRunContext,
@@ -21,6 +23,7 @@ from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
 
 from .deps import KnowledgeQAExecution
 from .graphs.rag_qa import build_rag_graph
+from .prompts import NO_EVIDENCE_REPLY
 from .state import KnowledgeQAState
 
 _CLIENT_FIELDS = ("scene_id", "answer", "citations", "partial")
@@ -116,6 +119,54 @@ class KnowledgeQAScenario:
             "mode": state.get("mode", "standard"),
         }
 
+    def _finalize_success(
+        self,
+        execution: KnowledgeQAExecution,
+        state: KnowledgeQAState,
+        payload: Mapping[str, Any],
+    ) -> FinalizeSuccess | None:
+        if state.get("fixed_reply"):
+            return None
+        execution.budget.step()
+        hits = state.get("context_evidence", [])
+        cited = set(state.get("validation_result", {}).get("cited", []))
+        chunk_ids = [
+            item["chunk_id"] for item in state.get("citations", ()) if item["index"] in cited
+        ]
+
+        async def finalize() -> ScenarioCompletion:
+            reader = execution.knowledge
+            ctx = execution.ctx
+            if reader is None:
+                raise AuthorizationError("knowledge index is not accessible")
+            current = await execution.budget.wait(
+                lambda: reader.confirm_delivery(
+                    ctx.security,
+                    execution.kb_ids,
+                    hits,
+                    index_versions=ctx.snapshot.index_versions,
+                    run_id=ctx.run_id,
+                    cited_chunk_ids=chunk_ids,
+                )
+            )
+            if current:
+                categories = {hit["chunk_id"]: hit["category"] for hit in current}
+                result = {
+                    **payload,
+                    "citations": [
+                        {**citation, "category": categories[chunk_id]}
+                        for citation, chunk_id in zip(payload["citations"], chunk_ids, strict=True)
+                    ],
+                }
+            else:
+                result = {**payload, "answer": NO_EVIDENCE_REPLY, "citations": [], "partial": False}
+            return ScenarioCompletion(
+                CandidateEvent("run.succeeded", {key: result[key] for key in _CLIENT_FIELDS}),
+                result,
+            )
+
+        return finalize
+
     async def advance(
         self, ctx: ScenarioRunContext, checkpoint_id: str | None, signal: ResumeSignal | None
     ) -> ScenarioOutcome:
@@ -129,6 +180,17 @@ class KnowledgeQAScenario:
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
                 error_code=code,
             )
+        execution = KnowledgeQAExecution(
+            ctx,
+            self._knowledge,
+            self._model_gateway,
+            BudgetTracker(self._budget),
+            tuple(kb_ids),
+            self._model,
+            self._evidence_threshold,
+            self._judge_timeout_seconds,
+            self._high_risk_keywords,
+        )
         return await self._bridge.advance(
             self._graph,
             ctx,
@@ -137,15 +199,8 @@ class KnowledgeQAScenario:
             initial_input=lambda: self._initial_state(ctx.snapshot.input_payload),
             result_payload=self._result_payload,
             client_payload=lambda payload: {key: payload[key] for key in _CLIENT_FIELDS},
-            graph_context=KnowledgeQAExecution(
-                ctx,
-                self._knowledge,
-                self._model_gateway,
-                BudgetTracker(self._budget),
-                tuple(kb_ids),
-                self._model,
-                self._evidence_threshold,
-                self._judge_timeout_seconds,
-                self._high_risk_keywords,
+            graph_context=execution,
+            finalize_success=lambda state, payload: self._finalize_success(
+                execution, state, payload
             ),
         )

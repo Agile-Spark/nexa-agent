@@ -2,9 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 MAX_CONTEXT_CHARS = 6000
+
+
+def merge_evidence(hits: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for hit in hits:
+        chunk_id = hit["chunk_id"]
+        if chunk_id not in merged:
+            merged[chunk_id] = hit
+            continue
+        previous = merged[chunk_id]
+        scopes = list(previous.get("evidence_scopes") or [previous["evidence_scope"]])
+        for scope in hit.get("evidence_scopes") or [hit["evidence_scope"]]:
+            if scope not in scopes:
+                scopes.append(scope)
+        merged[chunk_id] = {**previous, "evidence_scopes": scopes}
+    return list(merged.values())
 
 
 def _label(hit: dict[str, Any]) -> str:

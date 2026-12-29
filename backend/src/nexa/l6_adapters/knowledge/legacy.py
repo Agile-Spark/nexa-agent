@@ -13,6 +13,7 @@ from llama_index.core.embeddings import MockEmbedding
 from llama_index.core.schema import QueryBundle
 from llama_index.core.vector_stores.types import FilterOperator, MetadataFilter
 from llama_index.vector_stores.postgres import PGVectorStore
+from psycopg import sql
 from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
@@ -21,6 +22,7 @@ from sqlalchemy.pool import NullPool
 
 from nexa.contracts.errors import KnowledgeStoreUnavailableError
 from nexa.contracts.ports.knowledge import SearchMode
+from nexa.l6_adapters.db.transition_transaction import transition_connection
 from rag_agent.infrastructure.schema_bind import assert_schema_binding
 from rag_agent.knowledge.documents import DocumentStore
 from rag_agent.rag.retrieval.search import SearchService, candidate_count, fuse_hits
@@ -171,6 +173,20 @@ class LegacyKnowledgeReader:
         self, *, category: str, doc_ids: Sequence[str] | None
     ) -> list[dict[str, Any]]:
         return await self._read(lambda: self._documents(category, doc_ids))
+
+    async def lock_documents(self, doc_ids: Sequence[str]) -> list[dict[str, Any]]:
+        conn = transition_connection(self._database_url)
+        if conn is None:
+            raise RuntimeError("delivery requires an active transition transaction")
+        cursor = await conn.execute(
+            sql.SQL(
+                "SELECT doc_id, title, category FROM {}.documents "
+                "WHERE doc_id = ANY(%s) AND status = 'ok' AND chunk_count > 0 "
+                "ORDER BY doc_id FOR SHARE"
+            ).format(sql.Identifier(self._schema)),
+            (list(doc_ids),),
+        )
+        return await cursor.fetchall()
 
     async def retrieve(
         self,

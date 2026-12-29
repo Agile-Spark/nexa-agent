@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from nexa.contracts.errors import ModelGatewayError
 from nexa.l3_scenarios.catalog.knowledge_qa.actions import action_key, aexecute_action
 from nexa.l3_scenarios.catalog.knowledge_qa.deps import KnowledgeQAExecution
+from nexa.l3_scenarios.catalog.knowledge_qa.evidence import merge_evidence
 from nexa.l3_scenarios.catalog.knowledge_qa.evidence_audit import (
     audit_evidence,
     documents_mode,
@@ -154,13 +155,7 @@ async def agentic_tool(
     if deadline_at > 0 and time.time() >= deadline_at:
         return {"pending_action": None, "stop_reason": STOP_TIMEOUT}
     payload = await aexecute_action(deps, action, category=category, top_k=TOP_K)
-    hits = list(state.get("hits") or [])
-    seen = set(state.get("seen_chunks") or [])
-    for hit in payload.get("hits") or []:
-        chunk_id = str(hit.get("chunk_id"))
-        if chunk_id not in seen:
-            seen.add(chunk_id)
-            hits.append(hit)
+    hits = merge_evidence([*(state.get("hits") or []), *(payload.get("hits") or [])])
     observations = list(state.get("observations") or [])
     error_code = payload.get("error_code")
     failures = int(state.get("consecutive_tool_failures") or 0)
@@ -168,7 +163,6 @@ async def agentic_tool(
     errors = list(state.get("tool_errors") or [])
     update: dict[str, Any] = {
         "hits": hits,
-        "seen_chunks": sorted(seen),
         "observations": observations,
         "pending_action": None,
         "stop_reason": "",

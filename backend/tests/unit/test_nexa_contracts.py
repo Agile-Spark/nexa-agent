@@ -45,6 +45,7 @@ from nexa.contracts.run import (
     CandidateEvent,
     CheckpointBatchPort,
     EventCursor,
+    FinalizeSuccess,
     ResumeSignal,
     RunEvent,
     RunSnapshot,
@@ -230,6 +231,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "approval_draft",
             "result_payload",
             "error_code",
+            "finalize_success",
         },
         ToolSpec: {
             "name",
@@ -392,6 +394,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "approval_draft": ApprovalDraft | None,
             "result_payload": Mapping[str, Any] | None,
             "error_code": str | None,
+            "finalize_success": FinalizeSuccess | None,
         },
         ToolSpec: {
             "name": str,
@@ -662,7 +665,8 @@ def test_protocol_ports_and_scenario_signatures():
                     "run_id",
                     "model_budget",
                 ],
-                "recheck_evidence": [
+                "recheck_evidence": ["self", "ctx", "kb_ids", "hits", "index_versions"],
+                "confirm_delivery": [
                     "self",
                     "ctx",
                     "kb_ids",
@@ -694,6 +698,7 @@ def test_protocol_ports_and_scenario_signatures():
             "KnowledgeReadPort": {
                 "retrieve": ["self", "query", "top_k", "mode", "embedding", "category", "doc_ids"],
                 "documents": ["self", "category", "doc_ids"],
+                "lock_documents": ["self", "doc_ids"],
             },
             "KnowledgeAdminPort": {
                 "list_kbs": ["self", "ctx"],
@@ -934,7 +939,14 @@ def test_protocol_ports_and_scenario_signatures():
                 "kb_ids": tuple[str, ...],
                 "hits": Sequence[Mapping[str, Any]],
                 "index_versions": Mapping[str, str] | None,
-                "run_id": str | None,
+                "return": Sequence[Mapping[str, Any]],
+            },
+            "confirm_delivery": {
+                "ctx": SecurityContext,
+                "kb_ids": tuple[str, ...],
+                "hits": Sequence[Mapping[str, Any]],
+                "index_versions": Mapping[str, str],
+                "run_id": str,
                 "cited_chunk_ids": Sequence[str],
                 "return": Sequence[Mapping[str, Any]],
             },
@@ -973,6 +985,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "doc_ids": Sequence[str] | None,
                 "return": list[dict[str, Any]],
             },
+            "lock_documents": {"doc_ids": Sequence[str], "return": list[dict[str, Any]]},
         },
         KnowledgeAdminPort: {
             "list_kbs": {"ctx": SecurityContext, "return": Sequence[Mapping[str, Any]]},
@@ -1044,7 +1057,8 @@ def test_protocol_ports_and_scenario_signatures():
     }
     keyword_only_parameters = {
         ("KnowledgeIndexPort", "search"): {"mode", "category", "doc_ids", "run_id", "model_budget"},
-        ("KnowledgeIndexPort", "recheck_evidence"): {
+        ("KnowledgeIndexPort", "recheck_evidence"): {"index_versions"},
+        ("KnowledgeIndexPort", "confirm_delivery"): {
             "index_versions",
             "run_id",
             "cited_chunk_ids",
@@ -1103,11 +1117,7 @@ def test_protocol_ports_and_scenario_signatures():
             "run_id": None,
             "model_budget": None,
         },
-        ("KnowledgeIndexPort", "recheck_evidence"): {
-            "index_versions": None,
-            "run_id": None,
-            "cited_chunk_ids": (),
-        },
+        ("KnowledgeIndexPort", "recheck_evidence"): {"index_versions": None},
         ("KnowledgeIndexPort", "list_documents"): {
             "index_versions": None,
             "category": "",

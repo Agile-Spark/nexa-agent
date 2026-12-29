@@ -263,6 +263,7 @@ class RunService:
             next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
             if outcome.kind == "continue"
             else None,
+            finalize_success=outcome.finalize_success,
         )
 
     async def _scenario_security(self, run: RunRecord) -> SecurityContext | None:

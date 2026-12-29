@@ -105,9 +105,7 @@ class KnowledgeQAExecution:
         scope = {"category": category, "doc_ids": list(doc_ids) if doc_ids is not None else None}
         return [{**hit, "evidence_scope": scope} for hit in hits]
 
-    async def recheck_evidence(
-        self, hits: list[dict[str, Any]], *, cited_chunk_ids: Sequence[str] = ()
-    ) -> list[dict[str, Any]]:
+    async def recheck_evidence(self, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not hits:
             return []
         reader = self.knowledge
@@ -119,8 +117,6 @@ class KnowledgeQAExecution:
                 self.kb_ids,
                 hits,
                 index_versions=self.ctx.snapshot.index_versions,
-                run_id=self.ctx.run_id,
-                cited_chunk_ids=cited_chunk_ids,
             )
         )
         return [dict(row) for row in rows]

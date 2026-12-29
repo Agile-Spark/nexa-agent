@@ -37,10 +37,21 @@ class KnowledgeIndexPort(Protocol):
         hits: Sequence[Mapping[str, Any]],
         *,
         index_versions: Mapping[str, str] | None = None,
-        run_id: str | None = None,
-        cited_chunk_ids: Sequence[str] = (),
     ) -> Sequence[Mapping[str, Any]]:
-        """Refresh hits under their evidence_scope and audit unchanged cited evidence."""
+        """Refresh hits that still match an original query scope."""
+        ...
+
+    async def confirm_delivery(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        hits: Sequence[Mapping[str, Any]],
+        *,
+        index_versions: Mapping[str, str],
+        run_id: str,
+        cited_chunk_ids: Sequence[str],
+    ) -> Sequence[Mapping[str, Any]]:
+        """Lock and refresh deliverable evidence, auditing it in the terminal transaction."""
         ...
 
     async def list_documents(
@@ -84,6 +95,10 @@ class KnowledgeReadPort(Protocol):
     async def documents(
         self, *, category: str, doc_ids: Sequence[str] | None
     ) -> list[dict[str, Any]]: ...
+
+    async def lock_documents(self, doc_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Hold current indexed documents through the terminal transaction."""
+        ...
 
 
 class KnowledgeAdminPort(Protocol):

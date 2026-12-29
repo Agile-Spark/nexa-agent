@@ -6,7 +6,6 @@ from langgraph.graph.state import CompiledStateGraph
 from ..deps import KnowledgeQAExecution
 from ..nodes.answer import (
     assemble_context,
-    confirm_delivery,
     generate_answer,
     quality_gate,
     validate_answer,
@@ -19,7 +18,6 @@ from ..routers import (
     after_adaptive,
     after_agentic,
     after_context,
-    after_delivery,
     after_gate,
     after_plan,
     after_route,
@@ -42,7 +40,6 @@ def build_rag_graph(*, route_node: str = "fast_route") -> CompiledStateGraph:
     builder.add_node(generate_answer)
     builder.add_node(validate_answer)
     builder.add_node(quality_gate)
-    builder.add_node(confirm_delivery)
     builder.add_node("execute_adaptive", build_adaptive_graph())
     builder.add_node("execute_agentic", build_agentic_graph())
 
@@ -74,8 +71,7 @@ def build_rag_graph(*, route_node: str = "fast_route") -> CompiledStateGraph:
     builder.add_conditional_edges(
         "quality_gate",
         after_gate,
-        ["assemble_context", "confirm_delivery"],
+        ["assemble_context", END],
     )
-    builder.add_conditional_edges("confirm_delivery", after_delivery, ["reply_fixed", END])
     builder.add_edge("reply_fixed", END)
     return builder.compile()

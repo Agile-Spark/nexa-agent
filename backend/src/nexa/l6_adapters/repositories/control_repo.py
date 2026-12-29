@@ -22,6 +22,7 @@ from nexa.contracts.security import (
     PrincipalRecord,
     SecurityContext,
 )
+from nexa.l6_adapters.db.transition_transaction import transition_connection
 
 
 def _principal(row: DictRow) -> PrincipalRecord:
@@ -55,7 +56,7 @@ class PostgresControlRepository:
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
         try:
-            transaction = self._transaction.get()
+            transaction = self._transaction.get() or transition_connection(self._database_url)
             if transaction is not None:
                 yield transaction
             else:

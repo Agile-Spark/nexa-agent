@@ -89,21 +89,6 @@ async def assemble_context(
     }
 
 
-async def confirm_delivery(
-    state: KnowledgeQAState, runtime: Runtime[KnowledgeQAExecution]
-) -> dict[str, Any]:
-    deps = runtime.context
-    deps.budget.step()
-    hits = state.get("context_evidence", [])
-    cited = set(state.get("validation_result", {}).get("cited", []))
-    chunk_ids = [
-        citation["chunk_id"] for citation in state["citations"] if citation["index"] in cited
-    ]
-    if hits and await deps.recheck_evidence(hits, cited_chunk_ids=chunk_ids) == hits:
-        return {}
-    return {"fixed_reply": "no_evidence", "partial": False}
-
-
 def _feedback(state: KnowledgeQAState) -> str:
     issues = state.get("validation_result", {}).get("issues", [])
     return "".join(_ISSUE_HINTS.get(issue, "") for issue in issues)
