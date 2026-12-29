@@ -46,6 +46,11 @@ class KnowledgeQAExecution:
             remaining = self.budget.remaining_tokens()
             return min(remaining, max_tokens) if max_tokens is not None else remaining
 
+        def on_attempt() -> None:
+            # The initial call was reserved for gateways that do not emit attempt callbacks.
+            if observed:
+                self.budget.model_call()
+
         remaining = self.budget.remaining_seconds()
         request = ChatRequest(
             self.model,
@@ -55,7 +60,9 @@ class KnowledgeQAExecution:
             run_id=self.ctx.run_id,
             timeout=min(timeout, remaining) if timeout is not None else remaining,
         )
-        with observe_chat_attempts(request, record, before_attempt=remaining_tokens):
+        with observe_chat_attempts(
+            request, record, before_attempt=remaining_tokens, on_attempt=on_attempt
+        ):
             try:
                 result = await self.budget.wait(lambda: gateway.acomplete(request))
             except ModelTimeoutError:

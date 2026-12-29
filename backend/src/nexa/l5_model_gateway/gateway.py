@@ -413,9 +413,10 @@ class ModelGateway:
         model: type[BaseModel] | None,
         *,
         before_attempt: Callable[[], int | None] | None = None,
+        on_attempt: Callable[[], None] | None = None,
     ) -> tuple[ChatRequest, AsyncIterator[tuple[_Attempt, ChatRequest]]]:
         request = _prepare_response_format(request, model)
-        attempts = self._chat_attempts(request, before_attempt)
+        attempts = self._chat_attempts(request, before_attempt, on_attempt)
         if not self._hooks:
             return request, attempts
         required_format = request.response_format is not None
@@ -439,7 +440,7 @@ class ModelGateway:
         ):
             raise ModelRequestError("A model hook changed the required tool calling parameters")
         request = _prepare_response_format(request, model)
-        return request, self._chat_attempts(request, before_attempt)
+        return request, self._chat_attempts(request, before_attempt, on_attempt)
 
     async def _finalize_response(
         self,
@@ -457,7 +458,10 @@ class ModelGateway:
         return _validate_hook_response(response, original, original_fields, model, tools)
 
     def _chat_attempts(
-        self, request: ChatRequest, before_attempt: Callable[[], int | None] | None
+        self,
+        request: ChatRequest,
+        before_attempt: Callable[[], int | None] | None,
+        on_attempt: Callable[[], None] | None,
     ) -> AsyncIterator[tuple[_Attempt, ChatRequest]]:
         validate = getattr(self._provider, "validate_chat_request", None)
         attempt_request = request
@@ -468,6 +472,7 @@ class ModelGateway:
                 if request.max_tokens is not None:
                     cap = min(request.max_tokens, cap)
                 attempt_request = replace(request, max_tokens=cap)
+
             if validate is not None:
                 return validate(attempt_request, deployment=deployment.deployment_id)
             return None
@@ -478,6 +483,7 @@ class ModelGateway:
             structured=request.response_format is not None,
             tools=bool(request.tools or request.tool_choice),
             preflight=preflight if validate is not None or before_attempt is not None else None,
+            before_attempt=on_attempt,
         )
         return ((attempt, attempt_request) async for attempt in attempts)
 
@@ -490,9 +496,9 @@ class ModelGateway:
     ) -> ChatResponse:
         call_id = self._ledger.new_call_id()
         run_id = request.run_id or ""
-        on_usage, before_attempt = model_attempt_callbacks(request)
+        on_usage, before_attempt, on_attempt = model_attempt_callbacks(request)
         request, attempts = await self._prepare_chat(
-            request, response_model, before_attempt=before_attempt
+            request, response_model, before_attempt=before_attempt, on_attempt=on_attempt
         )
         async for attempt, attempt_request in attempts:
             async with self._router.record(
@@ -623,11 +629,12 @@ class ModelGateway:
         invoke: Callable[[Request, str], Awaitable[Response]],
     ) -> Response:
         call_id = self._ledger.new_call_id()
-        on_usage, before_attempt = model_attempt_callbacks(request)
+        on_usage, before_attempt, on_attempt = model_attempt_callbacks(request)
         async for attempt in self._router.attempts(
             request.model,
             capability,
             preflight=(lambda _: before_attempt()) if before_attempt is not None else None,
+            before_attempt=on_attempt,
         ):
             async with self._router.record(
                 attempt, self._ledger, request.run_id or "", call_id, on_usage=on_usage

@@ -31,12 +31,12 @@ async def _model_call[
         observed = True
         budget.record_usage(usage)
 
-    def before_attempt() -> None:
+    def on_attempt() -> None:
         # The first attempt was reserved before invoking the gateway.
         if observed:
             budget.model_call()
 
-    with observe_model_attempts(request, record, before_attempt=before_attempt):
+    with observe_model_attempts(request, record, on_attempt=on_attempt):
         response = await invoke(request)
     if not observed:
         budget.record_usage(response.usage)
@@ -175,6 +175,25 @@ class KnowledgeService:
                 degraded = True
                 hits = [{**hit, "rerank_degraded": True} for hit in hits[:top_k]]
         hits = hits[:top_k]
+        if rerank and hits:
+            documents = await self._reader.documents(
+                category=category, doc_ids=list(dict.fromkeys(hit["doc_id"] for hit in hits))
+            )
+            current = {doc["doc_id"]: doc for doc in documents}
+            hits = [
+                {
+                    **hit,
+                    "title": doc["title"],
+                    "category": doc["category"],
+                    "metadata": {
+                        **hit.get("metadata", {}),
+                        "title": doc["title"],
+                        "category": doc["category"],
+                    },
+                }
+                for hit in hits
+                if (doc := current.get(hit["doc_id"])) is not None
+            ]
         await self._record_evidence(ctx, run_id, mode, hits, degraded=degraded)
         return hits
 

@@ -22,6 +22,7 @@ _attempt_observer: ContextVar[
         ChatRequest | EmbedRequest | RerankRequest,
         Callable[[Usage], None],
         Callable[[], int | None] | None,
+        Callable[[], None] | None,
     ]
     | None
 ] = ContextVar("model_attempt_observer", default=None)
@@ -33,9 +34,10 @@ def observe_model_attempts(
     observer: Callable[[Usage], None],
     *,
     before_attempt: Callable[[], int | None] | None = None,
+    on_attempt: Callable[[], None] | None = None,
 ) -> Iterator[None]:
     """Observe usage and optionally check budget before each provider attempt."""
-    token = _attempt_observer.set((request, observer, before_attempt))
+    token = _attempt_observer.set((request, observer, before_attempt, on_attempt))
     try:
         yield
     finally:
@@ -47,11 +49,13 @@ observe_chat_attempts = observe_model_attempts
 
 def model_attempt_callbacks(
     request: ChatRequest | EmbedRequest | RerankRequest,
-) -> tuple[Callable[[Usage], None] | None, Callable[[], int | None] | None]:
+) -> tuple[
+    Callable[[Usage], None] | None, Callable[[], int | None] | None, Callable[[], None] | None
+]:
     registered = _attempt_observer.get()
     if registered is not None and registered[0] is request:
-        return registered[1], registered[2]
-    return None, None
+        return registered[1], registered[2], registered[3]
+    return None, None, None
 
 
 class RunLedgerHook(Protocol):

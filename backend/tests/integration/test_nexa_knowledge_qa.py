@@ -5,8 +5,10 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event
 
+import litellm
 import psycopg
 import pytest
+from litellm.types.rerank import RerankResponse as SDKRerankResponse
 from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 from psycopg import sql
 from psycopg.types.json import Jsonb
@@ -48,16 +50,21 @@ DOC = "allowed'doc"
 
 
 class OfflineProvider:
-    def __init__(self, path, *, degraded=False, embedding_tokens=0, rerank_tokens=0):
+    def __init__(
+        self, path, *, degraded=False, embedding_tokens=0, rerank_tokens=0, chat_retry=False
+    ):
         self.path = path
         self.degraded = degraded
         self.requests = []
         self.agent_calls = 0
         self.embedding_tokens = embedding_tokens
         self.rerank_tokens = rerank_tokens
+        self.chat_retry = chat_retry
 
     async def acomplete(self, request, *, deployment):
         self.requests.append(request)
+        if self.chat_retry and len(self.requests) == 1:
+            raise ModelUnavailableError("offline chat failure")
         prompt = request.messages[0]["content"]
         if "快路由" in prompt:
             result = {
@@ -126,7 +133,7 @@ router_settings: {num_retries: 1}
     monkeypatch.setenv("RAG_MODEL_CONFIG", str(config))
     monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "litellm")
 
-    def install(provider):
+    def install(provider, *, use_sdk_rerank=False):
         def offline(method):
             async def invoke(self, request, *, deployment):
                 return await method(request, deployment=deployment)
@@ -134,6 +141,8 @@ router_settings: {num_retries: 1}
             return invoke
 
         for method in ("acomplete", "aembed", "arerank"):
+            if method == "arerank" and use_sdk_rerank:
+                continue
             monkeypatch.setattr(LiteLLMModelProvider, method, offline(getattr(provider, method)))
         return provider
 
@@ -263,10 +272,16 @@ def configured(kb_settings, monkeypatch):
         "kb",
         "policy",
         "route_calls",
+        "route_retry_calls",
         "embed_calls",
         "embed_tokens",
         "rank_tokens",
         "rank_retry_calls",
+        "rank_meta_tokens",
+        "rank_invalid_tokens",
+        "rank_pending",
+        "rank_category",
+        "rank_refresh",
     ],
 )
 async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline_models, case):
@@ -274,15 +289,57 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
     mode = case if case in {"standard", "adaptive", "agentic", "outside"} else "standard"
     if case == "policy":
         mode = "adaptive"
+    sdk_cases = ("rank_meta_tokens", "rank_invalid_tokens")
+    sdk_calls = []
+
+    async def sdk_rerank(**kwargs):
+        sdk_calls.append(kwargs)
+        assert kwargs["documents"] == [f"{TITLE}\n{PASSAGE}"]
+        if case == "rank_meta_tokens":
+            return SDKRerankResponse(
+                results=[{"index": 0, "relevance_score": 1.0}],
+                meta={
+                    "tokens": {"input_tokens": 991, "output_tokens": 9},
+                    "billed_units": {"search_units": 2},
+                },
+            )
+        return SDKRerankResponse(
+            results=[{"index": 1, "relevance_score": 1.0}], usage={"total_tokens": 1000}
+        )
+
+    if case in sdk_cases:
+        monkeypatch.setattr(litellm, "arerank", sdk_rerank)
     provider = offline_models(
         OfflineProvider(
-            "malformed" if case == "malformed" else mode,
+            {"route_retry_calls": "outside", "malformed": "malformed"}.get(case, mode),
             degraded=case in {"standard", "rank_retry_calls"},
             embedding_tokens=1000 if case == "embed_tokens" else 2,
             rerank_tokens=1000 if case == "rank_tokens" else 3,
-        )
+            chat_retry=case == "route_retry_calls",
+        ),
+        use_sdk_rerank=case in sdk_cases,
     )
     await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    if case in {"rank_pending", "rank_category", "rank_refresh"}:
+        rerank = LiteLLMModelProvider.arerank
+
+        async def change_during_rerank(self, request, *, deployment):
+            assert request.documents == (f"{TITLE}\n{PASSAGE}",)
+            async with await psycopg.AsyncConnection.connect(url) as conn:
+                await conn.execute(
+                    sql.SQL(
+                        "UPDATE {}.documents SET status=%s, category=%s, title=%s WHERE doc_id=%s"
+                    ).format(sql.Identifier(configured.schema)),
+                    (
+                        "pending" if case == "rank_pending" else "ok",
+                        "travel" if case == "rank_pending" else "updated",
+                        "最新制度",
+                        DOC,
+                    ),
+                )
+            return await rerank(self, request, deployment=deployment)
+
+        monkeypatch.setattr(LiteLLMModelProvider, "arerank", change_during_rerank)
     reads = []
     original = LegacyKnowledgeReader._documents
 
@@ -302,16 +359,22 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
         assert server_scene.manifest == worker_scenario.manifest
         budget_requests = {
             "route_calls": [ChatRequest],
+            "route_retry_calls": [ChatRequest],
             "embed_calls": [ChatRequest, EmbedRequest],
             "embed_tokens": [ChatRequest, EmbedRequest],
             "rank_tokens": [ChatRequest, EmbedRequest, RerankRequest],
             "rank_retry_calls": [ChatRequest, EmbedRequest, RerankRequest],
+            "rank_meta_tokens": [ChatRequest, EmbedRequest],
+            "rank_invalid_tokens": [ChatRequest, EmbedRequest],
         }
         if case in budget_requests:
             worker_scenario._budget = BudgetLimits(
-                max_model_calls={"route_calls": 1, "embed_calls": 2, "rank_retry_calls": 3}.get(
-                    case, 12
-                ),
+                max_model_calls={
+                    "route_calls": 1,
+                    "route_retry_calls": 1,
+                    "embed_calls": 2,
+                    "rank_retry_calls": 3,
+                }.get(case, 12),
                 max_total_tokens=10,
             )
         if case == "standard":
@@ -324,7 +387,7 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                 "scene_id": "knowledge_qa",
                 "input": {
                     "question": QUESTION,
-                    "category": "missing" if case == "insufficient" else "travel",
+                    "category": {"insufficient": "missing", "rank_refresh": ""}.get(case, "travel"),
                 },
             },
         )
@@ -373,10 +436,13 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                 """,
                 (run_id,),
             ).fetchall()
-            assert len(attempts) == len(provider.requests)
+            assert len(sdk_calls) == int(case in sdk_cases)
+            assert len(attempts) == len(provider.requests) + len(sdk_calls)
             assert all(
                 tenant == TENANT and payload["run_id"] == request.run_id == run_id
-                for (tenant, _, payload), request in zip(attempts, provider.requests, strict=True)
+                for (tenant, _, payload), request in zip(
+                    attempts[: len(provider.requests)], provider.requests, strict=True
+                )
             )
             by_call = {}
             for _, result, payload in attempts:
@@ -385,7 +451,9 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
             unsuccessful = [entries for entries in by_call.values() if entries != [(1, "success")]]
             assert unsuccessful == {
                 "standard": [[(1, "error"), (2, "error")]],
+                "route_retry_calls": [[(1, "error")]],
                 "rank_retry_calls": [[(1, "error")]],
+                "rank_invalid_tokens": [[(1, "error")]],
             }.get(case, [])
             if case in budget_requests:
                 assert (status, terminal, saved) == ("failed", "run.failed", None)
@@ -393,6 +461,20 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                 assert [type(request) for request in provider.requests] == budget_requests[case]
                 if case.endswith("_tokens"):
                     assert attempts[-1][2]["usage"]["total_tokens"] == 1000
+                if case in sdk_cases:
+                    tenant, outcome, payload = attempts[-1]
+                    assert (tenant, payload["run_id"], payload["attempt"]) == (TENANT, run_id, 1)
+                    assert outcome == ("success" if case == "rank_meta_tokens" else "error")
+                    assert payload["usage"] == (
+                        {
+                            "prompt_tokens": 991,
+                            "completion_tokens": 9,
+                            "total_tokens": 1000,
+                            "search_units": 2,
+                        }
+                        if case == "rank_meta_tokens"
+                        else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 1000}
+                    )
                 return
 
             if case in {"disabled", "scope", "kb", "policy"}:
@@ -426,16 +508,23 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
             if case == "outside":
                 assert public["answer"] == OUT_OF_SCOPE_REPLY
                 assert public["citations"] == [] and reads == []
-            elif case == "insufficient":
+            elif case in {"insufficient", "rank_pending", "rank_category"}:
                 assert public["answer"] == NO_EVIDENCE_REPLY
                 assert public["citations"] == [] and reads
+                evidence = conn.execute(
+                    "SELECT payload_jsonb->'document_ids', payload_jsonb->'chunk_ids' "
+                    "FROM control.audit_logs "
+                    "WHERE action='kb:read' AND payload_jsonb->>'run_id'=%s",
+                    (run_id,),
+                ).fetchall()
+                assert evidence and all(row == ([], []) for row in evidence)
             else:
                 assert public["answer"] == ANSWER
                 assert public["citations"] == [
                     {
                         "index": 1,
-                        "title": TITLE,
-                        "category": "travel",
+                        "title": "最新制度" if case == "rank_refresh" else TITLE,
+                        "category": "updated" if case == "rank_refresh" else "travel",
                         "article_no": "1",
                         "page": 2,
                         "text": PASSAGE,
@@ -543,6 +632,83 @@ async def test_real_filtered_search_document_reads_versions_and_tenant_isolation
         assert {tenant for tenant, _ in audit} == {TENANT}
         assert all(foreign_id not in json.dumps(payload) for _, payload in audit)
         assert all(payload["index_version"] == "v1" for _, payload in audit)
+
+
+@pytest.mark.parametrize("release_lock", [True, False])
+async def test_real_worker_model_ledger_survives_wall_deadline(
+    configured, offline_models, release_lock
+):
+    url = configured.database_url
+    provider = offline_models(OfflineProvider("outside"))
+    clock = asyncio.get_running_loop().time
+    async with _browsers(configured) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        scenario = worker.run_service.scenario_registry["knowledge_qa"]["1"]
+        scenario._budget = BudgetLimits(max_wall_seconds=1.5)
+        created = await employee.post(
+            "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with (
+            worker.worker_runtime.open(),
+            await psycopg.AsyncConnection.connect(url) as locker,
+            await psycopg.AsyncConnection.connect(url, autocommit=True) as monitor,
+            asyncio.timeout(8),
+        ):
+            await locker.execute("LOCK TABLE control.audit_logs IN ACCESS EXCLUSIVE MODE")
+            started = clock()
+            task = asyncio.create_task(
+                worker.worker_runtime.app.run_worker_async(
+                    wait=False, install_signal_handlers=False, listen_notify=False
+                )
+            )
+            activity = """
+                SELECT wait_event_type FROM pg_stat_activity
+                WHERE datname=current_database() AND pid<>pg_backend_pid()
+                    AND state='active' AND query LIKE '%INSERT INTO control.audit_logs%'
+            """
+            try:
+                async with asyncio.timeout(2):
+                    while ("Lock",) not in await (await monitor.execute(activity)).fetchall():
+                        await asyncio.sleep(0.01)
+                locked = clock()
+                assert [type(request) for request in provider.requests] == [ChatRequest]
+                if release_lock:
+                    # The insert stays blocked after the scenario deadline has elapsed.
+                    await asyncio.sleep(1.6)
+                    await locker.rollback()
+                await task
+                assert 1.5 <= clock() - started < 5
+                if not release_lock:
+                    assert 2.5 <= clock() - locked < 4.5
+            finally:
+                await locker.rollback()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            assert await (await monitor.execute(activity)).fetchall() == []
+            terminal = await monitor.execute(
+                "SELECT event_type, payload_jsonb FROM runtime.run_events "
+                "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            )
+            assert await terminal.fetchone() == ("run.failed", {"error_code": "budget_exceeded"})
+            attempts = await monitor.execute(
+                "SELECT result, payload_jsonb FROM control.audit_logs "
+                "WHERE action='model:attempt' AND target=%s",
+                (run_id,),
+            )
+            rows = await attempts.fetchall()
+            if release_lock:
+                ((outcome, payload),) = rows
+                assert (outcome, payload["run_id"], payload["attempt"]) == ("success", run_id, 1)
+                assert payload["call_id"] and payload["provider"] and payload["model"]
+                assert payload["usage"]["total_tokens"] == 4
+            else:
+                assert rows == []
 
 
 def _legacy_reader(settings):

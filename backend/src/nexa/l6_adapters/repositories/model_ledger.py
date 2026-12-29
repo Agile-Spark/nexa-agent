@@ -27,7 +27,9 @@ class PostgresModelRunLedger:
             return
         try:
             async with await AsyncConnection.connect(
-                self._database_url, connect_timeout=3, options="-c statement_timeout=3000"
+                self._database_url,
+                connect_timeout=3,
+                options="-c statement_timeout=3000 -c lock_timeout=3000",
             ) as conn:
                 cursor = await conn.execute(
                     """
