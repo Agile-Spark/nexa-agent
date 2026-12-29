@@ -7,7 +7,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 
-from nexa.contracts.errors import ApprovalMismatch, DomainError
+from nexa.contracts.errors import ApprovalMismatch, CheckpointEncodingError, DomainError
 from nexa.contracts.run import (
     CandidateEvent,
     ResumeSignal,
@@ -39,7 +39,8 @@ class LangGraphScenarioBridge:
     ) -> ScenarioOutcome:
         thread_id = f"{ctx.security.tenant_id}:{ctx.run_id}"
         session = self.checkpoints.open_session(thread_id, checkpoint_id)
-        execution = graph.copy({"checkpointer": cast(BaseCheckpointSaver, session.saver)})
+        saver = cast(BaseCheckpointSaver, session.saver)
+        execution = graph.copy({"checkpointer": saver})
         config: RunnableConfig = {
             "configurable": {
                 "thread_id": thread_id,
@@ -57,7 +58,12 @@ class LangGraphScenarioBridge:
                 if interrupt_id is None or pending_ids != (interrupt_id,):
                     raise ApprovalMismatch("approval signal does not match the pending interrupt")
                 payload = self.hitl.resume_payload(signal, pending_ids)
-                graph_input = Command(resume={interrupt_id: payload})
+                resume = {interrupt_id: payload}
+                try:
+                    saver.serde.dumps_typed(resume)
+                except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+                    raise ApprovalMismatch("approval resume cannot be serialized") from exc
+                graph_input = Command(resume=resume)
             else:
                 graph_input = initial_input() if checkpoint_id is None else None
             value = None
@@ -97,13 +103,12 @@ class LangGraphScenarioBridge:
             )
         except (DomainError, GraphRecursionError) as exc:
             code = exc.code if isinstance(exc, DomainError) else "graph_recursion_limit"
-            # An invalid interrupt can contain values the checkpoint serializer
-            # cannot write. Commit the terminal event without its staged writes.
+            # Discard writes that cannot be committed with the terminal event.
             return ScenarioOutcome(
                 "failed",
                 checkpoint_batch=(
                     None
-                    if isinstance(exc, ApprovalMismatch)
+                    if isinstance(exc, (ApprovalMismatch, CheckpointEncodingError))
                     else session.take_batch(thread_id=thread_id)
                 ),
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),

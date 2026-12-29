@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
@@ -9,6 +10,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     INTERRUPT,
+    RESUME,
     WRITES_IDX_MAP,
     BaseCheckpointSaver,
     ChannelVersions,
@@ -29,9 +31,11 @@ from psycopg_pool import AsyncConnectionPool
 
 from nexa.contracts.errors import (
     ApprovalMismatch,
+    CheckpointEncodingError,
     ExactCheckpointNotFoundError,
     ExactCheckpointRequiredError,
 )
+from nexa.contracts.run import validate_json_input
 
 _SUBGRAPH_HEADS = "nexa_subgraph_heads"
 
@@ -200,11 +204,24 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         if self._session_thread is not None and not scope[1]:
             await self._load_subgraph_heads()
         persisted_metadata = get_serializable_checkpoint_metadata(config, metadata)
-        self._operations.setdefault(scope, []).append(
-            _CheckpointWrite(
+        try:
+            staged = _CheckpointWrite(
                 address, deepcopy(checkpoint), deepcopy(persisted_metadata), deepcopy(new_versions)
             )
-        )
+            # PostgresSaver stores primitive channel values inline and versions
+            # changed nonprimitive values as blobs.
+            inline = {}
+            for channel, value in staged.checkpoint["channel_values"].items():
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    inline[channel] = value
+                elif channel in staged.new_versions:
+                    self.serde.dumps_typed(value)
+            for document in ({**staged.checkpoint, "channel_values": inline}, staged.metadata):
+                validate_json_input(document)
+                json.dumps(document, allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise CheckpointEncodingError("checkpoint cannot be staged for storage") from exc
+        self._operations.setdefault(scope, []).append(staged)
         return {"configurable": {**address["configurable"], "checkpoint_id": checkpoint["id"]}}
 
     async def aput_writes(
@@ -214,17 +231,20 @@ class DeferredPostgresSaver(BaseCheckpointSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        try:
-            staged = tuple(deepcopy(writes))
-            for channel, value in staged:
-                if channel == INTERRUPT:
-                    self.serde.dumps_typed(value)
-        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-            if not any(channel == INTERRUPT for channel, _ in writes):
-                raise
-            raise ApprovalMismatch("interrupt cannot be staged for checkpoint storage") from exc
+        staged = []
+        for channel, value in writes:
+            try:
+                copied = deepcopy(value)
+                self.serde.dumps_typed(copied)
+            except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+                if channel in (INTERRUPT, RESUME):
+                    raise ApprovalMismatch(
+                        "approval cannot be staged for checkpoint storage"
+                    ) from exc
+                raise CheckpointEncodingError("pending write cannot be staged for storage") from exc
+            staged.append((channel, copied))
         self._operations.setdefault(_scope(config), []).append(
-            _Writes(_checkpoint_address(config), staged, task_id, task_path)
+            _Writes(_checkpoint_address(config), tuple(staged), task_id, task_path)
         )
 
     def take_batch(

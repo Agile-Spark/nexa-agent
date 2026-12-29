@@ -8,7 +8,7 @@ from typing import Protocol
 from ..model import ChatRequest, ChatResponse, ChatStreamEvent, LedgerOutcome, Usage
 
 _attempt_observer: ContextVar[
-    tuple[ChatRequest, Callable[[Usage], None], Callable[[], object] | None] | None
+    tuple[ChatRequest, Callable[[Usage], None], Callable[[], int] | None] | None
 ] = ContextVar("chat_attempt_observer", default=None)
 
 
@@ -17,9 +17,9 @@ def observe_chat_attempts(
     request: ChatRequest,
     observer: Callable[[Usage], None],
     *,
-    before_attempt: Callable[[], object] | None = None,
+    before_attempt: Callable[[], int] | None = None,
 ) -> Iterator[None]:
-    """Register per-attempt callbacks for one completion."""
+    """Observe usage and optionally provide a token cap before each completion attempt."""
     token = _attempt_observer.set((request, observer, before_attempt))
     try:
         yield
@@ -29,7 +29,7 @@ def observe_chat_attempts(
 
 def chat_attempt_callbacks(
     request: ChatRequest,
-) -> tuple[Callable[[Usage], None] | None, Callable[[], object] | None]:
+) -> tuple[Callable[[Usage], None] | None, Callable[[], int] | None]:
     registered = _attempt_observer.get()
     if registered is not None and registered[0] is request:
         return registered[1], registered[2]

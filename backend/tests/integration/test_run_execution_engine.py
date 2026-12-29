@@ -1524,3 +1524,102 @@ async def test_bridge_approval_validates_storage_and_preserves_expiry(migrated_t
             assert approvals == [(expires_at,)]
             assert events[-1].event_type == "approval.requested"
             assert events[-1].payload["reason"] == "review"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])
+@pytest.mark.parametrize(
+    "case", ["valid", "large_resume_integer", "unencodable_write", "invalid_jsonb"]
+)
+async def test_bridge_resume_commits_terminal_event(migrated_temp_db, nested, case):
+    class State(TypedDict):
+        text: str
+        observed: NotRequired[int]
+        extra: NotRequired[object]
+
+    consumed = []
+
+    def review(_state: State):
+        reply = interrupt(_draft())
+        consumed.append(reply)
+        if case == "unencodable_write":
+            return {"extra": object()}
+        if case == "invalid_jsonb":
+            return {"extra": "invalid\x00text"}
+        return {"observed": reply["amount"]}
+
+    builder = StateGraph(State)
+    builder.add_node("review", review)
+    builder.add_edge(START, "review")
+    builder.add_edge("review", END)
+    if nested:
+        parent = StateGraph(State)
+        parent.add_node("child", builder.compile(checkpointer=True))
+        parent.add_edge(START, "child")
+        parent.add_edge("child", END)
+        graph = parent.compile()
+    else:
+        graph = builder.compile()
+
+    class Scene:
+        scene_id = "bridge_approval"
+        scene_version = "1"
+        manifest = ScenarioManifest("bridge/1", "policy/1", "model/1")
+
+        async def advance(self, context, checkpoint_id, signal):
+            return await self.bridge.advance(
+                graph,
+                context,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: dict(context.snapshot.input_payload),
+                result_payload=lambda state: {"observed": state.get("observed")},
+            )
+
+    url = migrated_temp_db
+    ctx = _seed(url)
+    scene = Scene()
+    worker = _worker(url, scene)
+    async with worker.worker_runtime.open():
+        repo = worker.run_store
+        scene.bridge = LangGraphScenarioBridge(repo.saver)
+        run_id = (await _create(worker, ctx, scene.scene_id)).run.run_id
+        await _drain(worker.worker_runtime)
+        waiting = await repo.get_run(TN, run_id)
+        assert waiting.status is RunStatus.WAITING_APPROVAL
+        events = await repo.list_events_after(TN, run_id, 0)
+        approval = events[-1].payload
+        before = _runtime_counts(url)[:4]
+        amount = 1 << 80 if case == "large_resume_integer" else 50
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=approval["approval_id"],
+            decision="approved",
+            expected_state_version=waiting.state_version,
+            interrupt_id=approval["interrupt_id"],
+            payload={"amount": amount},
+        )
+        await _drain(worker.worker_runtime)
+
+        saved = await repo.get_run(TN, run_id)
+        events = await repo.list_events_after(TN, run_id, 0)
+        terminal = "run.succeeded" if case == "valid" else "run.failed"
+        assert [event.event_type for event in events] == [
+            "run.queued",
+            "approval.requested",
+            "approval.decided",
+            terminal,
+        ]
+        if case == "valid":
+            assert saved.status is RunStatus.SUCCEEDED
+            assert saved.result_payload == {"observed": 50}
+            assert saved.checkpoint_id != waiting.checkpoint_id
+        else:
+            assert saved.status is RunStatus.FAILED
+            error = "approval_mismatch" if case == "large_resume_integer" else "checkpoint_encoding"
+            assert events[-1].payload == {"error_code": error}
+            assert saved.checkpoint_id == waiting.checkpoint_id
+            assert _runtime_counts(url)[:4] == before
+        assert [reply["amount"] for reply in consumed] == (
+            [] if case == "large_resume_integer" else [50]
+        )
