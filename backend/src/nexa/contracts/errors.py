@@ -55,6 +55,14 @@ class ResourceNotFoundError(DomainError):
     code = "resource_not_found"
 
 
+class ToolNotFoundError(ResourceNotFoundError):
+    code = "tool_not_found"
+
+
+class ToolExecutionForbiddenError(AuthorizationError):
+    code = "tool_execution_forbidden"
+
+
 class ControlStoreUnavailableError(DomainError):
     code = "control_store_unavailable"
 
@@ -73,6 +81,10 @@ class ExactCheckpointNotFoundError(ExactCheckpointRequiredError):
 
 class IdempotencyConflictError(DomainError):
     code = "idempotency_conflict"
+
+
+class ChatSessionBusyError(IdempotencyConflictError):
+    code = "chat_session_busy"
 
 
 class InvalidCursorError(DomainError):

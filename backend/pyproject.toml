@@ -26,6 +26,7 @@ dependencies = [
     "procrastinate>=3.8.0",
     "ragas>=0.4.4",
     "argon2-cffi>=25.1.0",
+    "jsonschema>=4.26",
 ]
 
 [project.optional-dependencies]

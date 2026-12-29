@@ -99,7 +99,12 @@ class PolicyEngine:
             return False
 
         scopes = effective_scopes(ctx.roles, ctx.scopes, role_scopes)
-        allowed = rules.get("default_effect") == "allow"
+        required = attrs.get("required_scopes", ()) if action.startswith("tool:execute:") else ()
+        if not _strings(required):
+            return False
+        allowed = rules.get("default_effect") == "allow" and all(
+            any(_matches(grant, scope) for grant in scopes) for scope in required
+        )
         for rule in entries:
             if (
                 ("*" in rule["roles"] or not ctx.roles.isdisjoint(rule["roles"]))

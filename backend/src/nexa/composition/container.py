@@ -15,6 +15,8 @@ from ..contracts.ports.model_gateway import ModelGatewayPort
 from ..contracts.ports.queue import JobQueuePort
 from ..contracts.ports.runstore import EventStreamPort, RunStorePort
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
+from ..l4_capabilities.tools import ToolExecutor, ToolRegistry
+from ..l6_adapters.repositories.chat_compat import PostgresChatCompatibility
 from ..x1_governance.api import X1GovernanceFacade
 from .settings import NexaSettings, RuntimeRole
 from .worker_runtime import WorkerRuntime
@@ -75,6 +77,9 @@ class AppContainer:
     lease_sweeper: LeaseSweeper | None = None
     worker_runtime: WorkerRuntime | None = None
     run_pool: AsyncConnectionPool | None = None
+    chat_compat: PostgresChatCompatibility | None = None
+    tool_registry: ToolRegistry | None = None
+    tool_executor: ToolExecutor | None = None
 
     def for_scenario(self) -> ScenarioDependencies:
         return ScenarioDependencies(

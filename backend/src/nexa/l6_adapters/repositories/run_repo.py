@@ -47,6 +47,8 @@ from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
 from nexa.l6_adapters.db.transition_transaction import transition_transaction
 from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
 
+from .chat_compat import PostgresChatCompatibility
+
 
 class PostgresRunRepository:
     def __init__(
@@ -56,6 +58,8 @@ class PostgresRunRepository:
         saver: DeferredPostgresSaver | None = None,
         job_queue: ProcrastinateJobQueue | None = None,
         pool: AsyncConnectionPool | None = None,
+        chat_schema: str | None = None,
+        chat_tenant_id: str = "default",
         before_commit_hook: Callable[[AsyncConnection[DictRow], str], Awaitable[None]]
         | None = None,
     ):
@@ -64,6 +68,11 @@ class PostgresRunRepository:
         self.saver = saver
         self.job_queue = job_queue
         self.before_commit_hook = before_commit_hook
+        self.chat_compat = (
+            PostgresChatCompatibility(self._conn, chat_schema, chat_tenant_id)
+            if chat_schema
+            else None
+        )
 
     @asynccontextmanager
     async def _conn(self) -> AsyncIterator[AsyncConnection[DictRow]]:
@@ -209,6 +218,7 @@ class PostgresRunRepository:
         create_session: bool,
         idempotency_key: str | None,
         next_job: EnqueueSpec,
+        chat_compat: bool = False,
     ) -> CreateRunResult:
         tenant_id, run_id, principal_id = snapshot.tenant_id, snapshot.run_id, session.principal_id
         manifest = snapshot.manifest().document(snapshot.scene_id, snapshot.scene_version)
@@ -239,6 +249,11 @@ class PostgresRunRepository:
                 if replay is None:
                     raise ControlStoreUnavailableError("conflicting run missing")
                 return replay
+            chat = self.chat_compat
+            if not create_session and chat and tenant_id == chat.tenant_id:
+                await chat.prepare_create(conn, session, compat=chat_compat)
+            elif chat_compat and not create_session:
+                raise ResourceNotFoundError("会话不存在。")
             if create_session:
                 await conn.execute(
                     "INSERT INTO runtime.chat_sessions (tenant_id,session_id,principal_id) VALUES (%s,%s,%s)",

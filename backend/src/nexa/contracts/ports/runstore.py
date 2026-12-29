@@ -37,6 +37,7 @@ class RunStorePort(RunReaderPort, Protocol):
         create_session: bool,
         idempotency_key: str | None,
         next_job: EnqueueSpec,
+        chat_compat: bool = False,
     ) -> CreateRunResult: ...
     async def get_snapshot(self, tenant_id: str, run_id: str) -> RunSnapshot | None: ...
     async def acquire_lease(

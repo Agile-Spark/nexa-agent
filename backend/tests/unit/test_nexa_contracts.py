@@ -600,6 +600,7 @@ def test_protocol_ports_and_scenario_signatures():
                     "create_session",
                     "idempotency_key",
                     "next_job",
+                    "chat_compat",
                 ],
                 "get_snapshot": ["self", "tenant_id", "run_id"],
                 "acquire_lease": [
@@ -850,6 +851,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "create_session": bool,
                 "idempotency_key": str | None,
                 "next_job": EnqueueSpec,
+                "chat_compat": bool,
                 "return": CreateRunResult,
             },
             "acquire_lease": {
@@ -1093,6 +1095,7 @@ def test_protocol_ports_and_scenario_signatures():
             "create_session",
             "idempotency_key",
             "next_job",
+            "chat_compat",
         },
         ("RunStorePort", "list_unconsumed_signals"): {"limit"},
         ("EventStreamPort", "list_events_after"): {"visibility", "limit", "through_seq"},
@@ -1132,6 +1135,7 @@ def test_protocol_ports_and_scenario_signatures():
             "category": "",
             "run_id": None,
         },
+        ("RunStorePort", "create_run_with_snapshot"): {"chat_compat": False},
         ("RunStorePort", "acquire_lease"): {"expected_state_version": None},
         ("RunStorePort", "list_unconsumed_signals"): {"limit": 100},
         ("EventStreamPort", "list_events_after"): {

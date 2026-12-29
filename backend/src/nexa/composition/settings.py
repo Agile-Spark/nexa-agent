@@ -26,6 +26,8 @@ class NexaSettings:
     sse_heartbeat_interval_seconds: float = 15.0
     sse_poll_interval_seconds: float = 1.0
 
+    chat_compat_timeout_seconds: float = 60.0
+
     default_tenant_id: str = "default"
 
     embedding_provider: str = "local"
@@ -51,6 +53,7 @@ class NexaSettings:
             self.event_relay_interval_seconds,
             self.sse_heartbeat_interval_seconds,
             self.sse_poll_interval_seconds,
+            self.chat_compat_timeout_seconds,
         )
         if (
             any(not math.isfinite(value) or value <= 0 for value in intervals)
@@ -108,6 +111,7 @@ class NexaSettings:
                 os.getenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "15")
             ),
             sse_poll_interval_seconds=float(os.getenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "1")),
+            chat_compat_timeout_seconds=float(os.getenv("NEXA_CHAT_COMPAT_TIMEOUT_SECONDS", "60")),
             enable_production_write_connectors=os.getenv(
                 "NEXA_ENABLE_PRODUCTION_WRITES", "false"
             ).lower()

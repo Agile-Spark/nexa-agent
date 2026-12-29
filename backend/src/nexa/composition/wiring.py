@@ -16,6 +16,7 @@ from ..l5_model_gateway import ModelGateway, ModelHook, ModelRouter
 from ..l3_scenarios.catalog.general_chat import GeneralChatScenario
 from ..l3_scenarios.catalog.knowledge_qa import KnowledgeQAScenario
 from ..l4_capabilities.knowledge.service import KnowledgeService
+from ..l4_capabilities.tools import ToolExecutor, ToolRegistry, register_knowledge_tools
 from ..x1_governance.audit.service import AuditService
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
@@ -117,6 +118,7 @@ def build_container(
     *,
     clock: Clock | None = None,
     legacy_schema: str | None = None,
+    chat_schema: str | None = None,
     scenario_registry: Mapping[str, Mapping[str, Scenario]] | None = None,
 ) -> AppContainer:
     settings = settings or NexaSettings.from_env()
@@ -157,7 +159,12 @@ def build_container(
         )
         saver = DeferredPostgresSaver(pool)
         run_store = PostgresRunRepository(
-            settings.database_url, saver=saver, job_queue=job_queue, pool=pool
+            settings.database_url,
+            saver=saver,
+            job_queue=job_queue,
+            pool=pool,
+            chat_schema=chat_schema,
+            chat_tenant_id=settings.default_tenant_id,
         )
         session_service = SessionService(run_store)
         event_relay = EventRelay(run_store, max_attempts=settings.event_relay_max_attempts)
@@ -209,6 +216,11 @@ def build_container(
             worker_runtime = WorkerRuntime(
                 job_queue, pool, run_service, lease_sweeper, event_relay, settings
             )
+    tool_registry = ToolRegistry()
+    register_knowledge_tools(tool_registry, knowledge)
+    tool_executor = (
+        ToolExecutor(tool_registry, policy, AuditService(store)) if policy and store else None
+    )
     return AppContainer(
         role,
         settings,
@@ -229,11 +241,16 @@ def build_container(
         lease_sweeper=lease_sweeper,
         worker_runtime=worker_runtime,
         run_pool=pool,
+        chat_compat=run_store.chat_compat if run_store else None,
+        tool_registry=tool_registry,
+        tool_executor=tool_executor,
     )
 
 
-def wire_api(settings=None, *, clock=None, legacy_schema=None):
-    return build_container("api", settings, clock=clock, legacy_schema=legacy_schema)
+def wire_api(settings=None, *, clock=None, legacy_schema=None, chat_schema=None):
+    return build_container(
+        "api", settings, clock=clock, legacy_schema=legacy_schema, chat_schema=chat_schema
+    )
 
 
 def wire_worker(settings=None, *, scenario_registry=None):
