@@ -70,6 +70,10 @@ class Checkpoints:
         return self.saver.get_tuple({"configurable": {"thread_id": thread_id}})
 
 
+def _unchanged_evidence(ctx, kb_ids, hits, **kwargs):
+    return hits
+
+
 def _context(**input_payload):
     now = datetime.now(UTC)
     security = SecurityContext(
@@ -109,6 +113,7 @@ async def test_high_risk_grounding_and_judge_use_the_correct_citation(
 ):
     model, knowledge = AsyncMock(), AsyncMock()
     knowledge.search.return_value = [HIT]
+    knowledge.recheck_evidence.side_effect = _unchanged_evidence
 
     async def reply(request):
         system = request.messages[0]["content"]
@@ -158,6 +163,7 @@ async def test_budget_prevents_model_and_index_calls():
 
 async def test_adaptive_document_enumeration_can_cite_document_metadata():
     model, knowledge = AsyncMock(), AsyncMock()
+    knowledge.recheck_evidence.side_effect = _unchanged_evidence
     knowledge.list_documents.return_value = [
         {"doc_id": "doc", "title": "差旅报销制度", "category": "travel"}
     ]

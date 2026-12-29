@@ -30,6 +30,19 @@ class KnowledgeIndexPort(Protocol):
         model_budget: KnowledgeModelBudget | None = None,
     ) -> Sequence[Mapping[str, Any]]: ...
 
+    async def recheck_evidence(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        hits: Sequence[Mapping[str, Any]],
+        *,
+        index_versions: Mapping[str, str] | None = None,
+        run_id: str | None = None,
+        cited_chunk_ids: Sequence[str] = (),
+    ) -> Sequence[Mapping[str, Any]]:
+        """Refresh hits under their evidence_scope and audit unchanged cited evidence."""
+        ...
+
     async def list_documents(
         self,
         ctx: SecurityContext,

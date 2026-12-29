@@ -348,6 +348,46 @@ async def test_rerank_retains_sdk_usage(config_path, monkeypatch, invalid, field
         assert (await provider.arerank(request)).usage == expected
 
 
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    ("tokens", "billed", "usage", "expected"),
+    [
+        (
+            {"input_tokens": 991, "output_tokens": 9},
+            {"search_units": -1},
+            None,
+            Usage(991, 9, 1000),
+        ),
+        (
+            {"input_tokens": -1, "output_tokens": 9},
+            {"input_tokens": 991, "search_units": 2},
+            {"total_tokens": -1},
+            RerankUsage(991, 9, 1000, search_units=2),
+        ),
+        (
+            {"input_tokens": 991, "output_tokens": -1},
+            {"search_units": 2},
+            {"total_tokens": 1000},
+            RerankUsage(991, 0, 1000, search_units=2),
+        ),
+    ],
+)
+async def test_rerank_observes_valid_counts_with_invalid_usage(
+    config_path, monkeypatch, index, tokens, billed, usage, expected
+):
+    raw = SDKRerankResponse(
+        results=[{"index": index, "relevance_score": 0.7}],
+        meta={"tokens": tokens, "billed_units": billed},
+        usage=usage,
+    )
+    monkeypatch.setattr(litellm, "arerank", AsyncMock(return_value=raw))
+    provider = LiteLLMModelProvider(load_model_config(config_path))
+
+    with pytest.raises(ModelResponseError) as error:
+        await provider.arerank(RerankRequest("rank", "q", ("x",)))
+    assert error.value.observed_usage == expected
+
+
 async def test_stream_closes_on_malformed_chunk_cancellation_and_provider_error(
     config_path, monkeypatch
 ):

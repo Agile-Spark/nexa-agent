@@ -279,6 +279,7 @@ def configured(kb_settings, monkeypatch):
         "rank_retry_calls",
         "rank_meta_tokens",
         "rank_invalid_tokens",
+        "rank_invalid_billing_tokens",
         "rank_pending",
         "rank_category",
         "rank_refresh",
@@ -289,7 +290,7 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
     mode = case if case in {"standard", "adaptive", "agentic", "outside"} else "standard"
     if case == "policy":
         mode = "adaptive"
-    sdk_cases = ("rank_meta_tokens", "rank_invalid_tokens")
+    sdk_cases = ("rank_meta_tokens", "rank_invalid_tokens", "rank_invalid_billing_tokens")
     sdk_calls = []
 
     async def sdk_rerank(**kwargs):
@@ -301,6 +302,14 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                 meta={
                     "tokens": {"input_tokens": 991, "output_tokens": 9},
                     "billed_units": {"search_units": 2},
+                },
+            )
+        if case == "rank_invalid_billing_tokens":
+            return SDKRerankResponse(
+                results=[{"index": 1, "relevance_score": 1.0}],
+                meta={
+                    "tokens": {"input_tokens": 991, "output_tokens": 9},
+                    "billed_units": {"search_units": -1},
                 },
             )
         return SDKRerankResponse(
@@ -366,6 +375,7 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
             "rank_retry_calls": [ChatRequest, EmbedRequest, RerankRequest],
             "rank_meta_tokens": [ChatRequest, EmbedRequest],
             "rank_invalid_tokens": [ChatRequest, EmbedRequest],
+            "rank_invalid_billing_tokens": [ChatRequest, EmbedRequest],
         }
         if case in budget_requests:
             worker_scenario._budget = BudgetLimits(
@@ -375,7 +385,7 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                     "embed_calls": 2,
                     "rank_retry_calls": 3,
                 }.get(case, 12),
-                max_total_tokens=10,
+                max_total_tokens=50 if case == "rank_invalid_billing_tokens" else 10,
             )
         if case == "standard":
             worker_scenario._graph = build_rag_graph(route_node="route_question_v2")
@@ -454,6 +464,7 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                 "route_retry_calls": [[(1, "error")]],
                 "rank_retry_calls": [[(1, "error")]],
                 "rank_invalid_tokens": [[(1, "error")]],
+                "rank_invalid_billing_tokens": [[(1, "error")]],
             }.get(case, [])
             if case in budget_requests:
                 assert (status, terminal, saved) == ("failed", "run.failed", None)
@@ -473,7 +484,11 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline
                             "search_units": 2,
                         }
                         if case == "rank_meta_tokens"
-                        else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 1000}
+                        else {
+                            "prompt_tokens": 991 if case == "rank_invalid_billing_tokens" else 0,
+                            "completion_tokens": 9 if case == "rank_invalid_billing_tokens" else 0,
+                            "total_tokens": 1000,
+                        }
                     )
                 return
 
@@ -634,18 +649,26 @@ async def test_real_filtered_search_document_reads_versions_and_tenant_isolation
         assert all(payload["index_version"] == "v1" for _, payload in audit)
 
 
-@pytest.mark.parametrize("release_lock", [True, False])
+@pytest.mark.parametrize(
+    ("release_lock", "lock_lease"), [(True, False), (False, False), (True, True)]
+)
 async def test_real_worker_model_ledger_survives_wall_deadline(
-    configured, offline_models, release_lock
+    configured, offline_models, release_lock, lock_lease
 ):
     url = configured.database_url
     provider = offline_models(OfflineProvider("outside"))
     clock = asyncio.get_running_loop().time
     async with _browsers(configured) as (_, employee, _):
         _grant(url)
-        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        worker = wiring.wire_worker(
+            replace(
+                NexaSettings.from_env(),
+                database_url=url,
+                run_lease_ttl_seconds=1.4 if lock_lease else 30,
+            )
+        )
         scenario = worker.run_service.scenario_registry["knowledge_qa"]["1"]
-        scenario._budget = BudgetLimits(max_wall_seconds=1.5)
+        scenario._budget = BudgetLimits(max_wall_seconds=0.8 if lock_lease else 1.5)
         created = await employee.post(
             "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
         )
@@ -675,7 +698,22 @@ async def test_real_worker_model_ledger_survives_wall_deadline(
                         await asyncio.sleep(0.01)
                 locked = clock()
                 assert [type(request) for request in provider.requests] == [ChatRequest]
-                if release_lock:
+                if lock_lease:
+                    await locker.execute(
+                        "SELECT run_id FROM runtime.runs WHERE run_id=%s FOR UPDATE", (run_id,)
+                    )
+                    renewal = activity.replace(
+                        "INSERT INTO control.audit_logs", "SET lease_until=clock_timestamp"
+                    )
+                    async with asyncio.timeout(1):
+                        while ("Lock",) not in await (await monitor.execute(renewal)).fetchall():
+                            await asyncio.sleep(0.01)
+                    await asyncio.sleep(max(0, locked + 1.6 - clock()))
+                    assert ("Lock",) not in await (await monitor.execute(renewal)).fetchall()
+                    assert not task.done()
+                    assert ("Lock",) in await (await monitor.execute(activity)).fetchall()
+                    await locker.rollback()
+                elif release_lock:
                     # The insert stays blocked after the scenario deadline has elapsed.
                     await asyncio.sleep(1.6)
                     await locker.rollback()
@@ -695,7 +733,19 @@ async def test_real_worker_model_ledger_survives_wall_deadline(
                 "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
                 (run_id,),
             )
-            assert await terminal.fetchone() == ("run.failed", {"error_code": "budget_exceeded"})
+            if lock_lease:
+                cursor = await monitor.execute(
+                    "SELECT status, result_payload, checkpoint_id FROM runtime.runs "
+                    "WHERE run_id=%s",
+                    (run_id,),
+                )
+                assert await cursor.fetchone() == ("running", None, None)
+                assert (await terminal.fetchone())[0] == "run.queued"
+            else:
+                assert await terminal.fetchone() == (
+                    "run.failed",
+                    {"error_code": "budget_exceeded"},
+                )
             attempts = await monitor.execute(
                 "SELECT result, payload_jsonb FROM control.audit_logs "
                 "WHERE action='model:attempt' AND target=%s",
@@ -830,3 +880,159 @@ async def test_real_locked_knowledge_read_releases_thread_and_connection(
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("mode", "change"),
+    [
+        ("adaptive", "pending"),
+        ("adaptive", "category"),
+        ("adaptive", "refresh"),
+        ("agentic", "pending"),
+        ("agentic", "after_generation"),
+    ],
+)
+async def test_real_worker_rechecks_combined_evidence(configured, offline_models, mode, change):
+    url = configured.database_url
+    other = "other-doc"
+    other_title = "差旅报销凭证细则"
+    other_passage = "差旅报销必须提供有效发票。"
+    first_passage = "差旅报销应提供出差审批单。"
+    await asyncio.to_thread(
+        _seed_docs,
+        configured,
+        [
+            (DOC, TITLE, "travel", first_passage, 1),
+            (other, other_title, "travel", other_passage, 1),
+        ],
+    )
+    actions = [
+        {"type": "search_in_docs", "query": QUESTION, "category": "travel", "doc_ids": [doc]}
+        for doc in (DOC, other)
+    ]
+
+    async def change_first():
+        status, category = {
+            "pending": ("pending", "travel"),
+            "category": ("ok", "other"),
+            "refresh": ("ok", "travel"),
+            "after_generation": ("pending", "travel"),
+        }[change]
+        async with await psycopg.AsyncConnection.connect(url) as conn:
+            await conn.execute(
+                sql.SQL(
+                    "UPDATE {}.documents SET status=%s, category=%s, title=%s WHERE doc_id=%s"
+                ).format(sql.Identifier(configured.schema)),
+                (status, category, "最新差旅报销制度", DOC),
+            )
+
+    class Provider(OfflineProvider):
+        async def acomplete(self, request, *, deployment):
+            prompt = request.messages[0]["content"]
+            if "查询规划器" in prompt:
+                content = {
+                    "mode": mode,
+                    "rewritten_query": QUESTION,
+                    "signals": {"needs_iteration": mode == "agentic"},
+                    "actions": actions,
+                }
+                return ChatResponse(content=json.dumps(content))
+            if "收集证据" in prompt:
+                self.agent_calls += 1
+                if self.agent_calls > len(actions):
+                    content = {"action": "finish"}
+                else:
+                    action = actions[self.agent_calls - 1]
+                    content = {**action, "action": "tool", "name": action["type"]}
+                return ChatResponse(content=json.dumps(content))
+            if "快路由" in prompt or "语义裁判" in prompt:
+                return await super().acomplete(request, deployment=deployment)
+            messages = "\n".join(message["content"] for message in request.messages)
+            generated.append(messages)
+            if change == "after_generation":
+                await change_first()
+                return ChatResponse(content="差旅报销应提供出差审批单[1]。")
+            if change == "refresh":
+                return ChatResponse(content="差旅报销应提供出差审批单[1]。")
+            return ChatResponse(content="差旅报销必须提供有效发票[1]。")
+
+        async def arerank(self, request, *, deployment):
+            if request.documents == (f"{other_title}\n{other_passage}",):
+                async with await psycopg.AsyncConnection.connect(url, autocommit=True) as conn:
+                    async with asyncio.timeout(4):
+                        while True:
+                            cursor = await conn.execute(
+                                "SELECT 1 FROM control.audit_logs WHERE action='kb:read' "
+                                "AND payload_jsonb->>'operation'='hybrid' "
+                                "AND payload_jsonb->>'run_id'=%s "
+                                "AND payload_jsonb->'document_ids'=%s",
+                                (request.run_id, Jsonb([DOC])),
+                            )
+                            if await cursor.fetchone():
+                                break
+                            await asyncio.sleep(0.01)
+                if change != "after_generation":
+                    await change_first()
+            return await super().arerank(request, deployment=deployment)
+
+    generated = []
+    offline_models(Provider(mode))
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        created = await employee.post(
+            "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with worker.worker_runtime.open(), asyncio.timeout(15):
+            await worker.worker_runtime.app.run_worker_async(
+                wait=False, install_signal_handlers=False, listen_notify=False
+            )
+        async with await psycopg.AsyncConnection.connect(url) as conn:
+            cursor = await conn.execute(
+                "SELECT status, result_payload FROM runtime.runs WHERE run_id=%s", (run_id,)
+            )
+            status, result = await cursor.fetchone()
+            cursor = await conn.execute(
+                "SELECT event_type, payload_jsonb FROM runtime.run_events "
+                "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            )
+            terminal, public = await cursor.fetchone()
+            cursor = await conn.execute(
+                "SELECT payload_jsonb->'document_ids', payload_jsonb->'chunk_ids' "
+                "FROM control.audit_logs WHERE action='kb:read' AND target=%s "
+                "AND payload_jsonb->>'run_id'=%s AND payload_jsonb->>'operation'='deliver'",
+                (f"kb:{KB}", run_id),
+            )
+            delivered = await cursor.fetchall()
+
+        assert (status, terminal, result["mode"]) == ("succeeded", "run.succeeded", mode)
+        assert public == {
+            key: result[key] for key in ("scene_id", "answer", "citations", "partial")
+        }
+        (prompt,) = generated
+        assert other_passage in prompt
+        if change == "after_generation":
+            assert first_passage in prompt
+            assert public["answer"] == NO_EVIDENCE_REPLY
+            assert public["citations"] == []
+            assert delivered == []
+        elif change == "refresh":
+            assert first_passage in prompt and "最新差旅报销制度" in prompt
+            assert public["answer"] == "差旅报销应提供出差审批单[1]。"
+            (citation,) = public["citations"]
+            assert (citation["title"], citation["category"], citation["text"]) == (
+                "最新差旅报销制度",
+                "travel",
+                first_passage,
+            )
+            assert delivered == [([DOC], [f"{DOC}:0"])]
+        else:
+            assert first_passage not in prompt
+            assert public["answer"] == "差旅报销必须提供有效发票[1]。"
+            assert [(c["category"], c["text"]) for c in public["citations"]] == [
+                ("travel", other_passage)
+            ]
+            assert delivered == [([other], [f"{other}:0"])]

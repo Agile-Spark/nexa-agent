@@ -91,24 +91,31 @@ def _usage(raw: Any) -> Usage | None:
     return Usage(*counts)
 
 
-def _rerank_usage(raw: Any) -> Usage:
-    usage = _get(raw, "usage") or _get(raw, "provider_usage")
+def _rerank_usage(raw: Any) -> tuple[Usage, bool]:
+    usage = _get(raw, "usage")
+    provider_usage = _get(raw, "provider_usage")
     meta = _get(raw, "meta")
     tokens = _get(meta, "tokens")
     billed = _get(meta, "billed_units")
 
+    invalid = False
+
     def count(*fields: tuple[Any, str]) -> int | None:
+        nonlocal invalid
         for source, field in fields:
             value = _get(source, field)
-            if value is not None:
-                if type(value) is not int or value < 0:
-                    raise ModelResponseError("Invalid provider usage")
+            if value is None:
+                continue
+            if type(value) is int and value >= 0:
                 return value
+            invalid = True
         return None
 
     prompt = count(
         (usage, "prompt_tokens"),
         (usage, "input_tokens"),
+        (provider_usage, "prompt_tokens"),
+        (provider_usage, "input_tokens"),
         (tokens, "input_tokens"),
         (billed, "input_tokens"),
     )
@@ -116,20 +123,30 @@ def _rerank_usage(raw: Any) -> Usage:
         count(
             (usage, "completion_tokens"),
             (usage, "output_tokens"),
+            (provider_usage, "completion_tokens"),
+            (provider_usage, "output_tokens"),
             (tokens, "output_tokens"),
             (billed, "output_tokens"),
         )
         or 0
     )
-    total = count((usage, "total_tokens"), (tokens, "total_tokens"), (billed, "total_tokens"))
+    total = count(
+        (usage, "total_tokens"),
+        (provider_usage, "total_tokens"),
+        (tokens, "total_tokens"),
+        (billed, "total_tokens"),
+    )
     search_units = count(
-        (usage, "search_units"), (billed, "search_units"), (tokens, "search_units")
+        (usage, "search_units"),
+        (provider_usage, "search_units"),
+        (billed, "search_units"),
+        (tokens, "search_units"),
     )
     prompt = prompt or 0
     total = total if total is not None else prompt + completion
     if search_units is not None:
-        return RerankUsage(prompt, completion, total, search_units=search_units)
-    return Usage(prompt, completion, total)
+        return RerankUsage(prompt, completion, total, search_units=search_units), invalid
+    return Usage(prompt, completion, total), invalid
 
 
 def _reject_constant(token: str):
@@ -595,7 +612,7 @@ class LiteLLMModelProvider:
                     top_n=request.top_n,
                 )
             )
-            observed_usage = _rerank_usage(raw)
+            observed_usage, invalid_usage = _rerank_usage(raw)
             observed_model = target.provider_model
             try:
                 observed_model = _optional_text(_get(raw, "model"), "model") or observed_model
@@ -608,6 +625,8 @@ class LiteLLMModelProvider:
                     if type(score) not in (int, float) or not -math.inf < score < math.inf:
                         raise ModelResponseError("Invalid rerank score")
                     hits.append(RerankHit(index, float(score)))
+                if invalid_usage:
+                    raise ModelResponseError("Invalid provider usage")
             except ModelResponseError as error:
                 _attach_observation(
                     error, provider=target.provider, model=observed_model, usage=observed_usage

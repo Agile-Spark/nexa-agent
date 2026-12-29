@@ -4,7 +4,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from ..deps import KnowledgeQAExecution
-from ..nodes.answer import assemble_context, generate_answer, quality_gate, validate_answer
+from ..nodes.answer import (
+    assemble_context,
+    confirm_delivery,
+    generate_answer,
+    quality_gate,
+    validate_answer,
+)
 from ..nodes.bypass import reply_fixed
 from ..nodes.plan import plan_request, prepare_standard
 from ..nodes.retrieve import evaluate_retrieval, retrieve
@@ -12,6 +18,8 @@ from ..nodes.route import fast_route
 from ..routers import (
     after_adaptive,
     after_agentic,
+    after_context,
+    after_delivery,
     after_gate,
     after_plan,
     after_route,
@@ -34,6 +42,7 @@ def build_rag_graph(*, route_node: str = "fast_route") -> CompiledStateGraph:
     builder.add_node(generate_answer)
     builder.add_node(validate_answer)
     builder.add_node(quality_gate)
+    builder.add_node(confirm_delivery)
     builder.add_node("execute_adaptive", build_adaptive_graph())
     builder.add_node("execute_agentic", build_agentic_graph())
 
@@ -57,13 +66,16 @@ def build_rag_graph(*, route_node: str = "fast_route") -> CompiledStateGraph:
     builder.add_conditional_edges(
         "execute_agentic", after_agentic, ["reply_fixed", "assemble_context"]
     )
-    builder.add_edge("assemble_context", "generate_answer")
+    builder.add_conditional_edges(
+        "assemble_context", after_context, ["reply_fixed", "generate_answer"]
+    )
     builder.add_edge("generate_answer", "validate_answer")
     builder.add_edge("validate_answer", "quality_gate")
     builder.add_conditional_edges(
         "quality_gate",
         after_gate,
-        ["generate_answer", END],
+        ["assemble_context", "confirm_delivery"],
     )
+    builder.add_conditional_edges("confirm_delivery", after_delivery, ["reply_fixed", END])
     builder.add_edge("reply_fixed", END)
     return builder.compile()

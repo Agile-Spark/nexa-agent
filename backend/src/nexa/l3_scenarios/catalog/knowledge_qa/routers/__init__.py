@@ -25,26 +25,30 @@ def after_standard(state: KnowledgeQAState) -> str:
     action = state.get("next_action")
     if action == "retry_retrieval":
         return "prepare_standard"
-    if action in ("refuse", "clarify"):
+    if action == "refuse":
         return "reply_fixed"
     return "assemble_context"
 
 
 def after_adaptive(state: KnowledgeQAState) -> str:
     action = state.get("next_action")
-    if action in ("refuse", "clarify"):
+    if action == "refuse":
         return "reply_fixed"
     return "assemble_context"
 
 
 def after_agentic(state: KnowledgeQAState) -> str:
     action = state.get("next_action")
-    return (
-        "reply_fixed"
-        if action in ("refuse", "clarify", "tool_unavailable") or state.get("fixed_reply")
-        else "assemble_context"
-    )
+    return "reply_fixed" if action in ("refuse", "tool_unavailable") else "assemble_context"
 
 
 def after_gate(state: KnowledgeQAState) -> str:
-    return "generate_answer" if state.get("next_action") == "regenerate" else "__end__"
+    return "assemble_context" if state.get("next_action") == "regenerate" else "confirm_delivery"
+
+
+def after_context(state: KnowledgeQAState) -> str:
+    return "reply_fixed" if state.get("fixed_reply") else "generate_answer"
+
+
+def after_delivery(state: KnowledgeQAState) -> str:
+    return "reply_fixed" if state.get("fixed_reply") else "__end__"

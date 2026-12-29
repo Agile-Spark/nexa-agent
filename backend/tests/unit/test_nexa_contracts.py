@@ -662,6 +662,15 @@ def test_protocol_ports_and_scenario_signatures():
                     "run_id",
                     "model_budget",
                 ],
+                "recheck_evidence": [
+                    "self",
+                    "ctx",
+                    "kb_ids",
+                    "hits",
+                    "index_versions",
+                    "run_id",
+                    "cited_chunk_ids",
+                ],
                 "list_documents": [
                     "self",
                     "ctx",
@@ -920,6 +929,15 @@ def test_protocol_ports_and_scenario_signatures():
                 "model_budget": KnowledgeModelBudget | None,
                 "return": Sequence[Mapping[str, Any]],
             },
+            "recheck_evidence": {
+                "ctx": SecurityContext,
+                "kb_ids": tuple[str, ...],
+                "hits": Sequence[Mapping[str, Any]],
+                "index_versions": Mapping[str, str] | None,
+                "run_id": str | None,
+                "cited_chunk_ids": Sequence[str],
+                "return": Sequence[Mapping[str, Any]],
+            },
             "list_documents": {
                 "ctx": SecurityContext,
                 "kb_ids": tuple[str, ...],
@@ -1026,6 +1044,11 @@ def test_protocol_ports_and_scenario_signatures():
     }
     keyword_only_parameters = {
         ("KnowledgeIndexPort", "search"): {"mode", "category", "doc_ids", "run_id", "model_budget"},
+        ("KnowledgeIndexPort", "recheck_evidence"): {
+            "index_versions",
+            "run_id",
+            "cited_chunk_ids",
+        },
         ("KnowledgeIndexPort", "list_documents"): {
             "index_versions",
             "category",
@@ -1079,6 +1102,11 @@ def test_protocol_ports_and_scenario_signatures():
             "doc_ids": None,
             "run_id": None,
             "model_budget": None,
+        },
+        ("KnowledgeIndexPort", "recheck_evidence"): {
+            "index_versions": None,
+            "run_id": None,
+            "cited_chunk_ids": (),
         },
         ("KnowledgeIndexPort", "list_documents"): {
             "index_versions": None,

@@ -11,9 +11,10 @@ from .deps import KnowledgeQAExecution
 from .planning.types import ACTION_TYPES, TOP_K
 
 
-def _document_hit(doc: dict[str, Any]) -> dict[str, Any]:
+def _document_hit(doc: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
     return {
         **doc,
+        "evidence_scope": scope,
         "chunk_id": f"{doc['doc_id']}:meta",
         "chunk_index": 0,
         "text": f"文档标题：{doc['title']}；类别：{doc['category']}",
@@ -49,10 +50,10 @@ async def aexecute_action(
         scope = category or action.get("category", "")
         try:
             if action_type == "list_documents":
-                documents = await deps.documents(
-                    category=scope, title_keywords=action.get("title_keywords", ())
-                )
-                hits = [_document_hit(doc) for doc in documents]
+                keywords = action.get("title_keywords", [])
+                documents = await deps.documents(category=scope, title_keywords=keywords)
+                evidence_scope = {"category": scope, "title_keywords": keywords}
+                hits = [_document_hit(doc, evidence_scope) for doc in documents]
             else:
                 query = action.get("query", "").strip()
                 if not query:

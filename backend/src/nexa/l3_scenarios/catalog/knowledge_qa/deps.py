@@ -102,7 +102,28 @@ class KnowledgeQAExecution:
                 model_budget=self.budget,
             )
         )
-        return [dict(hit) for hit in hits]
+        scope = {"category": category, "doc_ids": list(doc_ids) if doc_ids is not None else None}
+        return [{**hit, "evidence_scope": scope} for hit in hits]
+
+    async def recheck_evidence(
+        self, hits: list[dict[str, Any]], *, cited_chunk_ids: Sequence[str] = ()
+    ) -> list[dict[str, Any]]:
+        if not hits:
+            return []
+        reader = self.knowledge
+        if reader is None:
+            raise AuthorizationError("knowledge index is not accessible")
+        rows = await self.budget.wait(
+            lambda: reader.recheck_evidence(
+                self.ctx.security,
+                self.kb_ids,
+                hits,
+                index_versions=self.ctx.snapshot.index_versions,
+                run_id=self.ctx.run_id,
+                cited_chunk_ids=cited_chunk_ids,
+            )
+        )
+        return [dict(row) for row in rows]
 
     async def documents(
         self, *, category: str, title_keywords: Sequence[str]

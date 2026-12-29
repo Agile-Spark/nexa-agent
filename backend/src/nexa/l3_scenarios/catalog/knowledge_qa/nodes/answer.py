@@ -9,6 +9,11 @@ from langgraph.runtime import Runtime
 from nexa.l3_scenarios.catalog.knowledge_qa.deps import KnowledgeQAExecution
 from nexa.l3_scenarios.catalog.knowledge_qa.evidence import assemble_context as build_context
 from nexa.l3_scenarios.catalog.knowledge_qa.evidence import extractive_fallback
+from nexa.l3_scenarios.catalog.knowledge_qa.evidence_audit import (
+    audit_evidence,
+    documents_mode,
+    key_conditions,
+)
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import (
     FALLBACK_HEADER,
     build_qa_messages,
@@ -42,12 +47,61 @@ _ISSUE_HINTS = {
 async def assemble_context(
     state: KnowledgeQAState, runtime: Runtime[KnowledgeQAExecution]
 ) -> dict[str, Any]:
-    runtime.context.budget.step()
-    if state.get("need_retrieval") and state.get("evidence_sufficient"):
-        context, citations = build_context(state.get("reranked_results", []))
-    else:
-        context, citations = "", []
-    return {"context": context, "citations": citations}
+    deps = runtime.context
+    deps.budget.step()
+    candidates = state.get("reranked_results", [])
+    hits = await deps.recheck_evidence(candidates)
+    if hits == candidates and state.get("fixed_reply") == "clarify":
+        return {}
+    update: dict[str, Any] = {}
+    if hits != candidates:
+        question = state.get("question", "")
+        need = state.get("need") or {}
+        audit = audit_evidence(
+            question,
+            hits,
+            query=state.get("rewritten_query") or question,
+            threshold=deps.evidence_threshold,
+            conditions=key_conditions(need),
+            allow_retry=False,
+            underspecified=bool((need.get("signals") or {}).get("underspecified")),
+            documents=documents_mode(need),
+        )
+        action = audit["next_action"]
+        if action in ("refuse", "clarify"):
+            return {
+                "evidence_audit": audit,
+                "fixed_reply": "clarify" if action == "clarify" else "no_evidence",
+                "partial": False,
+            }
+        update = {
+            "evidence_audit": audit,
+            "coverage_gaps": audit["gaps"],
+            "partial": bool(state.get("partial")) or audit["verdict"] == "partial",
+        }
+    context, citations = build_context(hits)
+    return {
+        **update,
+        "context": context,
+        "citations": citations,
+        "context_evidence": hits[: len(citations)],
+        "fixed_reply": "" if citations else "no_evidence",
+    }
+
+
+async def confirm_delivery(
+    state: KnowledgeQAState, runtime: Runtime[KnowledgeQAExecution]
+) -> dict[str, Any]:
+    deps = runtime.context
+    deps.budget.step()
+    hits = state.get("context_evidence", [])
+    cited = set(state.get("validation_result", {}).get("cited", []))
+    chunk_ids = [
+        citation["chunk_id"] for citation in state["citations"] if citation["index"] in cited
+    ]
+    if hits and await deps.recheck_evidence(hits, cited_chunk_ids=chunk_ids) == hits:
+        return {}
+    return {"fixed_reply": "no_evidence", "partial": False}
 
 
 def _feedback(state: KnowledgeQAState) -> str:

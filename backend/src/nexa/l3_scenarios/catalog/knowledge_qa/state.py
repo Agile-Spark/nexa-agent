@@ -28,6 +28,7 @@ class KnowledgeQAState(TypedDict, total=False):
     evidence_sufficient: bool
     evidence_audit: dict[str, Any]
     # 生成
+    context_evidence: list[dict[str, Any]]
     context: str
     citations: list[dict[str, Any]]
     answer: str

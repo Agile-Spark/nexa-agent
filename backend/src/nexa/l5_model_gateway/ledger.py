@@ -52,9 +52,18 @@ class LedgerRecorder:
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
-            # The run deadline can expire while the completed attempt is being committed.
-            with suppress(Exception):
-                await write
+            # Run deadlines and lease loss can cancel the caller independently.
+            # The write owns its timeout and remains shielded until it settles.
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not write.cancelled():
+                with suppress(Exception):
+                    write.result()
             raise
         except Exception:
             if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):

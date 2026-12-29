@@ -43,6 +43,16 @@ async def _model_call[
     return response
 
 
+def _refresh_hit(hit: Mapping[str, Any], doc: Mapping[str, Any]) -> dict[str, Any]:
+    title, category = doc["title"], doc["category"]
+    return {
+        **hit,
+        "title": title,
+        "category": category,
+        "metadata": {**hit.get("metadata", {}), "title": title, "category": category},
+    }
+
+
 class KnowledgeService:
     def __init__(
         self,
@@ -181,21 +191,53 @@ class KnowledgeService:
             )
             current = {doc["doc_id"]: doc for doc in documents}
             hits = [
-                {
-                    **hit,
-                    "title": doc["title"],
-                    "category": doc["category"],
-                    "metadata": {
-                        **hit.get("metadata", {}),
-                        "title": doc["title"],
-                        "category": doc["category"],
-                    },
-                }
+                _refresh_hit(hit, doc)
                 for hit in hits
                 if (doc := current.get(hit["doc_id"])) is not None
             ]
         await self._record_evidence(ctx, run_id, mode, hits, degraded=degraded)
         return hits
+
+    async def recheck_evidence(
+        self,
+        ctx: SecurityContext,
+        kb_ids: tuple[str, ...],
+        hits: Sequence[Mapping[str, Any]],
+        *,
+        index_versions: Mapping[str, str] | None = None,
+        run_id: str | None = None,
+        cited_chunk_ids: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        await self._authorize(ctx, kb_ids, index_versions)
+        documents = await self._reader.documents(
+            category="", doc_ids=list(dict.fromkeys(hit["doc_id"] for hit in hits))
+        )
+        current = {doc["doc_id"]: doc for doc in documents}
+        valid = []
+        for hit in hits:
+            scope = hit.get("evidence_scope")
+            doc = current.get(hit["doc_id"])
+            if scope is None or doc is None:
+                continue
+            category, doc_ids = scope["category"], scope.get("doc_ids")
+            keywords = scope.get("title_keywords")
+            if (
+                (category and category != doc["category"])
+                or (doc_ids is not None and doc["doc_id"] not in doc_ids)
+                or (keywords is not None and not all(word in doc["title"] for word in keywords))
+            ):
+                continue
+            refreshed = _refresh_hit(hit, doc)
+            if keywords is not None:
+                refreshed["text"] = f"文档标题：{doc['title']}；类别：{doc['category']}"
+            valid.append(refreshed)
+        # A generated answer can depend on any passage in its prompt.
+        # Audit delivery only if the full prompt evidence is still current.
+        if cited_chunk_ids and valid == list(hits):
+            await self._record_evidence(
+                ctx, run_id, "deliver", [hit for hit in valid if hit["chunk_id"] in cited_chunk_ids]
+            )
+        return valid
 
     async def list_documents(
         self,
