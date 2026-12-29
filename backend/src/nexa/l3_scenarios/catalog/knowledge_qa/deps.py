@@ -92,6 +92,7 @@ class KnowledgeQAExecution:
                 doc_ids=doc_ids,
                 mode=mode,
                 run_id=self.ctx.run_id,
+                model_budget=self.budget,
             )
         )
         return [dict(hit) for hit in hits]

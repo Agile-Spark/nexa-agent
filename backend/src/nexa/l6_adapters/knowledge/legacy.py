@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from functools import cached_property
 from threading import Lock
 from typing import Any
@@ -25,6 +26,50 @@ from rag_agent.knowledge.documents import DocumentStore
 from rag_agent.rag.retrieval.search import SearchService, candidate_count, fuse_hits
 from rag_agent.rag.retrieval.tokenizer import DEFAULT_TOKENIZER
 
+_READ_OPTIONS = (
+    "-c default_transaction_read_only=on -c statement_timeout=3000 "
+    "-c lock_timeout=2000 -c application_name=nexa_knowledge_read"
+)
+
+
+class _Read:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._cancelled = False
+        self._connections: list[psycopg.Connection] = []
+
+    def check(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise KnowledgeStoreUnavailableError("knowledge read cancelled")
+
+    def connect(self, url: str) -> psycopg.Connection:
+        self.check()
+        conn = psycopg.connect(url, connect_timeout=3, options=_READ_OPTIONS)
+        with self._lock:
+            if self._cancelled:
+                conn.close()
+                raise KnowledgeStoreUnavailableError("knowledge read cancelled")
+            self._connections = [active for active in self._connections if not active.closed]
+            self._connections.append(conn)
+        return conn
+
+    def stop(self) -> tuple[psycopg.Connection, ...]:
+        with self._lock:
+            self._cancelled = True
+            return tuple(self._connections)
+
+
+_active_read: ContextVar[_Read] = ContextVar("legacy_knowledge_read")
+
+
+def _cancel_connections(connections: tuple[psycopg.Connection, ...]) -> None:
+    for conn in connections:
+        if not conn.closed:
+            # A connection can close or finish its statement before cancellation arrives.
+            with suppress(psycopg.Error):
+                conn.cancel_safe(timeout=0.5)
+
 
 class _KnowledgeVectorStore(PGVectorStore):
     def _build_filter_clause(self, filter_: MetadataFilter) -> Any:
@@ -46,19 +91,20 @@ class LegacyKnowledgeReader:
 
     @contextmanager
     def _document_store(self) -> Iterator[DocumentStore]:
-        with psycopg.connect(
-            self._database_url, options="-c default_transaction_read_only=on"
-        ) as conn:
+        with self._connect() as conn:
             yield DocumentStore(conn, self._schema, model_name=self._model_name, dim=self._dim)
+
+    def _connect(self) -> psycopg.Connection:
+        return _active_read.get().connect(self._database_url)
 
     @cached_property
     def _search(self) -> SearchService:
         url = make_url(self._database_url)
         store = _KnowledgeVectorStore(
             engine=create_engine(
-                url.set(drivername="postgresql+psycopg2"),
+                url.set(drivername="postgresql+psycopg"),
                 poolclass=NullPool,
-                connect_args={"options": "-c default_transaction_read_only=on"},
+                creator=self._connect,
             ),
             async_engine=create_async_engine(
                 url.set(drivername="postgresql+asyncpg"), poolclass=NullPool
@@ -75,7 +121,8 @@ class LegacyKnowledgeReader:
             perform_setup=False,
             initialization_fail_on_error=True,
         )
-        store.get_nodes(node_ids=["__init_probe__"])
+        # With setup disabled this initializes the session factories without opening a connection.
+        store._initialize()
         # The vector query carries the embedding already computed by L5.
         return SearchService(
             store,
@@ -85,8 +132,21 @@ class LegacyKnowledgeReader:
         )
 
     async def _read[T](self, operation: Callable[[], T]) -> T:
+        read = _Read()
+        token = _active_read.set(read)
         try:
-            return await asyncio.to_thread(operation)
+            worker = asyncio.create_task(asyncio.to_thread(operation))
+        finally:
+            _active_read.reset(token)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            connections = read.stop()
+            if connections:
+                await asyncio.to_thread(_cancel_connections, connections)
+            # Wait for the synchronous context managers to release their connections.
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
         except (psycopg.Error, SQLAlchemyError, OSError, TimeoutError) as exc:
             raise KnowledgeStoreUnavailableError("knowledge read failed") from exc
 
@@ -130,16 +190,38 @@ class LegacyKnowledgeReader:
             with self._initialize:
                 search = self._search
             if mode == "sparse":
-                return search.sparse(query, top_k, doc_ids=candidates)
-            assert embedding is not None
-            bundle = QueryBundle(query_str=query, embedding=list(embedding))
-            if mode == "dense":
-                return search.dense(bundle, top_k, doc_ids=candidates)
-            count = max(top_k, candidate_count(top_k))
-            return fuse_hits(
-                search.dense(bundle, count, doc_ids=candidates),
-                search.sparse(query, count, doc_ids=candidates),
-                top_k,
-            )
+                hits = search.sparse(query, top_k, doc_ids=candidates)
+            else:
+                assert embedding is not None
+                bundle = QueryBundle(query_str=query, embedding=list(embedding))
+                if mode == "dense":
+                    hits = search.dense(bundle, top_k, doc_ids=candidates)
+                else:
+                    count = max(top_k, candidate_count(top_k))
+                    hits = fuse_hits(
+                        search.dense(bundle, count, doc_ids=candidates),
+                        search.sparse(query, count, doc_ids=candidates),
+                        top_k,
+                    )
+            # Retrieval opens independent connections. Recheck eligibility against a fresh
+            # document view and use that same view for the returned category and title.
+            current = {
+                doc["doc_id"]: doc
+                for doc in self._documents(category, list({hit["doc_id"] for hit in hits}))
+            }
+            return [
+                {
+                    **hit,
+                    "title": doc["title"],
+                    "category": doc["category"],
+                    "metadata": {
+                        **hit["metadata"],
+                        "title": doc["title"],
+                        "category": doc["category"],
+                    },
+                }
+                for hit in hits
+                if (doc := current.get(hit["doc_id"])) is not None
+            ]
 
         return await self._read(retrieve)

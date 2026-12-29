@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nexa.contracts.errors import AuthorizationError, ModelUnavailableError
-from nexa.contracts.model import EmbedResponse, RerankHit, RerankResponse
+from nexa.contracts.model import EmbedResponse, RerankHit, RerankResponse, Usage
 from nexa.contracts.security import SecurityContext
+from nexa.l3_scenarios.kernel.budget import BudgetExceeded, BudgetLimits, BudgetTracker
 from nexa.l4_capabilities.knowledge.service import KnowledgeService
 
 
@@ -124,3 +125,35 @@ async def test_title_matching_prefers_exact_and_reauthorizes_each_operation(ctx,
     with pytest.raises(AuthorizationError):
         await service.list_documents(ctx, ("kb",), category="policy", doc_ids=["a"])
     reader.documents.assert_awaited_once_with(category="policy", doc_ids=None)
+
+
+@pytest.mark.parametrize(
+    ("calls", "tokens", "expected_calls", "expected_tokens", "error"),
+    [
+        (0, 20, 0, 0, "max_model_calls"),
+        (1, 20, 1, 4, "max_model_calls"),
+        (2, 4, 1, 4, "max_total_tokens"),
+        (2, 7, 2, 8, "max_total_tokens"),
+        (2, 8, 2, 8, None),
+    ],
+)
+async def test_search_model_budget_with_gateway_port(
+    ctx, dependencies, calls, tokens, expected_calls, expected_tokens, error
+):
+    service, _, _, gateway, audit = dependencies
+    budget = BudgetTracker(BudgetLimits(max_model_calls=calls, max_total_tokens=tokens))
+    gateway.aembed.return_value = EmbedResponse(((1.0, 0.0),), "embed", usage=Usage(total_tokens=4))
+    gateway.arerank.return_value = RerankResponse(
+        (RerankHit(0, 0.9),), "rank", usage=Usage(prompt_tokens=4)
+    )
+    if error is None:
+        assert await service.search(ctx, (), "query", model_budget=budget)
+        audit.append.assert_awaited_once()
+    else:
+        with pytest.raises(BudgetExceeded, match=error):
+            await service.search(ctx, (), "query", model_budget=budget)
+        audit.append.assert_not_awaited()
+    assert gateway.aembed.await_count == int(expected_calls >= 1)
+    assert gateway.arerank.await_count == int(expected_calls == 2)
+    assert budget.model_calls == expected_calls
+    assert budget.total_tokens == expected_tokens

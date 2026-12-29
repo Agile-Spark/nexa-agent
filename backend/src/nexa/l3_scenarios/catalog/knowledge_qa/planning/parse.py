@@ -4,12 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from nexa.l3_scenarios.catalog.knowledge_qa.planning.types import (
-    EVIDENCE_KINDS,
-    INTENTS,
-    MODES,
-    TASKS,
-)
+from nexa.l3_scenarios.catalog.knowledge_qa.planning.types import INTENTS
 from nexa.l3_scenarios.catalog.knowledge_qa.planning.validate import normalize_action_fields
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import extract_json
 
@@ -27,19 +22,7 @@ def parse_fast_route(text: str) -> dict[str, Any] | None:
 
 
 def parse_plan_draft(text: str) -> dict[str, Any] | None:
-    data = extract_json(text)
-    if not data:
-        return None
-    task = str(data.get("task", "")).strip()
-    kind = str(data.get("evidence_kind", "")).strip()
-    mode = str(data.get("mode", "")).strip()
-    if task and task not in TASKS:
-        return None
-    if kind and kind not in EVIDENCE_KINDS:
-        return None
-    if mode and mode not in MODES:
-        return None
-    return data
+    return extract_json(text)
 
 
 def parse_agentic_decision(text: str) -> dict[str, Any] | None:

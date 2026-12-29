@@ -48,11 +48,9 @@ async def plan_request(
         draft = parse_plan_draft(result.content or "")
     except ModelGatewayError:
         draft = None
-    rewritten = str(draft.get("rewritten_query") or "").strip() if draft else ""
     plan = validate_plan(
         draft,
         question=question,
-        rewritten=rewritten or question,
         category=state.get("category", ""),
         retry=state.get("retrieval_retry", 0),
     )

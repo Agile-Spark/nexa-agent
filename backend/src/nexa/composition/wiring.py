@@ -25,6 +25,7 @@ from .worker_runtime import WORKER_CONCURRENCY, WorkerRuntime
 from ..l6_adapters.db.alembic_runner import require_alembic_head as require_alembic_head
 from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
 from ..l6_adapters.repositories.control_repo import PostgresControlRepository
+from ..l6_adapters.repositories.model_ledger import PostgresModelRunLedger
 from ..l6_adapters.repositories.run_repo import PostgresRunRepository
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..x1_governance.api import X1GovernanceFacade
@@ -49,6 +50,8 @@ def build_model_gateway(
 ) -> ModelGatewayPort | None:
     if not settings.model_config_path:
         return None
+    if ledger_hook is None and settings.database_url:
+        ledger_hook = PostgresModelRunLedger(settings.database_url)
     from ..l6_adapters.model_runtime import (
         LiteLLMModelProvider,
         LocalBgeM3Config,

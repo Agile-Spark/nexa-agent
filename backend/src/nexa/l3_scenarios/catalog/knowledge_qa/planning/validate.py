@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from nexa.contracts.run import validate_json_input
 from nexa.l3_scenarios.catalog.knowledge_qa.planning.types import (
     ACTION_TYPES,
     EVIDENCE_KINDS,
@@ -102,15 +103,10 @@ def normalize_action_fields(raw: dict[str, Any], *, fallback_query: str = "") ->
     return fields
 
 
-def _normalize_action(raw: Any, index: int, fallback_query: str) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    action_type = str(raw.get("type", "")).strip()
-    if action_type not in ACTION_TYPES:
-        return None
+def _normalize_action(raw: dict[str, Any], index: int, fallback_query: str) -> dict[str, Any]:
     return {
-        "id": str(raw.get("id") or f"a{index}"),
-        "type": action_type,
+        "id": raw.get("id") or f"a{index}",
+        "type": raw["type"].strip(),
         **normalize_action_fields(raw, fallback_query=fallback_query),
     }
 
@@ -130,30 +126,76 @@ def choose_mode(need: dict[str, Any], requested: str) -> str:
     return "adaptive"
 
 
+def _valid_fields(
+    fields: dict[str, Any], *, strings: tuple[str, ...], lists: tuple[str, ...]
+) -> bool:
+    return all(isinstance(fields.get(key, ""), str) for key in strings) and all(
+        isinstance(values := fields.get(key, []), list)
+        and all(isinstance(value, str) for value in values)
+        for key in lists
+    )
+
+
+def _valid_draft(draft: dict[str, Any]) -> bool:
+    try:
+        validate_json_input(draft, max_depth=8)
+    except ValueError:
+        return False
+    scope = draft.get("scope", {})
+    signals = draft.get("signals", {})
+    actions = draft.get("actions", [])
+    return (
+        _valid_fields(
+            draft,
+            strings=("task", "evidence_kind", "mode", "rewritten_query"),
+            lists=("targets", "constraints"),
+        )
+        and all(
+            not (value := draft.get(key, "").strip()) or value in choices
+            for key, choices in (
+                ("task", TASKS),
+                ("evidence_kind", EVIDENCE_KINDS),
+                ("mode", MODES),
+            )
+        )
+        and isinstance(scope, dict)
+        and _valid_fields(scope, strings=("category",), lists=("title_keywords",))
+        and isinstance(signals, dict)
+        and all(isinstance(value, bool) for value in signals.values())
+        and isinstance(actions, list)
+        and all(
+            isinstance(action, dict)
+            and _valid_fields(
+                action,
+                strings=("id", "type", "query", "category"),
+                lists=("titles", "title_keywords", "doc_ids"),
+            )
+            and action.get("type", "").strip() in ACTION_TYPES
+            for action in actions
+        )
+    )
+
+
 def validate_plan(
     draft: dict[str, Any] | None,
     *,
     question: str,
-    rewritten: str,
     category: str,
     retry: int = 0,
 ) -> dict[str, Any]:
-    query = rewritten or question
-    if not draft:
-        plan = default_standard_plan(query, retry=retry)
+    if not isinstance(draft, dict) or not draft or not _valid_draft(draft):
+        plan = default_standard_plan(question, retry=retry)
         plan["need"] = normalize_need(None, category=category)
         return plan
 
+    query = draft.get("rewritten_query", "").strip() or question
     need = normalize_need(draft, category=category)
     requested = str(draft.get("mode", "")).strip()
     mode = choose_mode(need, requested)
-    actions: list[dict[str, Any]] = []
-    for index, raw in enumerate(draft.get("actions") or [], start=1):
-        action = _normalize_action(raw, index, query)
-        if action is not None:
-            actions.append(action)
-        if len(actions) >= MAX_ACTIONS:
-            break
+    actions = [
+        _normalize_action(raw, index, query)
+        for index, raw in enumerate(draft.get("actions", [])[:MAX_ACTIONS], start=1)
+    ]
     if not actions:
         if need["evidence_kind"] == "documents" or need["task"] == "enumerate":
             actions = [
@@ -204,10 +246,8 @@ def validate_plan(
 
     return {
         "mode": mode,
-        "rewritten_query": str(draft.get("rewritten_query") or query).strip() or query,
+        "rewritten_query": query,
         "need": need,
         "actions": actions,
-        "retrieval_config": _retrieval_config(
-            str(draft.get("rewritten_query") or query).strip() or query, retry
-        ),
+        "retrieval_config": _retrieval_config(query, retry),
     }

@@ -3,30 +3,38 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from threading import Event
 
 import psycopg
 import pytest
 from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
+from psycopg import sql
 from psycopg.types.json import Jsonb
 from tests.integration.test_runs_api_and_sse import TENANT, _browsers, _next_frame
 from tests.support.fake_embedder import FakeEmbedder
 
 from nexa.composition import NexaSettings, wiring
-from nexa.contracts.errors import AuthorizationError, ModelUnavailableError
+from nexa.contracts.errors import (
+    AuthorizationError,
+    KnowledgeStoreUnavailableError,
+    ModelUnavailableError,
+)
 from nexa.contracts.model import (
+    ChatRequest,
     ChatResponse,
+    EmbedRequest,
     EmbedResponse,
-    ModelDeploymentSpec,
-    ModelRouterConfig,
     RerankHit,
+    RerankRequest,
     RerankResponse,
     Usage,
 )
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.catalog.knowledge_qa.graphs.rag_qa import build_rag_graph
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import NO_EVIDENCE_REPLY, OUT_OF_SCOPE_REPLY
-from nexa.l5_model_gateway import ModelGateway, ModelRouter
+from nexa.l3_scenarios.kernel.budget import BudgetLimits
 from nexa.l6_adapters.knowledge.legacy import LegacyKnowledgeReader
+from nexa.l6_adapters.model_runtime import LiteLLMModelProvider
 from rag_agent.infrastructure.db.migrate import migrate
 from rag_agent.knowledge.documents import DocumentStore
 from rag_agent.rag.adapters.vector_store import build_vector_store, close_vector_store
@@ -40,11 +48,13 @@ DOC = "allowed'doc"
 
 
 class OfflineProvider:
-    def __init__(self, path, *, degraded=False):
+    def __init__(self, path, *, degraded=False, embedding_tokens=0, rerank_tokens=0):
         self.path = path
         self.degraded = degraded
         self.requests = []
         self.agent_calls = 0
+        self.embedding_tokens = embedding_tokens
+        self.rerank_tokens = rerank_tokens
 
     async def acomplete(self, request, *, deployment):
         self.requests.append(request)
@@ -52,15 +62,17 @@ class OfflineProvider:
         if "快路由" in prompt:
             result = {
                 "intent": "out_of_scope" if self.path == "outside" else "knowledge_qa",
-                "needs_plan": self.path in {"adaptive", "agentic"},
+                "needs_plan": self.path in {"adaptive", "agentic", "malformed"},
             }
         elif "查询规划器" in prompt:
             result = {
-                "mode": self.path,
+                "mode": "adaptive" if self.path == "malformed" else self.path,
                 "rewritten_query": QUESTION,
                 "signals": {"needs_iteration": self.path == "agentic"},
                 "actions": [{"type": "search_in_docs", "query": QUESTION, "titles": [TITLE]}],
             }
+            if self.path == "malformed":
+                result["actions"] = 1
         elif "收集证据" in prompt:
             self.agent_calls += 1
             result = (
@@ -77,7 +89,9 @@ class OfflineProvider:
     async def aembed(self, request, *, deployment):
         self.requests.append(request)
         return EmbedResponse(
-            tuple(tuple(vector) for vector in FakeEmbedder().embed(list(request.texts))), "fake"
+            tuple(tuple(vector) for vector in FakeEmbedder().embed(list(request.texts))),
+            "fake",
+            usage=Usage(total_tokens=self.embedding_tokens),
         )
 
     async def arerank(self, request, *, deployment):
@@ -85,28 +99,45 @@ class OfflineProvider:
         if self.degraded:
             raise ModelUnavailableError("offline rerank failure")
         return RerankResponse(
-            tuple(RerankHit(i, 1.0) for i in range(len(request.documents))), "rank"
+            tuple(RerankHit(i, 1.0) for i in range(len(request.documents))),
+            "rank",
+            usage=Usage(total_tokens=self.rerank_tokens),
         )
 
 
-class Ledger:
-    def __init__(self):
-        self.attempts = []
-
-    async def record(self, run_id, call_id, attempt, provider, model, usage, outcome):
-        self.attempts.append((run_id, call_id, attempt, model, outcome))
-
-
-def _gateway(provider):
-    config = ModelRouterConfig(
-        (
-            ModelDeploymentSpec("chat", "chat-default", "fake", "chat", "chat"),
-            ModelDeploymentSpec("embed", "bge-m3", "fake", "embed", "embedding"),
-            ModelDeploymentSpec("rank", "rerank", "fake", "rank", "rerank"),
-        )
+@pytest.fixture
+def offline_models(monkeypatch, tmp_path):
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+model_list:
+  - model_name: chat-default
+    litellm_params: {model: openai/gpt-4o-mini, api_key: offline}
+  - model_name: bge-m3
+    litellm_params: {model: openai/bge-m3, api_key: offline}
+    model_info: {mode: embedding}
+  - model_name: rerank
+    litellm_params: {model: cohere/rerank-v3.5, api_key: offline}
+    model_info: {mode: rerank}
+router_settings: {num_retries: 1}
+""",
+        encoding="utf-8",
     )
-    ledger = Ledger()
-    return ModelGateway(provider, ModelRouter(config), ledger_hook=ledger), ledger
+    monkeypatch.setenv("RAG_MODEL_CONFIG", str(config))
+    monkeypatch.setenv("RAG_EMBEDDING_PROVIDER", "litellm")
+
+    def install(provider):
+        def offline(method):
+            async def invoke(self, request, *, deployment):
+                return await method(request, deployment=deployment)
+
+            return invoke
+
+        for method in ("acomplete", "aembed", "arerank"):
+            monkeypatch.setattr(LiteLLMModelProvider, method, offline(getattr(provider, method)))
+        return provider
+
+    return install
 
 
 def _seed_docs(settings, rows):
@@ -224,22 +255,33 @@ def configured(kb_settings, monkeypatch):
         "standard",
         "adaptive",
         "agentic",
+        "malformed",
         "outside",
         "insufficient",
         "disabled",
         "scope",
         "kb",
         "policy",
+        "route_calls",
+        "embed_calls",
+        "embed_tokens",
+        "rank_tokens",
+        "rank_retry_calls",
     ],
 )
-async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, case):
+async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, offline_models, case):
     url = configured.database_url
     mode = case if case in {"standard", "adaptive", "agentic", "outside"} else "standard"
     if case == "policy":
         mode = "adaptive"
-    provider = OfflineProvider(mode, degraded=case == "standard")
-    gateway, ledger = _gateway(provider)
-    monkeypatch.setattr(wiring, "build_model_gateway", lambda _: gateway)
+    provider = offline_models(
+        OfflineProvider(
+            "malformed" if case == "malformed" else mode,
+            degraded=case in {"standard", "rank_retry_calls"},
+            embedding_tokens=1000 if case == "embed_tokens" else 2,
+            rerank_tokens=1000 if case == "rank_tokens" else 3,
+        )
+    )
     await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
     reads = []
     original = LegacyKnowledgeReader._documents
@@ -258,6 +300,20 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, case):
         server_scene = app.state.run_service.scenario_registry["knowledge_qa"]["1"]
         worker_scenario = worker.run_service.scenario_registry["knowledge_qa"]["1"]
         assert server_scene.manifest == worker_scenario.manifest
+        budget_requests = {
+            "route_calls": [ChatRequest],
+            "embed_calls": [ChatRequest, EmbedRequest],
+            "embed_tokens": [ChatRequest, EmbedRequest],
+            "rank_tokens": [ChatRequest, EmbedRequest, RerankRequest],
+            "rank_retry_calls": [ChatRequest, EmbedRequest, RerankRequest],
+        }
+        if case in budget_requests:
+            worker_scenario._budget = BudgetLimits(
+                max_model_calls={"route_calls": 1, "embed_calls": 2, "rank_retry_calls": 3}.get(
+                    case, 12
+                ),
+                max_total_tokens=10,
+            )
         if case == "standard":
             worker_scenario._graph = build_rag_graph(route_node="route_question_v2")
             assert "fast_route" not in worker_scenario._graph.nodes
@@ -310,6 +366,35 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, case):
                 "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
                 (run_id,),
             ).fetchone()
+            attempts = conn.execute(
+                """
+                SELECT tenant_id, result, payload_jsonb FROM control.audit_logs
+                WHERE action='model:attempt' AND target=%s ORDER BY created_at
+                """,
+                (run_id,),
+            ).fetchall()
+            assert len(attempts) == len(provider.requests)
+            assert all(
+                tenant == TENANT and payload["run_id"] == request.run_id == run_id
+                for (tenant, _, payload), request in zip(attempts, provider.requests, strict=True)
+            )
+            by_call = {}
+            for _, result, payload in attempts:
+                by_call.setdefault(payload["call_id"], []).append((payload["attempt"], result))
+                assert payload["provider"] and payload["model"]
+            unsuccessful = [entries for entries in by_call.values() if entries != [(1, "success")]]
+            assert unsuccessful == {
+                "standard": [[(1, "error"), (2, "error")]],
+                "rank_retry_calls": [[(1, "error")]],
+            }.get(case, [])
+            if case in budget_requests:
+                assert (status, terminal, saved) == ("failed", "run.failed", None)
+                assert public == event == {"error_code": "budget_exceeded"}
+                assert [type(request) for request in provider.requests] == budget_requests[case]
+                if case.endswith("_tokens"):
+                    assert attempts[-1][2]["usage"]["total_tokens"] == 1000
+                return
+
             if case in {"disabled", "scope", "kb", "policy"}:
                 assert (status, terminal, saved) == ("failed", "run.failed", None)
                 assert event == {"error_code": "authorization_error"}
@@ -332,9 +417,12 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, case):
                 "WHERE thread_id=%s AND checkpoint_id=%s AND checkpoint_ns=''",
                 (f"{TENANT}:{run_id}", checkpoint),
             ).fetchone() == (checkpoint,)
-            assert all(request.run_id == run_id for request in provider.requests)
-            assert len(ledger.attempts) == len(provider.requests)
-            assert all(entry[0] == run_id for entry in ledger.attempts)
+            if case == "malformed":
+                assert any(
+                    isinstance(request, ChatRequest)
+                    and "查询规划器" in request.messages[0]["content"]
+                    for request in provider.requests
+                )
             if case == "outside":
                 assert public["answer"] == OUT_OF_SCOPE_REPLY
                 assert public["citations"] == [] and reads == []
@@ -360,10 +448,28 @@ async def test_knowledge_qa_real_worker_and_sse(configured, monkeypatch, case):
                     (run_id,),
                 ).fetchall()
                 assert (("degraded",) if case == "standard" else ("allowed",)) in results
+        if case == "standard":
+            api_gateway = app.state.nexa_container.model_gateway
+            assert api_gateway is not None and api_gateway is not worker.model_gateway
+            await api_gateway.acomplete(
+                ChatRequest("chat-default", ({"role": "user", "content": QUESTION},), run_id=run_id)
+            )
+            with psycopg.connect(url) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT result, payload_jsonb FROM control.audit_logs
+                    WHERE action='model:attempt' AND target=%s ORDER BY created_at
+                    """,
+                    (run_id,),
+                ).fetchall()
+            assert rows[:-1] == [(result, payload) for _, result, payload in attempts]
+            result, payload = rows[-1]
+            assert (result, payload["run_id"], payload["attempt"]) == ("success", run_id, 1)
+            assert payload["call_id"] not in by_call
 
 
 async def test_real_filtered_search_document_reads_versions_and_tenant_isolation(
-    configured, monkeypatch
+    configured, offline_models
 ):
     url = configured.database_url
     other = replace(configured, schema=f"{configured.schema}_other")
@@ -380,9 +486,7 @@ async def test_real_filtered_search_document_reads_versions_and_tenant_isolation
         ],
     )
     await asyncio.to_thread(_seed_docs, other, [(foreign_id, foreign_title, "travel", QUESTION, 1)])
-    provider = OfflineProvider("standard")
-    gateway, _ = _gateway(provider)
-    monkeypatch.setattr(wiring, "build_model_gateway", lambda _: gateway)
+    offline_models(OfflineProvider("standard"))
     worker = wiring.wire_worker(
         replace(NexaSettings.from_env(), database_url=url, knowledge_rerank_model=None)
     )
@@ -439,3 +543,124 @@ async def test_real_filtered_search_document_reads_versions_and_tenant_isolation
         assert {tenant for tenant, _ in audit} == {TENANT}
         assert all(foreign_id not in json.dumps(payload) for _, payload in audit)
         assert all(payload["index_version"] == "v1" for _, payload in audit)
+
+
+def _legacy_reader(settings):
+    return LegacyKnowledgeReader(
+        settings.database_url, settings.schema, model_name="fake", dim=1024
+    )
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse", "hybrid"])
+@pytest.mark.parametrize(("column", "value"), [("category", "other"), ("status", "pending")])
+async def test_real_search_rechecks_documents_changed_after_candidate_read(
+    configured, monkeypatch, mode, column, value
+):
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    reader = _legacy_reader(configured)
+    embedding = FakeEmbedder().embed([QUESTION])[0]
+    search_args = {
+        "mode": mode,
+        "embedding": embedding,
+        "category": "travel",
+        "doc_ids": None,
+    }
+    assert [hit["doc_id"] for hit in await reader.retrieve(QUESTION, 1, **search_args)] == [DOC]
+    original = reader._documents
+    candidate_read = asyncio.Event()
+    change_committed = Event()
+    loop = asyncio.get_running_loop()
+
+    def pause_after_candidates(category, doc_ids):
+        docs = original(category, doc_ids)
+        if doc_ids is None:
+            assert [doc["doc_id"] for doc in docs] == [DOC]
+            loop.call_soon_threadsafe(candidate_read.set)
+            assert change_committed.wait(4)
+        return docs
+
+    monkeypatch.setattr(reader, "_documents", pause_after_candidates)
+    task = asyncio.create_task(reader.retrieve(QUESTION, 1, **search_args))
+    try:
+        await asyncio.wait_for(candidate_read.wait(), 4)
+        async with await psycopg.AsyncConnection.connect(configured.database_url) as conn:
+            await conn.execute(
+                sql.SQL("UPDATE {}.documents SET {}=%s WHERE doc_id=%s").format(
+                    sql.Identifier(configured.schema), sql.Identifier(column)
+                ),
+                (value, DOC),
+            )
+    finally:
+        change_committed.set()
+        hits = await asyncio.wait_for(task, 4)
+    assert hits == []
+
+
+@pytest.mark.parametrize("table", ["documents", "data_chunks"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_real_locked_knowledge_read_releases_thread_and_connection(
+    configured, monkeypatch, table, cancel
+):
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    reader = _legacy_reader(configured)
+    exited = Event()
+    original = reader._read
+
+    async def track_sync_exit(operation):
+        def tracked():
+            try:
+                return operation()
+            finally:
+                exited.set()
+
+        return await original(tracked)
+
+    monkeypatch.setattr(reader, "_read", track_sync_exit)
+    activity = """
+        SELECT pid, wait_event_type FROM pg_stat_activity
+        WHERE datname=current_database() AND application_name='nexa_knowledge_read'
+    """
+    async with (
+        await psycopg.AsyncConnection.connect(configured.database_url) as locker,
+        await psycopg.AsyncConnection.connect(configured.database_url, autocommit=True) as monitor,
+    ):
+        await locker.execute(
+            sql.SQL("LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE").format(
+                sql.Identifier(configured.schema), sql.Identifier(table)
+            )
+        )
+        task = asyncio.create_task(
+            reader.retrieve(
+                QUESTION,
+                1,
+                mode="dense",
+                embedding=FakeEmbedder().embed([QUESTION])[0],
+                category="travel",
+                doc_ids=None,
+            )
+        )
+        try:
+            async with asyncio.timeout(1.5):
+                while not any(
+                    wait == "Lock" for _, wait in await (await monitor.execute(activity)).fetchall()
+                ):
+                    await asyncio.sleep(0.01)
+            if cancel:
+                started = asyncio.get_running_loop().time()
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(task, 0.05)
+                assert task.cancelled()
+                assert asyncio.get_running_loop().time() - started < 1.5
+            else:
+                with pytest.raises(KnowledgeStoreUnavailableError) as error:
+                    await asyncio.wait_for(task, 3.5)
+                cause = error.value.__cause__
+                assert isinstance(getattr(cause, "orig", cause), psycopg.errors.LockNotAvailable)
+            assert exited.is_set()
+            async with asyncio.timeout(0.75):
+                while await (await monitor.execute(activity)).fetchall():
+                    await asyncio.sleep(0.01)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

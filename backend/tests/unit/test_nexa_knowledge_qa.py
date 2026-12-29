@@ -8,6 +8,7 @@ from nexa.contracts.model import ChatResponse
 from nexa.contracts.run import RunSnapshot, ScenarioRunContext
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.catalog.knowledge_qa import KnowledgeQAScenario
+from nexa.l3_scenarios.catalog.knowledge_qa.planning.validate import validate_plan
 from nexa.l3_scenarios.catalog.knowledge_qa.prompts import FALLBACK_HEADER
 from nexa.l3_scenarios.kernel.budget import BudgetLimits
 
@@ -23,6 +24,41 @@ HIT = {
     "vector_score": 0.9,
     "metadata": {"article_no": "第1条", "page": 2},
 }
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"actions": 1},
+        {"actions": "search"},
+        {"actions": {}},
+        {"actions": [False]},
+        {"actions": [{"type": "search_in_docs", "titles": [False]}]},
+        {"actions": [{"type": "search_passages", "query": {"x": "y"}}]},
+        {"targets": "差旅报销"},
+        {"scope": {"category": []}},
+        {"signals": {"needs_iteration": "false"}},
+        {"constraints": [1]},
+        {"rewritten_query": "\x00"},
+        {"rewritten_query": ["差旅"]},
+    ],
+)
+def test_malformed_plan_uses_original_standard_query_and_category(broken):
+    draft = {
+        "mode": "adaptive",
+        "rewritten_query": "改写",
+        "targets": ["差旅报销"],
+        "actions": [{"type": "search_in_docs", "titles": ["差旅报销"]}],
+        **broken,
+    }
+    plan = validate_plan(draft, question=QUESTION, category="travel", retry=1)
+    assert plan["mode"] == "standard"
+    assert plan["rewritten_query"] == plan["retrieval_config"]["query"] == QUESTION
+    assert plan["retrieval_config"]["retry"] == 1
+    assert plan["need"]["scope"]["category"] == "travel"
+    assert plan["actions"] == [
+        {"id": "a1", "type": "search_passages", "query": QUESTION, "titles": []}
+    ]
 
 
 class Checkpoints:

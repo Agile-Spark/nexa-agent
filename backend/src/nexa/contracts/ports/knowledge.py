@@ -3,9 +3,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Protocol
 
+from ..model import Usage
 from ..security import SecurityContext
 
 SearchMode = Literal["hybrid", "dense", "sparse"]
+
+
+class KnowledgeModelBudget(Protocol):
+    def model_call(self) -> None: ...
+    def record_usage(self, usage: Usage) -> None: ...
 
 
 class KnowledgeIndexPort(Protocol):
@@ -21,6 +27,7 @@ class KnowledgeIndexPort(Protocol):
         category: str = "",
         doc_ids: Sequence[str] | None = None,
         run_id: str | None = None,
+        model_budget: KnowledgeModelBudget | None = None,
     ) -> Sequence[Mapping[str, Any]]: ...
 
     async def list_documents(

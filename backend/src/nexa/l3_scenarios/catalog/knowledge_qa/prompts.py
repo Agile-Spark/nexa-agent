@@ -260,6 +260,6 @@ def extract_json(text: str) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(cleaned[start : end + 1])
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None

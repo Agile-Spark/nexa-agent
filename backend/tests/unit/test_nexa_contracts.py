@@ -523,6 +523,7 @@ def test_protocol_ports_and_scenario_signatures():
     from nexa.contracts.ports.knowledge import (
         KnowledgeAdminPort,
         KnowledgeIndexPort,
+        KnowledgeModelBudget,
         KnowledgeReadPort,
         SearchMode,
     )
@@ -643,6 +644,10 @@ def test_protocol_ports_and_scenario_signatures():
             },
         },
         "knowledge": {
+            "KnowledgeModelBudget": {
+                "model_call": ["self"],
+                "record_usage": ["self", "usage"],
+            },
             "KnowledgeIndexPort": {
                 "search": [
                     "self",
@@ -655,6 +660,7 @@ def test_protocol_ports_and_scenario_signatures():
                     "category",
                     "doc_ids",
                     "run_id",
+                    "model_budget",
                 ],
                 "list_documents": [
                     "self",
@@ -896,6 +902,10 @@ def test_protocol_ports_and_scenario_signatures():
                 "return": bool,
             },
         },
+        KnowledgeModelBudget: {
+            "model_call": {"return": type(None)},
+            "record_usage": {"usage": Usage, "return": type(None)},
+        },
         KnowledgeIndexPort: {
             "search": {
                 "ctx": SecurityContext,
@@ -907,6 +917,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "category": str,
                 "doc_ids": Sequence[str] | None,
                 "run_id": str | None,
+                "model_budget": KnowledgeModelBudget | None,
                 "return": Sequence[Mapping[str, Any]],
             },
             "list_documents": {
@@ -1014,7 +1025,7 @@ def test_protocol_ports_and_scenario_signatures():
         BudgetPort: {},
     }
     keyword_only_parameters = {
-        ("KnowledgeIndexPort", "search"): {"mode", "category", "doc_ids", "run_id"},
+        ("KnowledgeIndexPort", "search"): {"mode", "category", "doc_ids", "run_id", "model_budget"},
         ("KnowledgeIndexPort", "list_documents"): {
             "index_versions",
             "category",
@@ -1067,6 +1078,7 @@ def test_protocol_ports_and_scenario_signatures():
             "category": "",
             "doc_ids": None,
             "run_id": None,
+            "model_budget": None,
         },
         ("KnowledgeIndexPort", "list_documents"): {
             "index_versions": None,
@@ -1130,7 +1142,8 @@ def test_protocol_ports_and_scenario_signatures():
                     assert type(parameter.default) is type(expected_default)
                 assert get_type_hints(method) == protocol_annotations[protocol][method_name]
                 assert inspect.iscoroutinefunction(method) is (
-                    method_name not in {"listen_run_events", "astream"}
+                    protocol is not KnowledgeModelBudget
+                    and method_name not in {"listen_run_events", "astream"}
                 )
     assert getattr(Scenario, "_is_protocol", False)
     assert get_type_hints(Scenario) == {

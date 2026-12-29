@@ -1,15 +1,46 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from nexa.contracts.errors import AuthorizationError, ModelGatewayError, ModelUnavailableError
-from nexa.contracts.model import EmbedRequest, RerankRequest
+from nexa.contracts.model import EmbedRequest, EmbedResponse, RerankRequest, RerankResponse, Usage
 from nexa.contracts.ports.control import PolicyEnginePort
-from nexa.contracts.ports.knowledge import KnowledgeReadPort, SearchMode
-from nexa.contracts.ports.model_gateway import ModelGatewayPort
+from nexa.contracts.ports.knowledge import KnowledgeModelBudget, KnowledgeReadPort, SearchMode
+from nexa.contracts.ports.model_gateway import ModelGatewayPort, observe_model_attempts
 from nexa.contracts.security import SecurityContext
 from nexa.x1_governance.audit.service import AuditService
+
+
+async def _model_call[
+    Request: (EmbedRequest, RerankRequest),
+    Response: (EmbedResponse, RerankResponse),
+](
+    invoke: Callable[[Request], Awaitable[Response]],
+    request: Request,
+    budget: KnowledgeModelBudget | None,
+) -> Response:
+    if budget is None:
+        return await invoke(request)
+
+    budget.model_call()
+    observed = False
+
+    def record(usage: Usage) -> None:
+        nonlocal observed
+        observed = True
+        budget.record_usage(usage)
+
+    def before_attempt() -> None:
+        # The first attempt was reserved before invoking the gateway.
+        if observed:
+            budget.model_call()
+
+    with observe_model_attempts(request, record, before_attempt=before_attempt):
+        response = await invoke(request)
+    if not observed:
+        budget.record_usage(response.usage)
+    return response
 
 
 class KnowledgeService:
@@ -91,6 +122,7 @@ class KnowledgeService:
         category: str = "",
         doc_ids: Sequence[str] | None = None,
         run_id: str | None = None,
+        model_budget: KnowledgeModelBudget | None = None,
     ) -> list[dict[str, Any]]:
         await self._authorize(ctx, kb_ids, index_versions)
         if mode not in ("hybrid", "dense", "sparse") or top_k < 1:
@@ -102,9 +134,10 @@ class KnowledgeService:
         if mode != "sparse":
             if gateway is None:
                 raise ModelUnavailableError("knowledge embedding is not configured")
-            vectors = (
-                await gateway.aembed(EmbedRequest(self._embedding_model, (query,), run_id))
-            ).vectors
+            response = await _model_call(
+                gateway.aembed, EmbedRequest(self._embedding_model, (query,), run_id), model_budget
+            )
+            vectors = response.vectors
             if len(vectors) != 1 or len(vectors[0]) != self._embedding_dim:
                 raise ModelUnavailableError("invalid knowledge embedding dimensions")
             embedding = vectors[0]
@@ -122,14 +155,16 @@ class KnowledgeService:
             try:
                 if gateway is None:
                     raise ModelUnavailableError("knowledge reranking is not configured")
-                response = await gateway.arerank(
+                response = await _model_call(
+                    gateway.arerank,
                     RerankRequest(
                         self._rerank_model,
                         query,
                         tuple(f"{hit['title']}\n{hit['text']}" for hit in hits),
                         top_k,
                         run_id,
-                    )
+                    ),
+                    model_budget,
                 )
                 if not response.hits or any(
                     not 0 <= hit.index < len(hits) for hit in response.hits

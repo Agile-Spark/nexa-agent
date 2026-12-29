@@ -31,7 +31,7 @@ from ..contracts.model import (
     ToolCall,
     ToolCallDelta,
 )
-from ..contracts.ports.model_gateway import RunLedgerHook, chat_attempt_callbacks
+from ..contracts.ports.model_gateway import RunLedgerHook, model_attempt_callbacks
 from ..contracts.ports.model_provider import ModelProviderPort
 from .hooks import ModelHook
 from .ledger import LedgerRecorder
@@ -412,7 +412,7 @@ class ModelGateway:
         request: ChatRequest,
         model: type[BaseModel] | None,
         *,
-        before_attempt: Callable[[], int] | None = None,
+        before_attempt: Callable[[], int | None] | None = None,
     ) -> tuple[ChatRequest, AsyncIterator[tuple[_Attempt, ChatRequest]]]:
         request = _prepare_response_format(request, model)
         attempts = self._chat_attempts(request, before_attempt)
@@ -457,15 +457,14 @@ class ModelGateway:
         return _validate_hook_response(response, original, original_fields, model, tools)
 
     def _chat_attempts(
-        self, request: ChatRequest, before_attempt: Callable[[], int] | None
+        self, request: ChatRequest, before_attempt: Callable[[], int | None] | None
     ) -> AsyncIterator[tuple[_Attempt, ChatRequest]]:
         validate = getattr(self._provider, "validate_chat_request", None)
         attempt_request = request
 
         def preflight(deployment: ModelDeploymentSpec) -> object:
             nonlocal attempt_request
-            if before_attempt is not None:
-                cap = before_attempt()
+            if before_attempt is not None and (cap := before_attempt()) is not None:
                 if request.max_tokens is not None:
                     cap = min(request.max_tokens, cap)
                 attempt_request = replace(request, max_tokens=cap)
@@ -491,7 +490,7 @@ class ModelGateway:
     ) -> ChatResponse:
         call_id = self._ledger.new_call_id()
         run_id = request.run_id or ""
-        on_usage, before_attempt = chat_attempt_callbacks(request)
+        on_usage, before_attempt = model_attempt_callbacks(request)
         request, attempts = await self._prepare_chat(
             request, response_model, before_attempt=before_attempt
         )
@@ -624,8 +623,15 @@ class ModelGateway:
         invoke: Callable[[Request, str], Awaitable[Response]],
     ) -> Response:
         call_id = self._ledger.new_call_id()
-        async for attempt in self._router.attempts(request.model, capability):
-            async with self._router.record(attempt, self._ledger, request.run_id or "", call_id):
+        on_usage, before_attempt = model_attempt_callbacks(request)
+        async for attempt in self._router.attempts(
+            request.model,
+            capability,
+            preflight=(lambda _: before_attempt()) if before_attempt is not None else None,
+        ):
+            async with self._router.record(
+                attempt, self._ledger, request.run_id or "", call_id, on_usage=on_usage
+            ):
                 response = await invoke(request, attempt.deployment.deployment_id)
                 attempt.provider, attempt.model, attempt.usage = (
                     response.provider,
