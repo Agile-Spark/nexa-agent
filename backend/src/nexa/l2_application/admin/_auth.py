@@ -6,22 +6,10 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from nexa.contracts.errors import (
-    ActiveReferencesError,
-    AuthorizationError,
-    ResourceNotFoundError,
-    VersionConflict,
-)
-from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
+from nexa.contracts.errors import AuthorizationError
+from nexa.contracts.ports.control import ControlStorePort, PolicyEnginePort
 from nexa.contracts.run import validate_persistable_string
 from nexa.contracts.security import SecurityContext
-
-_DENIAL_ERRORS = (
-    AuthorizationError,
-    VersionConflict,
-    ActiveReferencesError,
-    ResourceNotFoundError,
-)
 
 
 def utc_now() -> datetime:
@@ -35,8 +23,29 @@ def require_id(value: str, name: str) -> str:
     return value
 
 
+def _audit_event(
+    ctx: SecurityContext,
+    *,
+    action: str,
+    target: str,
+    result: str,
+    payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "audit_id": uuid4().hex,
+        "tenant_id": ctx.tenant_id,
+        "principal_id": ctx.principal_id,
+        "actor_id": ctx.actor_id,
+        "action": action,
+        "target": target,
+        "result": result,
+        "request_id": ctx.request_id,
+        "payload_jsonb": dict(payload or {}),
+    }
+
+
 async def write_audit(
-    audit_log: AuditLogPort,
+    store: ControlStorePort,
     ctx: SecurityContext,
     *,
     action: str,
@@ -44,26 +53,29 @@ async def write_audit(
     result: str,
     payload: Mapping[str, Any] | None = None,
 ) -> None:
-    await audit_log.append(
+    await store.append_audit(
         ctx,
-        {
-            "audit_id": uuid4().hex,
-            "tenant_id": ctx.tenant_id,
-            "principal_id": ctx.principal_id,
-            "actor_id": ctx.actor_id,
-            "action": action,
-            "target": target,
-            "result": result,
-            "request_id": ctx.request_id,
-            "payload_jsonb": dict(payload or {}),
-        },
+        _audit_event(ctx, action=action, target=target, result=result, payload=payload),
+    )
+
+
+async def persist_denied_audit(
+    store: ControlStorePort,
+    ctx: SecurityContext,
+    *,
+    action: str,
+    target: str,
+    payload: Mapping[str, Any] | None = None,
+) -> None:
+    await store.persist_audit(
+        ctx,
+        _audit_event(ctx, action=action, target=target, result="denied", payload=payload),
     )
 
 
 async def authorize_admin(
     control_store: ControlStorePort,
     policy_engine: PolicyEnginePort,
-    audit_log: AuditLogPort,
     ctx: SecurityContext,
     *,
     action: str,
@@ -88,12 +100,11 @@ async def authorize_admin(
         if not await policy_engine.authorize(effective, action, resource, attrs):
             reason = "authorization_denied"
     if reason is not None:
-        await write_audit(
-            audit_log,
+        await persist_denied_audit(
+            control_store,
             ctx,
             action=audit_action,
             target=target,
-            result="denied",
             payload={"reason": reason, **dict(attrs)},
         )
         raise AuthorizationError("authorization denied")
@@ -103,18 +114,6 @@ async def authorize_admin(
 async def run_admin_write[T](
     control_store: ControlStorePort,
     tenant_id: str,
-    fn: Callable[[], Awaitable[T]],
+    fn: Callable[[ControlStorePort], Awaitable[T]],
 ) -> T:
-    denied: list[Exception] = []
-
-    async def body(_store: ControlStorePort) -> T | None:
-        try:
-            return await fn()
-        except _DENIAL_ERRORS as exc:
-            denied.append(exc)
-            return None
-
-    result = await control_store.run_in_control_write(tenant_id, body)
-    if denied:
-        raise denied[0]
-    return result  # type: ignore[return-value]
+    return await control_store.run_in_control_write(tenant_id, fn)

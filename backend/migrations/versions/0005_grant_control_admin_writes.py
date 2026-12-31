@@ -65,6 +65,12 @@ def upgrade() -> None:
         f"control.kb_index_versions TO {role_ident}",
         execution_options={"no_parameters": True},
     )
+    # FOR SHARE on control.policies requires UPDATE; grant only updated_at so
+    # the app role can lock the active policy row without rewriting rules.
+    op.get_bind().exec_driver_sql(
+        f"GRANT UPDATE (updated_at) ON control.policies TO {role_ident}",
+        execution_options={"no_parameters": True},
+    )
     for table in _TABLES:
         for privilege, expected in (
             ("SELECT", True),
@@ -91,5 +97,9 @@ def downgrade() -> None:
     op.get_bind().exec_driver_sql(
         "REVOKE INSERT, UPDATE ON control.scene_releases, control.kbs, "
         f"control.kb_index_versions FROM {role_ident}",
+        execution_options={"no_parameters": True},
+    )
+    op.get_bind().exec_driver_sql(
+        f"REVOKE UPDATE (updated_at) ON control.policies FROM {role_ident}",
         execution_options={"no_parameters": True},
     )

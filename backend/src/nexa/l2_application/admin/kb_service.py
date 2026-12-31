@@ -9,7 +9,14 @@ from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyE
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.security import SecurityContext
 
-from ._auth import authorize_admin, require_id, run_admin_write, utc_now, write_audit
+from ._auth import (
+    authorize_admin,
+    persist_denied_audit,
+    require_id,
+    run_admin_write,
+    utc_now,
+    write_audit,
+)
 
 
 class KBService:
@@ -35,6 +42,7 @@ class KBService:
 
     async def _authorize(
         self,
+        store: ControlStorePort,
         ctx: SecurityContext,
         *,
         kb_id: str,
@@ -44,9 +52,8 @@ class KBService:
         target: str,
     ) -> SecurityContext:
         return await authorize_admin(
-            self._control_store,
+            store,
             self._policy_engine,
-            self._audit_log,
             ctx,
             action="kb:write" if write else "kb:read",
             resource=f"kb:{kb_id}",
@@ -61,6 +68,7 @@ class KBService:
 
     async def _deny(
         self,
+        store: ControlStorePort,
         ctx: SecurityContext,
         *,
         action: str,
@@ -68,26 +76,31 @@ class KBService:
         payload: Mapping[str, Any],
         error: Exception,
     ) -> None:
-        await write_audit(
-            self._audit_log,
+        await persist_denied_audit(
+            store,
             ctx,
             action=action,
             target=target,
-            result="denied",
             payload=payload,
         )
         raise error
 
     async def _require_active_pointer(
-        self, ctx: SecurityContext, kb_id: str, index_version: str, *, action: str, target: str
+        self,
+        store: ControlStorePort,
+        ctx: SecurityContext,
+        kb_id: str,
+        index_version: str,
+        *,
+        action: str,
+        target: str,
     ) -> KBIndexVersionRecord:
-        version = await self._control_store.get_kb_index_version(
-            ctx.tenant_id, kb_id, index_version
-        )
+        version = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
         if version is None:
             raise ResourceNotFoundError("kb index version not found")
         if version.status != "active":
             await self._deny(
+                store,
                 ctx,
                 action=action,
                 target=target,
@@ -104,9 +117,10 @@ class KBService:
         name: str,
         active_index_version: str | None = None,
     ) -> KBRecord:
-        async def body() -> KBRecord:
+        async def body(store: ControlStorePort) -> KBRecord:
             target = f"kb:{kb_id}"
             await self._authorize(
+                store,
                 ctx,
                 kb_id=kb_id,
                 operation="register",
@@ -116,7 +130,7 @@ class KBService:
             )
             require_id(kb_id, "kb_id")
             require_id(name, "name")
-            existing = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+            existing = await store.get_kb(ctx.tenant_id, kb_id)
             now = utc_now()
             pointer = active_index_version
             created_at = now
@@ -127,13 +141,16 @@ class KBService:
             if pointer is not None:
                 require_id(pointer, "active_index_version")
                 await self._require_active_pointer(
+                    store,
                     ctx,
                     kb_id,
                     pointer,
                     action="kb:register",
                     target=target,
                 )
-            record = await self._control_store.upsert_kb(
+            if now < created_at:
+                now = created_at
+            record = await store.upsert_kb(
                 KBRecord(
                     tenant_id=ctx.tenant_id,
                     kb_id=kb_id,
@@ -144,7 +161,7 @@ class KBService:
                 )
             )
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="kb:register",
                 target=target,
@@ -165,9 +182,10 @@ class KBService:
         dim: int,
         status: Literal["building", "active"] = "building",
     ) -> KBIndexVersionRecord:
-        async def body() -> KBIndexVersionRecord:
+        async def body(store: ControlStorePort) -> KBIndexVersionRecord:
             target = f"kb:{kb_id}@{index_version}"
             await self._authorize(
+                store,
                 ctx,
                 kb_id=kb_id,
                 operation="register_index_version",
@@ -182,17 +200,16 @@ class KBService:
                 raise ValueError("dim must be positive")
             if status not in ("building", "active"):
                 raise ValueError("index status must be building or active")
-            kb = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+            kb = await store.get_kb(ctx.tenant_id, kb_id)
             if kb is None:
                 raise ResourceNotFoundError("kb not found")
-            existing = await self._control_store.get_kb_index_version(
-                ctx.tenant_id, kb_id, index_version
-            )
+            existing = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
             now = utc_now()
             created_at = now
             if existing is not None:
                 if existing.status in {"retired", "retiring"}:
                     await self._deny(
+                        store,
                         ctx,
                         action="kb:register_index_version",
                         target=target,
@@ -207,6 +224,7 @@ class KBService:
                     or existing.dim != dim
                 ):
                     await self._deny(
+                        store,
                         ctx,
                         action="kb:register_index_version",
                         target=target,
@@ -219,6 +237,7 @@ class KBService:
                     or existing.dim != dim
                 ):
                     await self._deny(
+                        store,
                         ctx,
                         action="kb:register_index_version",
                         target=target,
@@ -226,7 +245,9 @@ class KBService:
                         error=VersionConflict("cannot rewrite the current active index version"),
                     )
                 created_at = existing.created_at
-            record = await self._control_store.upsert_kb_index_version(
+            if now < created_at:
+                now = created_at
+            record = await store.upsert_kb_index_version(
                 KBIndexVersionRecord(
                     tenant_id=ctx.tenant_id,
                     kb_id=kb_id,
@@ -239,7 +260,7 @@ class KBService:
                 )
             )
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="kb:register_index_version",
                 target=target,
@@ -253,9 +274,10 @@ class KBService:
     async def activate_index_version(
         self, ctx: SecurityContext, *, kb_id: str, index_version: str
     ) -> KBIndexVersionRecord:
-        async def body() -> KBIndexVersionRecord:
+        async def body(store: ControlStorePort) -> KBIndexVersionRecord:
             target = f"kb:{kb_id}@{index_version}"
             await self._authorize(
+                store,
                 ctx,
                 kb_id=kb_id,
                 operation="activate_index_version",
@@ -263,32 +285,30 @@ class KBService:
                 audit_action="kb:activate_index_version",
                 target=target,
             )
-            kb = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+            kb = await store.get_kb(ctx.tenant_id, kb_id)
             if kb is None:
                 raise ResourceNotFoundError("kb not found")
-            existing = await self._control_store.get_kb_index_version(
-                ctx.tenant_id, kb_id, index_version
-            )
+            existing = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
             if existing is None:
                 raise ResourceNotFoundError("kb index version not found")
             if existing.status in {"retired", "retiring"}:
                 await self._deny(
+                    store,
                     ctx,
                     action="kb:activate_index_version",
                     target=target,
                     payload={"reason": "invalid_status", "status": existing.status},
                     error=VersionConflict("kb index version cannot be activated"),
                 )
-            updated = await self._control_store.update_kb_index_version_status(
+            updated = await store.update_kb_index_version_status(
                 ctx.tenant_id, kb_id, index_version, "active", updated_at=utc_now()
             )
             if updated is None:
-                current = await self._control_store.get_kb_index_version(
-                    ctx.tenant_id, kb_id, index_version
-                )
+                current = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
                 if current is None:
                     raise ResourceNotFoundError("kb index version not found")
                 await self._deny(
+                    store,
                     ctx,
                     action="kb:activate_index_version",
                     target=target,
@@ -296,7 +316,7 @@ class KBService:
                     error=VersionConflict("kb index version cannot be activated"),
                 )
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="kb:activate_index_version",
                 target=target,
@@ -310,9 +330,10 @@ class KBService:
     async def switch_active_index(
         self, ctx: SecurityContext, *, kb_id: str, index_version: str
     ) -> KBRecord:
-        async def body() -> KBRecord:
+        async def body(store: ControlStorePort) -> KBRecord:
             target = f"kb:{kb_id}"
             await self._authorize(
+                store,
                 ctx,
                 kb_id=kb_id,
                 operation="switch_active_index",
@@ -320,16 +341,15 @@ class KBService:
                 audit_action="kb:switch_active_index",
                 target=target,
             )
-            kb = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+            kb = await store.get_kb(ctx.tenant_id, kb_id)
             if kb is None:
                 raise ResourceNotFoundError("kb not found")
-            version = await self._control_store.get_kb_index_version(
-                ctx.tenant_id, kb_id, index_version
-            )
+            version = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
             if version is None:
                 raise ResourceNotFoundError("kb index version not found")
             if version.status != "active":
                 await self._deny(
+                    store,
                     ctx,
                     action="kb:switch_active_index",
                     target=target,
@@ -337,16 +357,16 @@ class KBService:
                     error=VersionConflict("only an active index version can become the kb pointer"),
                 )
             previous = kb.active_index_version
-            updated = await self._control_store.set_kb_active_index_version(
+            updated = await store.set_kb_active_index_version(
                 ctx.tenant_id, kb_id, index_version, updated_at=utc_now()
             )
             if updated is None:
-                current = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+                current = await store.get_kb(ctx.tenant_id, kb_id)
                 if current is None:
                     raise ResourceNotFoundError("kb not found")
                 raise VersionConflict("only an active index version can become the kb pointer")
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="kb:switch_active_index",
                 target=target,
@@ -363,9 +383,10 @@ class KBService:
     async def retire_index_version(
         self, ctx: SecurityContext, *, kb_id: str, index_version: str, force: bool = False
     ) -> KBIndexVersionRecord:
-        async def body() -> KBIndexVersionRecord:
+        async def body(store: ControlStorePort) -> KBIndexVersionRecord:
             target = f"kb:{kb_id}@{index_version}"
             await self._authorize(
+                store,
                 ctx,
                 kb_id=kb_id,
                 operation="retire_index_version",
@@ -373,16 +394,15 @@ class KBService:
                 audit_action="kb:retire_index_version",
                 target=target,
             )
-            kb = await self._control_store.get_kb(ctx.tenant_id, kb_id)
+            kb = await store.get_kb(ctx.tenant_id, kb_id)
             if kb is None:
                 raise ResourceNotFoundError("kb not found")
-            existing = await self._control_store.get_kb_index_version(
-                ctx.tenant_id, kb_id, index_version
-            )
+            existing = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
             if existing is None:
                 raise ResourceNotFoundError("kb index version not found")
             if kb.active_index_version == index_version:
                 await self._deny(
+                    store,
                     ctx,
                     action="kb:retire_index_version",
                     target=target,
@@ -391,7 +411,7 @@ class KBService:
                 )
             if existing.status == "retired":
                 await write_audit(
-                    self._audit_log,
+                    store,
                     ctx,
                     action="kb:retire_index_version",
                     target=target,
@@ -408,6 +428,7 @@ class KBService:
             )
             if active_refs > 0 and not force:
                 await self._deny(
+                    store,
                     ctx,
                     action="kb:retire_index_version",
                     target=target,
@@ -419,18 +440,17 @@ class KBService:
                     error=ActiveReferencesError("active snapshot references exist"),
                 )
             new_status: KBIndexStatus = "retiring" if active_refs > 0 else "retired"
-            updated = await self._control_store.update_kb_index_version_status(
+            updated = await store.update_kb_index_version_status(
                 ctx.tenant_id, kb_id, index_version, new_status, updated_at=utc_now()
             )
             if updated is None:
-                current_kb = await self._control_store.get_kb(ctx.tenant_id, kb_id)
-                current = await self._control_store.get_kb_index_version(
-                    ctx.tenant_id, kb_id, index_version
-                )
+                current_kb = await store.get_kb(ctx.tenant_id, kb_id)
+                current = await store.get_kb_index_version(ctx.tenant_id, kb_id, index_version)
                 if current_kb is None or current is None:
                     raise ResourceNotFoundError("kb index version not found")
                 if current_kb.active_index_version == index_version:
                     await self._deny(
+                        store,
                         ctx,
                         action="kb:retire_index_version",
                         target=target,
@@ -439,7 +459,7 @@ class KBService:
                     )
                 raise VersionConflict("kb index version status changed concurrently")
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="kb:retire_index_version",
                 target=target,
@@ -452,6 +472,7 @@ class KBService:
 
     async def get_kb(self, ctx: SecurityContext, *, kb_id: str) -> KBRecord | None:
         await self._authorize(
+            self._control_store,
             ctx,
             kb_id=kb_id,
             operation="get",
@@ -465,6 +486,7 @@ class KBService:
         self, ctx: SecurityContext, *, kb_id: str, status: KBIndexStatus | None = None
     ) -> tuple[KBIndexVersionRecord, ...]:
         await self._authorize(
+            self._control_store,
             ctx,
             kb_id=kb_id,
             operation="list_index_versions",

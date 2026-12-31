@@ -97,9 +97,15 @@ def _jsonb_canonical(value: Any) -> Any:
         return value
     if isinstance(value, float):
         token = json.dumps(value, allow_nan=False)
+        if token in {"-0.0", "-0"}:
+            return 0.0
         number = Decimal(token)
-        if "." not in token and number == number.to_integral_value():
-            return int(number)
+        if "e" in token.lower():
+            # PostgreSQL JSONB expands exponent notation, then returns integral
+            # values as ints and keeps a fractional expansion as float.
+            if number == number.to_integral_value():
+                return int(number)
+            return json.loads(format(number, "f"))
         return json.loads(token)
     raise ValueError("JSON values must be objects, arrays, strings, numbers, booleans, or null")
 

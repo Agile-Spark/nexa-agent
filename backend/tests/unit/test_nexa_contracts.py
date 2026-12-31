@@ -520,6 +520,10 @@ def test_enums_errors_and_event_cursor_contracts():
         "x": 1.0,
         "arr": [10000000000000000, 1],
     }
+    assert jsonb_canonical({"n": 1.2e20}) == {"n": 120000000000000000000}
+    assert jsonb_canonical({"n": -1.2e20}) == {"n": -120000000000000000000}
+    assert jsonb_canonical({"n": 1.25e17}) == {"n": 125000000000000000}
+    assert jsonb_canonical({"n": -0.0}) == {"n": 0.0}
     assert jsonb_canonical({"n": 1e20}) != {"n": 2}
 
 
@@ -652,6 +656,8 @@ def test_protocol_ports_and_scenario_signatures():
                 "get_active_policy": ["self", "tenant_id"],
                 "run_in_account_lock": ["self", "tenant_id", "fn"],
                 "run_in_control_write": ["self", "tenant_id", "fn"],
+                "append_audit": ["self", "ctx", "event"],
+                "persist_audit": ["self", "ctx", "event"],
                 "get_scene_release": ["self", "tenant_id", "scene_id", "scene_version"],
                 "list_scene_releases": ["self", "tenant_id", "scene_id", "status"],
                 "upsert_scene_release": ["self", "record"],
@@ -927,6 +933,16 @@ def test_protocol_ports_and_scenario_signatures():
                 "tenant_id": str,
                 "fn": Callable[[ControlStorePort], Awaitable[control_write_result]],
                 "return": control_write_result,
+            },
+            "append_audit": {
+                "ctx": SecurityContext | None,
+                "event": Mapping[str, Any],
+                "return": type(None),
+            },
+            "persist_audit": {
+                "ctx": SecurityContext | None,
+                "event": Mapping[str, Any],
+                "return": type(None),
             },
             "get_scene_release": {
                 "tenant_id": str,

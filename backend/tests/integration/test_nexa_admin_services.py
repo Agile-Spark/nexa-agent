@@ -9,6 +9,7 @@ import pytest
 from psycopg import sql
 from sqlalchemy.engine import make_url
 
+from nexa.contracts.control import KBRecord
 from nexa.contracts.errors import (
     ActiveReferencesError,
     AuthorizationError,
@@ -34,12 +35,13 @@ def _ctx(
     *,
     tenant_id: str = TENANT,
     request_id: str = "req-admin",
+    actor_id: str | None = None,
 ) -> SecurityContext:
     now = datetime.now(UTC)
     return SecurityContext(
         tenant_id,
         principal_id,
-        principal_id,
+        actor_id or f"actor-{principal_id}",
         frozenset(roles),
         frozenset(),
         frozenset({"company-policy", "other-kb"}),
@@ -496,6 +498,30 @@ async def test_kb_auth_switch_and_default_alias_retire(migrated_temp_db: str) ->
             result="denied",
             payload={"force": False, "active_refs": 1},
         )
+    retire_ok = [
+        row
+        for row in audits
+        if row["action"] == "kb:retire_index_version" and row["result"] == "ok"
+    ]
+    assert {row["payload_jsonb"]["new_status"] for row in retire_ok} == {"retiring", "retired"}
+    for row, payload in (
+        (
+            next(item for item in retire_ok if item["payload_jsonb"]["new_status"] == "retiring"),
+            {"new_status": "retiring", "active_refs": 1, "force": True},
+        ),
+        (
+            next(item for item in retire_ok if item["payload_jsonb"]["new_status"] == "retired"),
+            {"new_status": "retired", "active_refs": 0, "force": False},
+        ),
+    ):
+        _assert_audit(
+            row,
+            ctx=admin,
+            action="kb:retire_index_version",
+            target="kb:company-policy@v1",
+            result="ok",
+            payload=payload,
+        )
 
 
 async def test_ok_audit_failure_rolls_back_publish(migrated_temp_db: str) -> None:
@@ -513,6 +539,10 @@ async def test_ok_audit_failure_rolls_back_publish(migrated_temp_db: str) -> Non
         conn.execute(
             sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA control TO {}").format(role_ident)
         )
+        conn.execute(sql.SQL("GRANT UPDATE ON control.principals TO {}").format(role_ident))
+        conn.execute(
+            sql.SQL("GRANT UPDATE (updated_at) ON control.policies TO {}").format(role_ident)
+        )
         conn.execute(
             sql.SQL(
                 "GRANT INSERT, UPDATE ON control.scene_releases, control.kbs, "
@@ -524,10 +554,13 @@ async def test_ok_audit_failure_rolls_back_publish(migrated_temp_db: str) -> Non
     app_url = make_url(migrated_temp_db).set(username=role).render_as_string(hide_password=False)
     releases, _, _, _ = _services(app_url)
     admin = _ctx("admin", ("admin",))
-    with pytest.raises(ControlStoreUnavailableError):
+    with pytest.raises(ControlStoreUnavailableError) as caught:
         await releases.publish_release(
             admin, scene_id="knowledge_qa", scene_version="atomic", manifest={"a": 1}
         )
+    cause = caught.value.__cause__
+    assert cause is not None
+    assert "audit_logs" in str(cause) or "permission denied" in str(cause).lower()
     with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
         release = conn.execute(
             """
@@ -740,41 +773,131 @@ async def test_concurrent_publish_and_activate_retire_races(migrated_temp_db: st
     with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
         _insert_principal(conn, "admin", "admin")
     releases, _, store, _ = _services(migrated_temp_db)
-    admin = _ctx("admin", ("admin",))
+    winner = _ctx("admin", ("admin",), request_id="req-publish-a", actor_id="actor-publish-a")
+    loser = _ctx("admin", ("admin",), request_id="req-publish-b", actor_id="actor-publish-b")
 
     first: list[object] = []
     second: list[object] = []
 
-    async def publish(manifest: dict, bucket: list[object]) -> None:
+    async def publish(ctx: SecurityContext, manifest: dict, bucket: list[object]) -> None:
         try:
             bucket.append(
                 await releases.publish_release(
-                    admin, scene_id="knowledge_qa", scene_version="race", manifest=manifest
+                    ctx, scene_id="knowledge_qa", scene_version="race", manifest=manifest
                 )
             )
         except Exception as exc:  # noqa: BLE001
             bucket.append(exc)
 
-    await asyncio.gather(publish({"side": "A"}, first), publish({"side": "B"}, second))
+    locker = psycopg.connect(migrated_temp_db)
+    try:
+        locker.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"nexa:release:{TENANT}:knowledge_qa:race",),
+        )
+        task_a = asyncio.create_task(publish(winner, {"side": "A"}, first))
+        task_b = asyncio.create_task(publish(loser, {"side": "B"}, second))
+        await asyncio.sleep(0.2)
+        locker.commit()
+    finally:
+        locker.close()
+    await asyncio.gather(task_a, task_b)
     successes = [item for item in (*first, *second) if not isinstance(item, Exception)]
     failures = [item for item in (*first, *second) if isinstance(item, Exception)]
     stored = await store.get_scene_release(TENANT, "knowledge_qa", "race")
     assert stored is not None and stored.status == "active"
     assert stored.manifest["side"] in {"A", "B"}
+    assert stored.updated_at >= stored.created_at
     assert len(successes) == 1
     assert len(failures) == 1
     assert isinstance(failures[0], VersionConflict)
+    winner_ctx = winner if stored.manifest["side"] == "A" else loser
+    loser_ctx = loser if winner_ctx is winner else winner
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        audits = [
+            row
+            for row in _audit_rows(conn)
+            if row["action"] == "release:publish" and row["target"] == "scene:knowledge_qa@race"
+        ]
+    ok_rows = [row for row in audits if row["result"] == "ok"]
+    denied_rows = [row for row in audits if row["result"] == "denied"]
+    assert len(ok_rows) == 1 and len(denied_rows) == 1
+    _assert_audit(
+        ok_rows[0],
+        ctx=winner_ctx,
+        action="release:publish",
+        target="scene:knowledge_qa@race",
+        result="ok",
+        payload={"status": "active"},
+    )
+    _assert_audit(
+        denied_rows[0],
+        ctx=loser_ctx,
+        action="release:publish",
+        target="scene:knowledge_qa@race",
+        result="denied",
+        payload={"reason": "manifest_immutable"},
+    )
+
+    same_a = _ctx("admin", ("admin",), request_id="req-same-a", actor_id="actor-same-a")
+    same_b = _ctx("admin", ("admin",), request_id="req-same-b", actor_id="actor-same-b")
+    same_first: list[object] = []
+    same_second: list[object] = []
+    locker = psycopg.connect(migrated_temp_db)
+    try:
+        locker.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"nexa:release:{TENANT}:knowledge_qa:same",),
+        )
+
+        async def publish_same(ctx: SecurityContext, bucket: list[object]) -> None:
+            try:
+                bucket.append(
+                    await releases.publish_release(
+                        ctx,
+                        scene_id="knowledge_qa",
+                        scene_version="same",
+                        manifest={"side": "same"},
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                bucket.append(exc)
+
+        task_a = asyncio.create_task(publish_same(same_a, same_first))
+        task_b = asyncio.create_task(publish_same(same_b, same_second))
+        await asyncio.sleep(0.2)
+        locker.commit()
+    finally:
+        locker.close()
+    await asyncio.gather(task_a, task_b)
+    assert not isinstance(same_first[0], Exception)
+    assert not isinstance(same_second[0], Exception)
+    stored_same = await store.get_scene_release(TENANT, "knowledge_qa", "same")
+    assert stored_same is not None
+    assert stored_same.updated_at >= stored_same.created_at
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        same_audits = [
+            row
+            for row in _audit_rows(conn)
+            if row["action"] == "release:publish" and row["target"] == "scene:knowledge_qa@same"
+        ]
+    assert {row["request_id"] for row in same_audits} == {"req-same-a", "req-same-b"}
+    assert all(row["result"] == "ok" for row in same_audits)
 
     await releases.publish_release(
-        admin, scene_id="knowledge_qa", scene_version="act", manifest={"a": 1}, status="draft"
+        winner, scene_id="knowledge_qa", scene_version="act", manifest={"a": 1}, status="draft"
     )
+    activate_ctx = _ctx("admin", ("admin",), request_id="req-act", actor_id="actor-act")
+    retire_ctx = _ctx("admin", ("admin",), request_id="req-ret", actor_id="actor-ret")
     activate_out: list[object] = []
     retire_out: list[object] = []
 
     async def activate() -> None:
         try:
             activate_out.append(
-                await releases.activate_release(admin, scene_id="knowledge_qa", scene_version="act")
+                await releases.activate_release(
+                    activate_ctx, scene_id="knowledge_qa", scene_version="act"
+                )
             )
         except Exception as exc:  # noqa: BLE001
             activate_out.append(exc)
@@ -782,20 +905,143 @@ async def test_concurrent_publish_and_activate_retire_races(migrated_temp_db: st
     async def retire() -> None:
         try:
             retire_out.append(
-                await releases.retire_release(admin, scene_id="knowledge_qa", scene_version="act")
+                await releases.retire_release(
+                    retire_ctx, scene_id="knowledge_qa", scene_version="act"
+                )
             )
         except Exception as exc:  # noqa: BLE001
             retire_out.append(exc)
 
-    await asyncio.gather(activate(), retire())
+    locker = psycopg.connect(migrated_temp_db)
+    try:
+        locker.execute(
+            """
+            SELECT status FROM control.scene_releases
+            WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+            FOR UPDATE
+            """,
+            (TENANT, "knowledge_qa", "act"),
+        )
+        activate_task = asyncio.create_task(activate())
+        await asyncio.sleep(0.2)
+        retire_task = asyncio.create_task(retire())
+        await asyncio.sleep(0.2)
+        locker.commit()
+    finally:
+        locker.close()
+    await asyncio.gather(activate_task, retire_task)
     current = await store.get_scene_release(TENANT, "knowledge_qa", "act")
     assert current is not None
+    assert current.status in {"active", "retired"}
     if current.status == "retired":
-        if activate_out and not isinstance(activate_out[0], Exception):
+        assert not isinstance(retire_out[0], Exception)
+        if not isinstance(activate_out[0], Exception):
             later = await store.get_scene_release(TENANT, "knowledge_qa", "act")
             assert later is not None and later.status == "retired"
-    elif current.status == "active":
+    else:
         assert not isinstance(activate_out[0], Exception)
+        assert isinstance(retire_out[0], Exception)
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        act_audits = [
+            row
+            for row in _audit_rows(conn)
+            if row["target"] == "scene:knowledge_qa@act"
+            and row["action"] in {"release:activate", "release:retire"}
+        ]
+    assert {row["request_id"] for row in act_audits} <= {"req-publish-a", "req-act", "req-ret"}
+    assert any(row["request_id"] == "req-act" for row in act_audits)
+    assert any(row["request_id"] == "req-ret" for row in act_audits)
+
+
+async def test_activate_then_retire_and_retire_then_activate_are_serialized(
+    migrated_temp_db: str,
+) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+    releases, _, store, _ = _services(migrated_temp_db)
+    admin = _ctx("admin", ("admin",), request_id="req-seed")
+    activate_ctx = _ctx("admin", ("admin",), request_id="req-activate-first", actor_id="actor-a")
+    retire_ctx = _ctx("admin", ("admin",), request_id="req-retire-second", actor_id="actor-r")
+
+    await releases.publish_release(
+        admin, scene_id="knowledge_qa", scene_version="ord1", manifest={"a": 1}, status="draft"
+    )
+    original_get = store.get_scene_release
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_get(tenant_id: str, scene_id: str, scene_version: str):
+        record = await original_get(tenant_id, scene_id, scene_version)
+        if scene_version == "ord1" and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return record
+
+    store.get_scene_release = pause_get  # type: ignore[method-assign]
+    activate_task = asyncio.create_task(
+        releases.activate_release(activate_ctx, scene_id="knowledge_qa", scene_version="ord1")
+    )
+    await paused.wait()
+    retire_task = asyncio.create_task(
+        releases.retire_release(retire_ctx, scene_id="knowledge_qa", scene_version="ord1")
+    )
+    await asyncio.sleep(0.2)
+    resume.set()
+    activated = await activate_task
+    retired = await retire_task
+    store.get_scene_release = original_get  # type: ignore[method-assign]
+    assert activated.status == "active"
+    assert retired.status == "retired"
+    current = await store.get_scene_release(TENANT, "knowledge_qa", "ord1")
+    assert current is not None and current.status == "retired"
+
+    await releases.publish_release(
+        admin, scene_id="knowledge_qa", scene_version="ord2", manifest={"a": 1}, status="draft"
+    )
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_get_retire(tenant_id: str, scene_id: str, scene_version: str):
+        record = await original_get(tenant_id, scene_id, scene_version)
+        if scene_version == "ord2" and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return record
+
+    store.get_scene_release = pause_get_retire  # type: ignore[method-assign]
+    retire_first = asyncio.create_task(
+        releases.retire_release(retire_ctx, scene_id="knowledge_qa", scene_version="ord2")
+    )
+    await paused.wait()
+    activate_second = asyncio.create_task(
+        releases.activate_release(activate_ctx, scene_id="knowledge_qa", scene_version="ord2")
+    )
+    await asyncio.sleep(0.2)
+    resume.set()
+    retired_first = await retire_first
+    with pytest.raises(VersionConflict):
+        await activate_second
+    store.get_scene_release = original_get  # type: ignore[method-assign]
+    assert retired_first.status == "retired"
+    current = await store.get_scene_release(TENANT, "knowledge_qa", "ord2")
+    assert current is not None and current.status == "retired"
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        denied = [
+            row
+            for row in _audit_rows(conn)
+            if row["action"] == "release:activate"
+            and row["result"] == "denied"
+            and row["target"] == "scene:knowledge_qa@ord2"
+        ]
+    assert denied
+    _assert_audit(
+        denied[0],
+        ctx=activate_ctx,
+        action="release:activate",
+        target="scene:knowledge_qa@ord2",
+        result="denied",
+        payload={"reason": "retired_release"},
+    )
 
 
 async def test_published_manifest_stays_immutable_and_jsonb_roundtrip(
@@ -829,6 +1075,25 @@ async def test_published_manifest_stays_immutable_and_jsonb_roundtrip(
     assert stored is not None
     assert stored.status == "active"
     assert stored.manifest["n"] == 100000000000000000000
+
+    for version, value, expected in (
+        ("sci-pos", 1.2e20, 120000000000000000000),
+        ("sci-neg", -1.2e20, -120000000000000000000),
+        ("sci-mid", 1.25e17, 125000000000000000),
+        ("neg-zero", -0.0, 0.0),
+    ):
+        published = await releases.publish_release(
+            admin, scene_id="knowledge_qa", scene_version=version, manifest={"n": value}
+        )
+        assert published.manifest["n"] == expected
+        republished = await releases.publish_release(
+            admin, scene_id="knowledge_qa", scene_version=version, manifest={"n": value}
+        )
+        assert republished.manifest["n"] == expected
+        with pytest.raises(VersionConflict):
+            await releases.publish_release(
+                admin, scene_id="knowledge_qa", scene_version=version, manifest={"n": 2}
+            )
 
 
 async def test_cross_tenant_isolation_for_same_resource_names(migrated_temp_db: str) -> None:
@@ -868,4 +1133,325 @@ async def test_cross_tenant_isolation_for_same_resource_names(migrated_temp_db: 
     assert all(
         row["tenant_id"] == OTHER_TENANT and row["request_id"] == "req-other"
         for row in other_audits
+    )
+
+
+async def test_split_store_audit_rollback_and_nested_denied_persist(
+    migrated_temp_db: str,
+) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+        _insert_principal(conn, "employee", "employee")
+    control = PostgresControlRepository(migrated_temp_db)
+    audit = PostgresControlRepository(migrated_temp_db)
+    runs = PostgresRunRepository(migrated_temp_db)
+    policy = PolicyEngine(control)
+
+    class CommitFailStore(PostgresControlRepository):
+        async def run_in_control_write(self, tenant_id, fn):
+            async with await psycopg.AsyncConnection.connect(
+                self._database_url, row_factory=psycopg.rows.dict_row
+            ) as conn:
+                token = self._transaction.set(conn)
+                try:
+                    await fn(self)
+                    raise RuntimeError("forced commit failure")
+                finally:
+                    self._transaction.reset(token)
+
+    failing = CommitFailStore(migrated_temp_db)
+    failing_releases = ReleaseService(failing, runs, PolicyEngine(failing), audit)
+    admin = _ctx("admin", ("admin",), request_id="req-split-ok", actor_id="actor-split-ok")
+    with pytest.raises(RuntimeError, match="forced commit failure"):
+        await failing_releases.publish_release(
+            admin, scene_id="knowledge_qa", scene_version="split", manifest={"a": 1}
+        )
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        release = conn.execute(
+            """
+            SELECT 1 FROM control.scene_releases
+            WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+            """,
+            (TENANT, "knowledge_qa", "split"),
+        ).fetchone()
+        ok_audits = [
+            row
+            for row in _audit_rows(conn)
+            if row["request_id"] == "req-split-ok" and row["result"] == "ok"
+        ]
+    assert release is None
+    assert ok_audits == []
+
+    releases = ReleaseService(control, runs, policy, audit)
+    employee = _ctx(
+        "employee", ("employee",), request_id="req-nested-denied", actor_id="actor-nested"
+    )
+
+    async def outer(_store):
+        await releases.publish_release(
+            employee, scene_id="knowledge_qa", scene_version="nested", manifest={"a": 1}
+        )
+
+    with pytest.raises(AuthorizationError):
+        await control.run_in_control_write(TENANT, outer)
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        denied = [
+            row
+            for row in _audit_rows(conn)
+            if row["request_id"] == "req-nested-denied" and row["result"] == "denied"
+        ]
+        nested = conn.execute(
+            """
+            SELECT 1 FROM control.scene_releases
+            WHERE tenant_id = %s AND scene_version = %s
+            """,
+            (TENANT, "nested"),
+        ).fetchone()
+    assert nested is None
+    assert denied
+    _assert_audit(
+        denied[0],
+        ctx=employee,
+        action="release:publish",
+        target="scene:knowledge_qa@nested",
+        result="denied",
+        payload={"reason": "authorization_denied"},
+    )
+
+
+async def test_policy_revoke_committed_before_activate_write(migrated_temp_db: str) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+    releases, _, store, _ = _services(migrated_temp_db)
+    admin = _ctx("admin", ("admin",), request_id="req-policy", actor_id="actor-policy")
+    draft = await releases.publish_release(
+        admin, scene_id="knowledge_qa", scene_version="policy", manifest={"a": 1}, status="draft"
+    )
+    assert draft.status == "draft"
+
+    locker = psycopg.connect(migrated_temp_db)
+    try:
+        locker.execute(
+            """
+            SELECT policy_version FROM control.policies
+            WHERE tenant_id = %s AND active
+            FOR UPDATE
+            """,
+            (TENANT,),
+        )
+        task = asyncio.create_task(
+            releases.activate_release(admin, scene_id="knowledge_qa", scene_version="policy")
+        )
+        await asyncio.sleep(0.2)
+        locker.execute(
+            """
+            UPDATE control.policies
+            SET rules_jsonb = jsonb_set(rules_jsonb, '{rules}', '[]'::jsonb)
+            WHERE tenant_id = %s AND active
+            """,
+            (TENANT,),
+        )
+        locker.commit()
+    finally:
+        locker.close()
+    with pytest.raises(AuthorizationError):
+        await task
+    current = await store.get_scene_release(TENANT, "knowledge_qa", "policy")
+    assert current is not None and current.status == "draft"
+    with pytest.raises(AuthorizationError):
+        await releases.activate_release(admin, scene_id="knowledge_qa", scene_version="policy")
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        denied = [
+            row
+            for row in _audit_rows(conn)
+            if row["action"] == "release:activate" and row["result"] == "denied"
+        ]
+    assert denied
+    _assert_audit(
+        denied[0],
+        ctx=admin,
+        action="release:activate",
+        target="scene:knowledge_qa@policy",
+        result="denied",
+        payload={"reason": "authorization_denied"},
+    )
+
+
+async def test_register_kb_missing_key_preserves_committed_pointer(
+    migrated_temp_db: str,
+) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+    _, kbs, store, _ = _services(migrated_temp_db)
+    first = _ctx("admin", ("admin",), request_id="req-reg-a", actor_id="actor-reg-a")
+    second = _ctx("admin", ("admin",), request_id="req-reg-b", actor_id="actor-reg-b")
+    original = store.get_kb
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_get(tenant_id: str, kb_id: str):
+        record = await original(tenant_id, kb_id)
+        if kb_id == "company-policy" and record is None and not paused.is_set():
+            paused.set()
+            await resume.wait()
+            return await original(tenant_id, kb_id)
+        return record
+
+    store.get_kb = pause_get  # type: ignore[method-assign]
+    task_a = asyncio.create_task(kbs.register_kb(first, kb_id="company-policy", name="Policy-A"))
+    await paused.wait()
+    task_b = asyncio.create_task(kbs.register_kb(second, kb_id="company-policy", name="Policy-B"))
+    await asyncio.sleep(0.2)
+    resume.set()
+    await task_a
+    await task_b
+    store.get_kb = original  # type: ignore[method-assign]
+    await kbs.register_index_version(
+        first,
+        kb_id="company-policy",
+        index_version="v1",
+        embedding_model="bge-m3",
+        dim=1024,
+        status="active",
+    )
+    await kbs.switch_active_index(first, kb_id="company-policy", index_version="v1")
+    stale = await store.upsert_kb(
+        KBRecord(
+            TENANT,
+            "company-policy",
+            "Policy-A",
+            None,
+            (await store.get_kb(TENANT, "company-policy")).created_at,
+            (await store.get_kb(TENANT, "company-policy")).updated_at,
+        )
+    )
+    assert stale.active_index_version == "v1"
+    current = await store.get_kb(TENANT, "company-policy")
+    assert current is not None and current.active_index_version == "v1"
+
+
+async def test_port_retire_waits_for_uncommitted_pointer_switch(migrated_temp_db: str) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+    _, kbs, store, _ = _services(migrated_temp_db)
+    admin = _ctx("admin", ("admin",))
+    await kbs.register_kb(admin, kb_id="company-policy", name="Policy")
+    await kbs.register_index_version(
+        admin,
+        kb_id="company-policy",
+        index_version="v3",
+        embedding_model="bge-m3",
+        dim=1024,
+        status="active",
+    )
+    switcher = psycopg.connect(migrated_temp_db)
+    try:
+        switcher.execute(
+            """
+            SELECT kb_id FROM control.kbs
+            WHERE tenant_id = %s AND kb_id = %s
+            FOR UPDATE
+            """,
+            (TENANT, "company-policy"),
+        )
+        switcher.execute(
+            """
+            UPDATE control.kbs
+            SET active_index_version = 'v3'
+            WHERE tenant_id = %s AND kb_id = %s
+            """,
+            (TENANT, "company-policy"),
+        )
+        retire_task = asyncio.create_task(
+            store.update_kb_index_version_status(
+                TENANT,
+                "company-policy",
+                "v3",
+                "retired",
+                updated_at=datetime.now(UTC),
+            )
+        )
+        await asyncio.sleep(0.2)
+        assert not retire_task.done()
+        switcher.commit()
+    finally:
+        switcher.close()
+    retired = await retire_task
+    kb = await store.get_kb(TENANT, "company-policy")
+    version = await store.get_kb_index_version(TENANT, "company-policy", "v3")
+    assert kb is not None and version is not None
+    assert kb.active_index_version == "v3"
+    assert version.status == "active"
+    assert retired is None
+
+
+async def test_cross_tenant_active_refs_do_not_block_same_resource_names(
+    migrated_temp_db: str,
+) -> None:
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        _insert_principal(conn, "admin", "admin")
+        _insert_tenant(conn, OTHER_TENANT)
+        _insert_principal(conn, "admin", "admin", tenant_id=OTHER_TENANT)
+        _insert_run(
+            conn,
+            run_id="run-other-scene",
+            principal_id="admin",
+            scene_id="knowledge_qa",
+            scene_version="1",
+            index_key="company-policy",
+            index_version="v1",
+            status="running",
+            tenant_id=OTHER_TENANT,
+        )
+    releases, kbs, store, runs = _services(migrated_temp_db)
+    admin = _ctx("admin", ("admin",), request_id="req-default-retire", actor_id="actor-default")
+    await releases.publish_release(
+        admin, scene_id="knowledge_qa", scene_version="1", manifest={"tenant": "default"}
+    )
+    await kbs.register_kb(admin, kb_id="company-policy", name="Default KB")
+    await kbs.register_index_version(
+        admin,
+        kb_id="company-policy",
+        index_version="v1",
+        embedding_model="bge-m3",
+        dim=1024,
+        status="active",
+    )
+    assert await runs.count_active_snapshot_refs(TENANT, "scene", "knowledge_qa", "1") == 0
+    assert await runs.count_active_snapshot_refs(OTHER_TENANT, "scene", "knowledge_qa", "1") == 1
+    assert await runs.count_active_snapshot_refs(TENANT, "index", "company-policy", "v1") == 0
+    assert await runs.count_active_snapshot_refs(OTHER_TENANT, "index", "company-policy", "v1") == 1
+    retired_release = await releases.retire_release(
+        admin, scene_id="knowledge_qa", scene_version="1"
+    )
+    retired_index = await kbs.retire_index_version(
+        admin, kb_id="company-policy", index_version="v1"
+    )
+    assert retired_release.status == "retired"
+    assert retired_index.status == "retired"
+    with psycopg.connect(migrated_temp_db, autocommit=True) as conn:
+        audits = _audit_rows(conn)
+    release_ok = next(
+        row for row in audits if row["action"] == "release:retire" and row["result"] == "ok"
+    )
+    index_ok = next(
+        row
+        for row in audits
+        if row["action"] == "kb:retire_index_version" and row["result"] == "ok"
+    )
+    _assert_audit(
+        release_ok,
+        ctx=admin,
+        action="release:retire",
+        target="scene:knowledge_qa@1",
+        result="ok",
+        payload={"new_status": "retired", "active_refs": 0},
+    )
+    _assert_audit(
+        index_ok,
+        ctx=admin,
+        action="kb:retire_index_version",
+        target="kb:company-policy@v1",
+        result="ok",
+        payload={"new_status": "retired", "active_refs": 0},
     )

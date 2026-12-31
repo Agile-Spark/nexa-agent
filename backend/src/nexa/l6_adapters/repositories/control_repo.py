@@ -130,6 +130,48 @@ class PostgresControlRepository:
     def _lock_update(self) -> str:
         return " FOR UPDATE" if self._in_write_transaction() else ""
 
+    def _lock_share_row(self) -> str:
+        return " FOR SHARE" if self._in_write_transaction() else ""
+
+    async def _advisory_xact_lock(self, key: str) -> None:
+        if not self._in_write_transaction():
+            return
+        async with self._connection() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (key,),
+            )
+
+    async def _lock_release_key(self, tenant_id: str, scene_id: str, scene_version: str) -> None:
+        await self._advisory_xact_lock(f"nexa:release:{tenant_id}:{scene_id}:{scene_version}")
+
+    async def _lock_kb_key(self, tenant_id: str, kb_id: str) -> None:
+        if not self._in_write_transaction():
+            return
+        await self._advisory_xact_lock(f"nexa:kb:{tenant_id}:{kb_id}")
+        async with self._connection() as conn:
+            await conn.execute(
+                """
+                SELECT kb_id FROM control.kbs
+                WHERE tenant_id = %s AND kb_id = %s
+                FOR UPDATE
+                """,
+                (tenant_id, kb_id),
+            )
+
+    async def _with_kb_write_boundary[T](
+        self, tenant_id: str, kb_id: str, fn: Callable[[], Awaitable[T]]
+    ) -> T:
+        async def body() -> T:
+            await self._lock_kb_key(tenant_id, kb_id)
+            return await fn()
+
+        if self._in_write_transaction() or transition_connection(self._database_url) is not None:
+            if self._in_write_transaction():
+                return await body()
+            return await fn()
+        return await self.run_in_control_write(tenant_id, lambda _store: body())
+
     async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None:
         return await self._one("SELECT * FROM control.tenants WHERE tenant_id = %s", (tenant_id,))
 
@@ -454,6 +496,7 @@ class PostgresControlRepository:
     async def get_scene_release(
         self, tenant_id: str, scene_id: str, scene_version: str
     ) -> SceneReleaseRecord | None:
+        await self._lock_release_key(tenant_id, scene_id, scene_version)
         row = await self._one(
             """
             SELECT * FROM control.scene_releases
@@ -487,7 +530,10 @@ class PostgresControlRepository:
         return tuple(_scene_release(row) for row in rows)
 
     async def upsert_scene_release(self, record: SceneReleaseRecord) -> SceneReleaseRecord:
+        await self._lock_release_key(record.tenant_id, record.scene_id, record.scene_version)
         manifest = jsonb_canonical(dict(record.manifest))
+        created_at = record.created_at
+        updated_at = record.updated_at if record.updated_at >= created_at else created_at
         async with self._connection() as conn:
             row = await (
                 await conn.execute(
@@ -499,7 +545,11 @@ class PostgresControlRepository:
                     ON CONFLICT (tenant_id, scene_id, scene_version) DO UPDATE SET
                         manifest_jsonb = excluded.manifest_jsonb,
                         status = excluded.status,
-                        updated_at = excluded.updated_at
+                        updated_at = GREATEST(
+                            excluded.updated_at,
+                            control.scene_releases.created_at,
+                            control.scene_releases.updated_at
+                        )
                     WHERE control.scene_releases.status = 'draft'
                        OR (
                             control.scene_releases.status IN ('active', 'retiring')
@@ -518,8 +568,8 @@ class PostgresControlRepository:
                         record.scene_version,
                         Jsonb(manifest),
                         record.status,
-                        record.created_at,
-                        record.updated_at,
+                        created_at,
+                        updated_at,
                     ),
                 )
             ).fetchone()
@@ -536,12 +586,13 @@ class PostgresControlRepository:
         *,
         updated_at: datetime,
     ) -> SceneReleaseRecord | None:
+        await self._lock_release_key(tenant_id, scene_id, scene_version)
         async with self._connection() as conn:
             row = await (
                 await conn.execute(
                     """
                     UPDATE control.scene_releases
-                    SET status = %s, updated_at = %s
+                    SET status = %s, updated_at = GREATEST(%s, created_at, updated_at)
                     WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
                       AND (
                         (%s = 'active' AND status IN ('draft', 'active', 'retiring'))
@@ -567,6 +618,7 @@ class PostgresControlRepository:
         return _scene_release(row) if row is not None else None
 
     async def get_kb(self, tenant_id: str, kb_id: str) -> KBRecord | None:
+        await self._lock_kb_key(tenant_id, kb_id)
         row = await self._one(
             "SELECT * FROM control.kbs WHERE tenant_id = %s AND kb_id = %s" + self._lock_update(),
             (tenant_id, kb_id),
@@ -574,40 +626,53 @@ class PostgresControlRepository:
         return _kb(row) if row is not None else None
 
     async def upsert_kb(self, record: KBRecord) -> KBRecord:
-        async with self._connection() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO control.kbs (
-                        tenant_id, kb_id, name, active_index_version, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (tenant_id, kb_id) DO UPDATE SET
-                        name = excluded.name,
-                        active_index_version = excluded.active_index_version,
-                        updated_at = excluded.updated_at
-                    WHERE excluded.active_index_version IS NULL
-                       OR EXISTS (
-                            SELECT 1 FROM control.kb_index_versions AS version
-                            WHERE version.tenant_id = excluded.tenant_id
-                              AND version.kb_id = excluded.kb_id
-                              AND version.index_version = excluded.active_index_version
-                              AND version.status = 'active'
-                       )
-                    RETURNING *
-                    """,
-                    (
-                        record.tenant_id,
-                        record.kb_id,
-                        record.name,
-                        record.active_index_version,
-                        record.created_at,
-                        record.updated_at,
-                    ),
-                )
-            ).fetchone()
-        if row is None:
-            raise VersionConflict("kb pointer write rejected by current index status")
-        return _kb(row)
+        async def write() -> KBRecord:
+            created_at = record.created_at
+            updated_at = record.updated_at if record.updated_at >= created_at else created_at
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO control.kbs (
+                            tenant_id, kb_id, name, active_index_version, created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (tenant_id, kb_id) DO UPDATE SET
+                            name = excluded.name,
+                            active_index_version = CASE
+                                WHEN excluded.active_index_version IS NULL
+                                THEN control.kbs.active_index_version
+                                ELSE excluded.active_index_version
+                            END,
+                            updated_at = GREATEST(
+                                excluded.updated_at,
+                                control.kbs.created_at,
+                                control.kbs.updated_at
+                            )
+                        WHERE excluded.active_index_version IS NULL
+                           OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = excluded.tenant_id
+                                  AND version.kb_id = excluded.kb_id
+                                  AND version.index_version = excluded.active_index_version
+                                  AND version.status = 'active'
+                           )
+                        RETURNING *
+                        """,
+                        (
+                            record.tenant_id,
+                            record.kb_id,
+                            record.name,
+                            record.active_index_version,
+                            created_at,
+                            updated_at,
+                        ),
+                    )
+                ).fetchone()
+            if row is None:
+                raise VersionConflict("kb pointer write rejected by current index status")
+            return _kb(row)
+
+        return await self._with_kb_write_boundary(record.tenant_id, record.kb_id, write)
 
     async def set_kb_active_index_version(
         self,
@@ -617,40 +682,45 @@ class PostgresControlRepository:
         *,
         updated_at: datetime,
     ) -> KBRecord | None:
-        async with self._connection() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    UPDATE control.kbs
-                    SET active_index_version = %s, updated_at = %s
-                    WHERE tenant_id = %s AND kb_id = %s
-                      AND (
-                        %s::text IS NULL
-                        OR EXISTS (
-                            SELECT 1 FROM control.kb_index_versions AS version
-                            WHERE version.tenant_id = control.kbs.tenant_id
-                              AND version.kb_id = control.kbs.kb_id
-                              AND version.index_version = %s
-                              AND version.status = 'active'
-                        )
-                      )
-                    RETURNING *
-                    """,
-                    (
-                        active_index_version,
-                        updated_at,
-                        tenant_id,
-                        kb_id,
-                        active_index_version,
-                        active_index_version,
-                    ),
-                )
-            ).fetchone()
-        return _kb(row) if row is not None else None
+        async def write() -> KBRecord | None:
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        UPDATE control.kbs
+                        SET active_index_version = %s,
+                            updated_at = GREATEST(%s, created_at, updated_at)
+                        WHERE tenant_id = %s AND kb_id = %s
+                          AND (
+                            %s::text IS NULL
+                            OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = control.kbs.tenant_id
+                                  AND version.kb_id = control.kbs.kb_id
+                                  AND version.index_version = %s
+                                  AND version.status = 'active'
+                            )
+                          )
+                        RETURNING *
+                        """,
+                        (
+                            active_index_version,
+                            updated_at,
+                            tenant_id,
+                            kb_id,
+                            active_index_version,
+                            active_index_version,
+                        ),
+                    )
+                ).fetchone()
+            return _kb(row) if row is not None else None
+
+        return await self._with_kb_write_boundary(tenant_id, kb_id, write)
 
     async def get_kb_index_version(
         self, tenant_id: str, kb_id: str, index_version: str
     ) -> KBIndexVersionRecord | None:
+        await self._lock_kb_key(tenant_id, kb_id)
         row = await self._one(
             """
             SELECT * FROM control.kb_index_versions
@@ -683,43 +753,53 @@ class PostgresControlRepository:
         return tuple(_kb_index(row) for row in rows)
 
     async def upsert_kb_index_version(self, record: KBIndexVersionRecord) -> KBIndexVersionRecord:
-        async with self._connection() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    INSERT INTO control.kb_index_versions (
-                        tenant_id, kb_id, index_version, embedding_model, dim, status,
-                        created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (tenant_id, kb_id, index_version) DO UPDATE SET
-                        embedding_model = excluded.embedding_model,
-                        dim = excluded.dim,
-                        status = excluded.status,
-                        updated_at = excluded.updated_at
-                    WHERE control.kb_index_versions.status = 'building'
-                       OR (
-                            control.kb_index_versions.status = 'active'
-                            AND excluded.status = 'active'
-                            AND control.kb_index_versions.embedding_model = excluded.embedding_model
-                            AND control.kb_index_versions.dim = excluded.dim
-                       )
-                    RETURNING *
-                    """,
-                    (
-                        record.tenant_id,
-                        record.kb_id,
-                        record.index_version,
-                        record.embedding_model,
-                        record.dim,
-                        record.status,
-                        record.created_at,
-                        record.updated_at,
-                    ),
-                )
-            ).fetchone()
-        if row is None:
-            raise VersionConflict("kb index version write rejected by current status")
-        return _kb_index(row)
+        async def write() -> KBIndexVersionRecord:
+            created_at = record.created_at
+            updated_at = record.updated_at if record.updated_at >= created_at else created_at
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO control.kb_index_versions (
+                            tenant_id, kb_id, index_version, embedding_model, dim, status,
+                            created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (tenant_id, kb_id, index_version) DO UPDATE SET
+                            embedding_model = excluded.embedding_model,
+                            dim = excluded.dim,
+                            status = excluded.status,
+                            updated_at = GREATEST(
+                                excluded.updated_at,
+                                control.kb_index_versions.created_at,
+                                control.kb_index_versions.updated_at
+                            )
+                        WHERE control.kb_index_versions.status = 'building'
+                           OR (
+                                control.kb_index_versions.status = 'active'
+                                AND excluded.status = 'active'
+                                AND control.kb_index_versions.embedding_model
+                                    = excluded.embedding_model
+                                AND control.kb_index_versions.dim = excluded.dim
+                           )
+                        RETURNING *
+                        """,
+                        (
+                            record.tenant_id,
+                            record.kb_id,
+                            record.index_version,
+                            record.embedding_model,
+                            record.dim,
+                            record.status,
+                            created_at,
+                            updated_at,
+                        ),
+                    )
+                ).fetchone()
+            if row is None:
+                raise VersionConflict("kb index version write rejected by current status")
+            return _kb_index(row)
+
+        return await self._with_kb_write_boundary(record.tenant_id, record.kb_id, write)
 
     async def update_kb_index_version_status(
         self,
@@ -730,51 +810,56 @@ class PostgresControlRepository:
         *,
         updated_at: datetime,
     ) -> KBIndexVersionRecord | None:
-        async with self._connection() as conn:
-            row = await (
-                await conn.execute(
-                    """
-                    UPDATE control.kb_index_versions AS version
-                    SET status = %s, updated_at = %s
-                    WHERE version.tenant_id = %s
-                      AND version.kb_id = %s
-                      AND version.index_version = %s
-                      AND (
-                        (%s = 'active' AND version.status IN ('building', 'active'))
-                        OR (
-                            %s IN ('retiring', 'retired')
-                            AND version.status IN ('building', 'active', 'retiring', 'retired')
-                            AND NOT EXISTS (
-                                SELECT 1 FROM control.kbs AS kb
-                                WHERE kb.tenant_id = version.tenant_id
-                                  AND kb.kb_id = version.kb_id
-                                  AND kb.active_index_version = version.index_version
+        async def write() -> KBIndexVersionRecord | None:
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        UPDATE control.kb_index_versions AS version
+                        SET status = %s,
+                            updated_at = GREATEST(%s, version.created_at, version.updated_at)
+                        WHERE version.tenant_id = %s
+                          AND version.kb_id = %s
+                          AND version.index_version = %s
+                          AND (
+                            (%s = 'active' AND version.status IN ('building', 'active'))
+                            OR (
+                                %s IN ('retiring', 'retired')
+                                AND version.status IN ('building', 'active', 'retiring', 'retired')
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM control.kbs AS kb
+                                    WHERE kb.tenant_id = version.tenant_id
+                                      AND kb.kb_id = version.kb_id
+                                      AND kb.active_index_version = version.index_version
+                                )
                             )
-                        )
-                        OR (%s = 'building' AND version.status = 'building')
-                      )
-                    RETURNING *
-                    """,
-                    (
-                        status,
-                        updated_at,
-                        tenant_id,
-                        kb_id,
-                        index_version,
-                        status,
-                        status,
-                        status,
-                    ),
-                )
-            ).fetchone()
-        return _kb_index(row) if row is not None else None
+                            OR (%s = 'building' AND version.status = 'building')
+                          )
+                        RETURNING *
+                        """,
+                        (
+                            status,
+                            updated_at,
+                            tenant_id,
+                            kb_id,
+                            index_version,
+                            status,
+                            status,
+                            status,
+                        ),
+                    )
+                ).fetchone()
+            return _kb_index(row) if row is not None else None
+
+        return await self._with_kb_write_boundary(tenant_id, kb_id, write)
 
     async def get_active_policy(self, tenant_id: str) -> PolicyRecord | None:
         row = await self._one(
             """
             SELECT tenant_id, policy_version, rules_jsonb AS rules, active, created_at, updated_at
             FROM control.policies WHERE tenant_id = %s AND active
-            """,
+            """
+            + self._lock_share_row(),
             (tenant_id,),
         )
         return PolicyRecord(**row) if row is not None else None
@@ -806,8 +891,23 @@ class PostgresControlRepository:
             finally:
                 self._transaction.reset(transaction)
 
-    async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+    def _audit_params(
+        self, ctx: SecurityContext | None, event: Mapping[str, Any]
+    ) -> tuple[Any, ...]:
         tenant_id = ctx.tenant_id if ctx is not None else event["tenant_id"]
+        return (
+            tenant_id,
+            event["audit_id"],
+            event.get("principal_id"),
+            event.get("actor_id"),
+            event["action"],
+            event["target"],
+            event["result"],
+            event.get("request_id"),
+            Jsonb(event.get("payload_jsonb", {})),
+        )
+
+    async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
         await self._write(
             """
             INSERT INTO control.audit_logs (
@@ -815,15 +915,25 @@ class PostgresControlRepository:
                 result, request_id, payload_jsonb
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (
-                tenant_id,
-                event["audit_id"],
-                event.get("principal_id"),
-                event.get("actor_id"),
-                event["action"],
-                event["target"],
-                event["result"],
-                event.get("request_id"),
-                Jsonb(event.get("payload_jsonb", {})),
-            ),
+            self._audit_params(ctx, event),
         )
+
+    async def append_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        await self.append(ctx, event)
+
+    async def persist_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        try:
+            async with await psycopg.AsyncConnection.connect(
+                self._database_url, row_factory=dict_row
+            ) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO control.audit_logs (
+                        tenant_id, audit_id, principal_id, actor_id, action, target,
+                        result, request_id, payload_jsonb
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    self._audit_params(ctx, event),
+                )
+        except psycopg.Error as exc:
+            raise ControlStoreUnavailableError("认证存储不可用。") from exc

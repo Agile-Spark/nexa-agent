@@ -89,7 +89,8 @@ class MemoryPolicy:
 
 
 class MemoryControl:
-    def __init__(self) -> None:
+    def __init__(self, audit: MemoryAudit | None = None) -> None:
+        self.audit = audit if audit is not None else MemoryAudit()
         self.principals: dict[tuple[str, str], PrincipalRecord] = {
             ("tenant", "admin"): _principal("admin", roles=frozenset({"admin"})),
             ("tenant", "employee"): _principal("employee", roles=frozenset({"employee"})),
@@ -103,6 +104,12 @@ class MemoryControl:
 
     async def run_in_control_write(self, tenant_id: str, fn):
         return await fn(self)
+
+    async def append_audit(self, ctx, event) -> None:
+        await self.audit.append(ctx, event)
+
+    async def persist_audit(self, ctx, event) -> None:
+        await self.audit.append(ctx, event)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
         return self.principals.get((tenant_id, principal_id))
@@ -166,6 +173,16 @@ class MemoryControl:
         return self.kbs.get((tenant_id, kb_id))
 
     async def upsert_kb(self, record: KBRecord) -> KBRecord:
+        existing = self.kbs.get((record.tenant_id, record.kb_id))
+        if existing is not None and record.active_index_version is None:
+            record = KBRecord(
+                record.tenant_id,
+                record.kb_id,
+                record.name,
+                existing.active_index_version,
+                existing.created_at,
+                record.updated_at,
+            )
         self.kbs[(record.tenant_id, record.kb_id)] = record
         return record
 
@@ -267,14 +284,16 @@ class MemoryRuns:
 
 
 def _release_service() -> tuple[ReleaseService, MemoryControl, MemoryRuns, MemoryAudit]:
-    control, runs, audit = MemoryControl(), MemoryRuns(), MemoryAudit()
+    audit = MemoryAudit()
+    control, runs = MemoryControl(audit), MemoryRuns()
     return ReleaseService(control, runs, MemoryPolicy(), audit), control, runs, audit
 
 
 def _kb_service(
     *, default_kb_id: str | None = "company-policy"
 ) -> tuple[KBService, MemoryControl, MemoryRuns, MemoryAudit]:
-    control, runs, audit = MemoryControl(), MemoryRuns(), MemoryAudit()
+    audit = MemoryAudit()
+    control, runs = MemoryControl(audit), MemoryRuns()
     return (
         KBService(control, runs, MemoryPolicy(), audit, default_kb_id=default_kb_id),
         control,

@@ -10,7 +10,14 @@ from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import canonical_digest, jsonb_canonical, validate_json_input
 from nexa.contracts.security import SecurityContext
 
-from ._auth import authorize_admin, require_id, run_admin_write, utc_now, write_audit
+from ._auth import (
+    authorize_admin,
+    persist_denied_audit,
+    require_id,
+    run_admin_write,
+    utc_now,
+    write_audit,
+)
 
 _AUTH_ACTION = "admin:access"
 _AUTH_RESOURCE = "api:admin"
@@ -41,6 +48,7 @@ class ReleaseService:
 
     async def _authorize(
         self,
+        store: ControlStorePort,
         ctx: SecurityContext,
         *,
         scene_id: str,
@@ -50,9 +58,8 @@ class ReleaseService:
         target: str,
     ) -> SecurityContext:
         return await authorize_admin(
-            self._control_store,
+            store,
             self._policy_engine,
-            self._audit_log,
             ctx,
             action=_AUTH_ACTION,
             resource=_AUTH_RESOURCE,
@@ -63,6 +70,7 @@ class ReleaseService:
 
     async def _deny(
         self,
+        store: ControlStorePort,
         ctx: SecurityContext,
         *,
         action: str,
@@ -70,12 +78,11 @@ class ReleaseService:
         payload: Mapping[str, Any],
         error: Exception,
     ) -> None:
-        await write_audit(
-            self._audit_log,
+        await persist_denied_audit(
+            store,
             ctx,
             action=action,
             target=target,
-            result="denied",
             payload=payload,
         )
         raise error
@@ -89,9 +96,10 @@ class ReleaseService:
         manifest: Mapping[str, Any],
         status: Literal["draft", "active"] = "active",
     ) -> SceneReleaseRecord:
-        async def body() -> SceneReleaseRecord:
+        async def body(store: ControlStorePort) -> SceneReleaseRecord:
             target = f"scene:{scene_id}@{scene_version}"
             await self._authorize(
+                store,
                 ctx,
                 scene_id=scene_id,
                 scene_version=scene_version,
@@ -107,14 +115,13 @@ class ReleaseService:
                 raise ValueError("manifest must be a JSON object")
             validate_json_input(manifest)
             canonical_manifest = jsonb_canonical(dict(manifest))
-            existing = await self._control_store.get_scene_release(
-                ctx.tenant_id, scene_id, scene_version
-            )
+            existing = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
             now = utc_now()
             created_at = now
             if existing is not None:
                 if existing.status == "retired":
                     await self._deny(
+                        store,
                         ctx,
                         action="release:publish",
                         target=target,
@@ -126,6 +133,7 @@ class ReleaseService:
                         canonical_manifest
                     ):
                         await self._deny(
+                            store,
                             ctx,
                             action="release:publish",
                             target=target,
@@ -134,6 +142,7 @@ class ReleaseService:
                         )
                     if status == "draft":
                         await self._deny(
+                            store,
                             ctx,
                             action="release:publish",
                             target=target,
@@ -141,19 +150,37 @@ class ReleaseService:
                             error=VersionConflict("published scene release cannot return to draft"),
                         )
                 created_at = existing.created_at
-            record = await self._control_store.upsert_scene_release(
-                SceneReleaseRecord(
-                    tenant_id=ctx.tenant_id,
-                    scene_id=scene_id,
-                    scene_version=scene_version,
-                    manifest=canonical_manifest,
-                    status=status,
-                    created_at=created_at,
-                    updated_at=now,
+            if now < created_at:
+                now = created_at
+            try:
+                record = await store.upsert_scene_release(
+                    SceneReleaseRecord(
+                        tenant_id=ctx.tenant_id,
+                        scene_id=scene_id,
+                        scene_version=scene_version,
+                        manifest=canonical_manifest,
+                        status=status,
+                        created_at=created_at,
+                        updated_at=now,
+                    )
                 )
-            )
+            except VersionConflict as exc:
+                current = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
+                reason = "manifest_immutable"
+                if current is not None and current.status == "retired":
+                    reason = "retired_release"
+                elif current is not None and status == "draft" and current.status != "draft":
+                    reason = "published_cannot_draft"
+                await self._deny(
+                    store,
+                    ctx,
+                    action="release:publish",
+                    target=target,
+                    payload={"reason": reason},
+                    error=exc,
+                )
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="release:publish",
                 target=target,
@@ -167,9 +194,10 @@ class ReleaseService:
     async def activate_release(
         self, ctx: SecurityContext, *, scene_id: str, scene_version: str
     ) -> SceneReleaseRecord:
-        async def body() -> SceneReleaseRecord:
+        async def body(store: ControlStorePort) -> SceneReleaseRecord:
             target = f"scene:{scene_id}@{scene_version}"
             await self._authorize(
+                store,
                 ctx,
                 scene_id=scene_id,
                 scene_version=scene_version,
@@ -179,29 +207,27 @@ class ReleaseService:
             )
             require_id(scene_id, "scene_id")
             require_id(scene_version, "scene_version")
-            existing = await self._control_store.get_scene_release(
-                ctx.tenant_id, scene_id, scene_version
-            )
+            existing = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
             if existing is None:
                 raise ResourceNotFoundError("scene release not found")
             if existing.status == "retired":
                 await self._deny(
+                    store,
                     ctx,
                     action="release:activate",
                     target=target,
                     payload={"reason": "retired_release"},
                     error=VersionConflict("retired scene release cannot be activated"),
                 )
-            updated = await self._control_store.update_scene_release_status(
+            updated = await store.update_scene_release_status(
                 ctx.tenant_id, scene_id, scene_version, "active", updated_at=utc_now()
             )
             if updated is None:
-                current = await self._control_store.get_scene_release(
-                    ctx.tenant_id, scene_id, scene_version
-                )
+                current = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
                 if current is None:
                     raise ResourceNotFoundError("scene release not found")
                 await self._deny(
+                    store,
                     ctx,
                     action="release:activate",
                     target=target,
@@ -209,7 +235,7 @@ class ReleaseService:
                     error=VersionConflict("retired scene release cannot be activated"),
                 )
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="release:activate",
                 target=target,
@@ -223,9 +249,10 @@ class ReleaseService:
     async def retire_release(
         self, ctx: SecurityContext, *, scene_id: str, scene_version: str, force: bool = False
     ) -> SceneReleaseRecord:
-        async def body() -> SceneReleaseRecord:
+        async def body(store: ControlStorePort) -> SceneReleaseRecord:
             target = f"scene:{scene_id}@{scene_version}"
             await self._authorize(
+                store,
                 ctx,
                 scene_id=scene_id,
                 scene_version=scene_version,
@@ -235,14 +262,12 @@ class ReleaseService:
             )
             require_id(scene_id, "scene_id")
             require_id(scene_version, "scene_version")
-            existing = await self._control_store.get_scene_release(
-                ctx.tenant_id, scene_id, scene_version
-            )
+            existing = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
             if existing is None:
                 raise ResourceNotFoundError("scene release not found")
             if existing.status == "retired":
                 await write_audit(
-                    self._audit_log,
+                    store,
                     ctx,
                     action="release:retire",
                     target=target,
@@ -255,6 +280,7 @@ class ReleaseService:
             )
             if active_refs > 0 and not force:
                 await self._deny(
+                    store,
                     ctx,
                     action="release:retire",
                     target=target,
@@ -266,18 +292,16 @@ class ReleaseService:
                     error=ActiveReferencesError("active snapshot references exist"),
                 )
             new_status: SceneReleaseStatus = "retiring" if active_refs > 0 else "retired"
-            updated = await self._control_store.update_scene_release_status(
+            updated = await store.update_scene_release_status(
                 ctx.tenant_id, scene_id, scene_version, new_status, updated_at=utc_now()
             )
             if updated is None:
-                current = await self._control_store.get_scene_release(
-                    ctx.tenant_id, scene_id, scene_version
-                )
+                current = await store.get_scene_release(ctx.tenant_id, scene_id, scene_version)
                 if current is None:
                     raise ResourceNotFoundError("scene release not found")
                 raise VersionConflict("scene release status changed concurrently")
             await write_audit(
-                self._audit_log,
+                store,
                 ctx,
                 action="release:retire",
                 target=target,
@@ -293,6 +317,7 @@ class ReleaseService:
     ) -> SceneReleaseRecord | None:
         target = f"scene:{scene_id}@{scene_version}"
         await self._authorize(
+            self._control_store,
             ctx,
             scene_id=scene_id,
             scene_version=scene_version,
@@ -310,6 +335,7 @@ class ReleaseService:
         status: SceneReleaseStatus | None = None,
     ) -> tuple[SceneReleaseRecord, ...]:
         await self._authorize(
+            self._control_store,
             ctx,
             scene_id=scene_id or "*",
             scene_version="*",
