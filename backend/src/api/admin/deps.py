@@ -267,6 +267,14 @@ async def require_runs_read(request: Request, run_id: str) -> RunRecord:
         run = await service.get_run(ctx.tenant_id, run_id)
         if run is None:
             raise HTTPException(404, "run not found")
+        container = getattr(request.app.state, "nexa_container", None)
+        projection = container.chat_compat if container else None
+        if (
+            projection
+            and run.session_id is not None
+            and await projection.is_deleted(run.tenant_id, run.session_id, run.principal_id)
+        ):
+            raise HTTPException(404, "run not found")
         allowed = await auth_service(request).authorize(
             ctx,
             "runs:read",

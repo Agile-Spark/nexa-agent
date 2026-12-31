@@ -139,14 +139,14 @@ curl -fsS http://localhost:8080/api/health          # {"status":"ok"}
 
 ## 7. 升级
 
-先确认入库任务已经完成，然后停止旧版 API 和 Web。若还有指向同一数据库的其他旧版 API 或独立写入进程，一并停止。
+先确认入库任务已经完成，然后停止旧版 API、Web 和 Run 消费者。若还有指向同一数据库的其他旧版 API 或独立写入进程，一并停止。从未配置 Run 消费者的旧版升级时，从停止命令移除 `runtime-worker`。
 
 ```bash
 cd /opt/nexa-agent
-docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml stop web backend
+docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml stop web backend runtime-worker
 ```
 
-保持旧版停止，按第 9 节备份数据库和上传文件。随后更新 `payload/docker/.env` 的 `IMAGE_TAG`，并用目标版本的 `backend/alembic.ini` 和完整 `backend/migrations/` 替换服务器上的迁移文件。数据库须已安装 `vector`。
+保持旧版停止，按第 9 节备份数据库和上传文件。随后更新 `payload/docker/.env` 的 `IMAGE_TAG`，并把目标版本的 Compose 配置、`backend/alembic.ini` 和完整 `backend/migrations/` 更新到服务器。数据库须已安装 `vector`。
 
 ```bash
 docker compose --env-file payload/docker/.env -f payload/docker/docker-compose.yml pull backend web
@@ -193,10 +193,10 @@ tar czf data-uploads-$(date +%F).tar.gz data/uploads
 恢复数据库（**会覆盖现有数据，先停掉 backend，并先确认要覆盖的对象**）：
 
 ```bash
-docker compose -f payload/docker/docker-compose.yml stop backend
+docker compose -f payload/docker/docker-compose.yml stop backend runtime-worker
 docker compose -f payload/docker/docker-compose.yml exec -T db \
   sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < backup-2026-12-22.dump
-docker compose -f payload/docker/docker-compose.yml start backend
+docker compose -f payload/docker/docker-compose.yml up -d --no-build backend runtime-worker
 ```
 
 > 备份文件含知识库内容与会话，按敏感数据保管，不要提交仓库。

@@ -105,6 +105,8 @@ uv run alembic upgrade head && uv run python -m entrypoints.cli verify-db-baseli
 
 在 `backend/` 下执行上述命令前，先在当前 shell 中将 `DATABASE_URL` 导出为目标 PostgreSQL 的连接串，并在该库安装 `vector` 扩展。升级存量部署时，先停止所有旧 API 实例和后台写入任务，再执行 Alembic 与基线校验。默认 Compose 数据库仅在内部网络可达，请按 [Docker 部署步骤](../docs/docker.md#部署步骤) 或 [镜像升级步骤](../payload/RELEASE.md#7-升级) 从同一网络的临时容器执行这两项检查。
 
+API 就绪后，在同一环境的另一个终端运行 `uv run python -m entrypoints.worker`。该进程消费 `/chat` 和 `/runs` 提交的 Run，须使用同一 `DATABASE_URL`、`RAG_MODEL_CONFIG`、`RAG_CHAT_MODEL` 和知识绑定。
+
 新 API 启动时要求控制面位于 Alembic head，并在开放流量前补齐旧聊天会话需要的用户镜像、同步旧库中已撤销的存量会话。旧管理 API 和无租户列的聊天数据固定归 `default` 租户。
 
 启动时自动执行库内迁移（`ingest_bge_m3_1024.documents` / `chunks` / `schema_migrations`），可重复启动；若该 schema 里是旧版结构会报错并要求先清理。启动时还会把上次 worker 异常中断遗留的 `queued` / `processing` 文档置为 `failed`。

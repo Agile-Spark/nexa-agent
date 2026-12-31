@@ -1,4 +1,5 @@
-# 后端镜像：FastAPI 管理后台 + 入库 worker（由 API 按需 `python -m worker.ingestion` 拉起，同一镜像）。
+# 后端镜像：默认启动 FastAPI 管理后台，由 API 按需拉起入库 worker。
+# Nexa Run 消费者复用此镜像，启动命令为 python -m entrypoints.worker。
 # 构建上下文是 backend/，见 payload/docker/docker-compose.yml。
 #
 # TORCH_BACKEND：torch 的来源，传给 `uv pip install --torch-backend`。

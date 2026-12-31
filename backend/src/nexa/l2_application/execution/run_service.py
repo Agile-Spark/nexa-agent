@@ -14,6 +14,7 @@ from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
     ApprovalDecisionCommand,
     CandidateEvent,
+    ChatSessionRecord,
     CreateRunResult,
     EnqueueSpec,
     RunRecord,
@@ -82,6 +83,8 @@ class RunService:
         scene_version: str | None = None,
         session_id: str | None = None,
         idempotency_key: str | None = None,
+        chat_compat: bool = False,
+        legacy_chat_history: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
     ) -> CreateRunResult:
         versions = self.scenario_registry.get(scene_id, {})
         version = scene_version or next(iter(versions), None)
@@ -106,7 +109,11 @@ class RunService:
         scenario = versions.get(version) if version is not None else None
         if scenario is None:
             raise ResourceNotFoundError("scene version not found")
-        session = await self.session_service.ensure_session(ctx, session_id)
+        if chat_compat and session_id is not None:
+            # The repository checks ownership and can attach a visible legacy session atomically.
+            session = ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
+        else:
+            session = await self.session_service.ensure_session(ctx, session_id)
         run_id = f"run_{uuid4().hex}"
         manifest = scenario.manifest.document(scene_id, scenario.scene_version)
         snapshot = RunSnapshot(
@@ -125,6 +132,8 @@ class RunService:
             create_session=session_id is None,
             idempotency_key=idempotency_key,
             next_job=_advance_job(ctx.tenant_id, run_id, 0),
+            chat_compat=chat_compat,
+            legacy_chat_history=legacy_chat_history,
         )
         if result.created:
             await self.event_relay.notify_committed(result.events)

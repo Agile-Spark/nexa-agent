@@ -17,6 +17,7 @@ class NexaSettings:
     environment: str = "dev"
     database_url: str | None = None
     model_config_path: str | None = None
+    chat_model: str = "chat-default"
     enable_production_write_connectors: bool = False
     run_lease_ttl_seconds: float = 30.0
     lease_sweeper_interval_seconds: float = 15.0
@@ -25,6 +26,8 @@ class NexaSettings:
     event_relay_max_attempts: int = 5
     sse_heartbeat_interval_seconds: float = 15.0
     sse_poll_interval_seconds: float = 1.0
+
+    chat_compat_timeout_seconds: float = 60.0
 
     default_tenant_id: str = "default"
 
@@ -51,6 +54,7 @@ class NexaSettings:
             self.event_relay_interval_seconds,
             self.sse_heartbeat_interval_seconds,
             self.sse_poll_interval_seconds,
+            self.chat_compat_timeout_seconds,
         )
         if (
             any(not math.isfinite(value) or value <= 0 for value in intervals)
@@ -80,6 +84,7 @@ class NexaSettings:
             database_url=os.getenv("DATABASE_URL"),
             default_tenant_id=os.getenv("NEXA_DEFAULT_TENANT_ID", "default"),
             model_config_path=str(Path(model_config).expanduser()) if model_config else None,
+            chat_model=(model_setting("RAG_CHAT_MODEL") or "").strip() or "chat-default",
             embedding_provider=(model_setting("RAG_EMBEDDING_PROVIDER") or "").strip().lower()
             or "local",
             embedding_model=(model_setting("RAG_EMBEDDING_MODEL") or "").strip() or "bge-m3",
@@ -108,6 +113,7 @@ class NexaSettings:
                 os.getenv("NEXA_SSE_HEARTBEAT_INTERVAL_SECONDS", "15")
             ),
             sse_poll_interval_seconds=float(os.getenv("NEXA_SSE_POLL_INTERVAL_SECONDS", "1")),
+            chat_compat_timeout_seconds=float(os.getenv("NEXA_CHAT_COMPAT_TIMEOUT_SECONDS", "60")),
             enable_production_write_connectors=os.getenv(
                 "NEXA_ENABLE_PRODUCTION_WRITES", "false"
             ).lower()

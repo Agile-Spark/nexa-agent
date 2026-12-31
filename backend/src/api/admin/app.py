@@ -174,8 +174,10 @@ def create_app(
             replace(
                 NexaSettings.from_env(),
                 database_url=loaded.database_url,
+                chat_model=loaded.chat_model,
                 default_tenant_id="default",
-            )
+            ),
+            chat_schema=loaded.schema,
         )
         container = app.state.nexa_container
         app.state.run_service = container.run_service
@@ -269,6 +271,10 @@ def create_app(
     app.state.vector_store = None
     app.state.search = None
     app.state.search_lock = threading.Lock()
+    app.state.use_legacy_chat = any(
+        factory is not None
+        for factory in (agent_factory, chat_factory, rewrite_chat_factory, reranker_factory)
+    )
     app.state.chat_factory = chat_factory or default_chat
     app.state.rewrite_chat_factory = rewrite_chat_factory or default_rewrite_chat
     app.state.reranker_factory = reranker_factory or default_reranker
