@@ -1,15 +1,27 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from nexa.contracts.errors import AuthorizationError
+from nexa.contracts.errors import (
+    ActiveReferencesError,
+    AuthorizationError,
+    ResourceNotFoundError,
+    VersionConflict,
+)
 from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
 from nexa.contracts.run import validate_persistable_string
 from nexa.contracts.security import SecurityContext
+
+_DENIAL_ERRORS = (
+    AuthorizationError,
+    VersionConflict,
+    ActiveReferencesError,
+    ResourceNotFoundError,
+)
 
 
 def utc_now() -> datetime:
@@ -86,3 +98,23 @@ async def authorize_admin(
         )
         raise AuthorizationError("authorization denied")
     return effective
+
+
+async def run_admin_write[T](
+    control_store: ControlStorePort,
+    tenant_id: str,
+    fn: Callable[[], Awaitable[T]],
+) -> T:
+    denied: list[Exception] = []
+
+    async def body(_store: ControlStorePort) -> T | None:
+        try:
+            return await fn()
+        except _DENIAL_ERRORS as exc:
+            denied.append(exc)
+            return None
+
+    result = await control_store.run_in_control_write(tenant_id, body)
+    if denied:
+        raise denied[0]
+    return result  # type: ignore[return-value]

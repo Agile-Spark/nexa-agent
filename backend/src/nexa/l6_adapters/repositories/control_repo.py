@@ -13,8 +13,13 @@ from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
 from nexa.contracts.control import KBIndexVersionRecord, KBRecord, SceneReleaseRecord
-from nexa.contracts.errors import AccountConflictError, ControlStoreUnavailableError
+from nexa.contracts.errors import (
+    AccountConflictError,
+    ControlStoreUnavailableError,
+    VersionConflict,
+)
 from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.run import jsonb_canonical
 from nexa.contracts.security import (
     LEGACY_USER_ID_PATTERN,
     AuthSessionRecord,
@@ -31,7 +36,7 @@ def _scene_release(row: DictRow) -> SceneReleaseRecord:
         tenant_id=row["tenant_id"],
         scene_id=row["scene_id"],
         scene_version=row["scene_version"],
-        manifest=dict(row["manifest_jsonb"] or {}),
+        manifest=jsonb_canonical(dict(row["manifest_jsonb"] or {})),
         status=row["status"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -114,6 +119,17 @@ class PostgresControlRepository:
         async with self._connection() as conn:
             await conn.execute(statement, params)
 
+    def _in_write_transaction(self) -> bool:
+        return self._transaction.get() is not None
+
+    def _lock_share(self) -> str:
+        if self._in_write_transaction() or transition_connection(self._database_url) is not None:
+            return " FOR SHARE"
+        return ""
+
+    def _lock_update(self) -> str:
+        return " FOR UPDATE" if self._in_write_transaction() else ""
+
     async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None:
         return await self._one("SELECT * FROM control.tenants WHERE tenant_id = %s", (tenant_id,))
 
@@ -138,9 +154,10 @@ class PostgresControlRepository:
         return tuple(_principal(row) for row in rows)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
-        statement = "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
-        if transition_connection(self._database_url) is not None:
-            statement += " FOR SHARE"
+        statement = (
+            "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
+            + self._lock_share()
+        )
         row = await self._one(statement, (tenant_id, principal_id))
         return _principal(row) if row is not None else None
 
@@ -441,7 +458,8 @@ class PostgresControlRepository:
             """
             SELECT * FROM control.scene_releases
             WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
-            """,
+            """
+            + self._lock_update(),
             (tenant_id, scene_id, scene_version),
         )
         return _scene_release(row) if row is not None else None
@@ -469,6 +487,7 @@ class PostgresControlRepository:
         return tuple(_scene_release(row) for row in rows)
 
     async def upsert_scene_release(self, record: SceneReleaseRecord) -> SceneReleaseRecord:
+        manifest = jsonb_canonical(dict(record.manifest))
         async with self._connection() as conn:
             row = await (
                 await conn.execute(
@@ -481,20 +500,31 @@ class PostgresControlRepository:
                         manifest_jsonb = excluded.manifest_jsonb,
                         status = excluded.status,
                         updated_at = excluded.updated_at
+                    WHERE control.scene_releases.status = 'draft'
+                       OR (
+                            control.scene_releases.status IN ('active', 'retiring')
+                            AND control.scene_releases.manifest_jsonb = excluded.manifest_jsonb
+                            AND excluded.status <> 'draft'
+                            AND NOT (
+                                control.scene_releases.status = 'retiring'
+                                AND excluded.status = 'draft'
+                            )
+                       )
                     RETURNING *
                     """,
                     (
                         record.tenant_id,
                         record.scene_id,
                         record.scene_version,
-                        Jsonb(dict(record.manifest)),
+                        Jsonb(manifest),
                         record.status,
                         record.created_at,
                         record.updated_at,
                     ),
                 )
             ).fetchone()
-        assert row is not None
+        if row is None:
+            raise VersionConflict("scene release write rejected by current status or manifest")
         return _scene_release(row)
 
     async def update_scene_release_status(
@@ -513,16 +543,32 @@ class PostgresControlRepository:
                     UPDATE control.scene_releases
                     SET status = %s, updated_at = %s
                     WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+                      AND (
+                        (%s = 'active' AND status IN ('draft', 'active', 'retiring'))
+                        OR (%s = 'retiring' AND status IN ('draft', 'active', 'retiring'))
+                        OR (%s = 'retired' AND status IN ('draft', 'active', 'retiring', 'retired'))
+                        OR (%s = 'draft' AND status = 'draft')
+                      )
                     RETURNING *
                     """,
-                    (status, updated_at, tenant_id, scene_id, scene_version),
+                    (
+                        status,
+                        updated_at,
+                        tenant_id,
+                        scene_id,
+                        scene_version,
+                        status,
+                        status,
+                        status,
+                        status,
+                    ),
                 )
             ).fetchone()
         return _scene_release(row) if row is not None else None
 
     async def get_kb(self, tenant_id: str, kb_id: str) -> KBRecord | None:
         row = await self._one(
-            "SELECT * FROM control.kbs WHERE tenant_id = %s AND kb_id = %s",
+            "SELECT * FROM control.kbs WHERE tenant_id = %s AND kb_id = %s" + self._lock_update(),
             (tenant_id, kb_id),
         )
         return _kb(row) if row is not None else None
@@ -539,6 +585,14 @@ class PostgresControlRepository:
                         name = excluded.name,
                         active_index_version = excluded.active_index_version,
                         updated_at = excluded.updated_at
+                    WHERE excluded.active_index_version IS NULL
+                       OR EXISTS (
+                            SELECT 1 FROM control.kb_index_versions AS version
+                            WHERE version.tenant_id = excluded.tenant_id
+                              AND version.kb_id = excluded.kb_id
+                              AND version.index_version = excluded.active_index_version
+                              AND version.status = 'active'
+                       )
                     RETURNING *
                     """,
                     (
@@ -551,7 +605,8 @@ class PostgresControlRepository:
                     ),
                 )
             ).fetchone()
-        assert row is not None
+        if row is None:
+            raise VersionConflict("kb pointer write rejected by current index status")
         return _kb(row)
 
     async def set_kb_active_index_version(
@@ -569,9 +624,26 @@ class PostgresControlRepository:
                     UPDATE control.kbs
                     SET active_index_version = %s, updated_at = %s
                     WHERE tenant_id = %s AND kb_id = %s
+                      AND (
+                        %s::text IS NULL
+                        OR EXISTS (
+                            SELECT 1 FROM control.kb_index_versions AS version
+                            WHERE version.tenant_id = control.kbs.tenant_id
+                              AND version.kb_id = control.kbs.kb_id
+                              AND version.index_version = %s
+                              AND version.status = 'active'
+                        )
+                      )
                     RETURNING *
                     """,
-                    (active_index_version, updated_at, tenant_id, kb_id),
+                    (
+                        active_index_version,
+                        updated_at,
+                        tenant_id,
+                        kb_id,
+                        active_index_version,
+                        active_index_version,
+                    ),
                 )
             ).fetchone()
         return _kb(row) if row is not None else None
@@ -583,7 +655,8 @@ class PostgresControlRepository:
             """
             SELECT * FROM control.kb_index_versions
             WHERE tenant_id = %s AND kb_id = %s AND index_version = %s
-            """,
+            """
+            + self._lock_update(),
             (tenant_id, kb_id, index_version),
         )
         return _kb_index(row) if row is not None else None
@@ -623,6 +696,13 @@ class PostgresControlRepository:
                         dim = excluded.dim,
                         status = excluded.status,
                         updated_at = excluded.updated_at
+                    WHERE control.kb_index_versions.status = 'building'
+                       OR (
+                            control.kb_index_versions.status = 'active'
+                            AND excluded.status = 'active'
+                            AND control.kb_index_versions.embedding_model = excluded.embedding_model
+                            AND control.kb_index_versions.dim = excluded.dim
+                       )
                     RETURNING *
                     """,
                     (
@@ -637,7 +717,8 @@ class PostgresControlRepository:
                     ),
                 )
             ).fetchone()
-        assert row is not None
+        if row is None:
+            raise VersionConflict("kb index version write rejected by current status")
         return _kb_index(row)
 
     async def update_kb_index_version_status(
@@ -653,12 +734,37 @@ class PostgresControlRepository:
             row = await (
                 await conn.execute(
                     """
-                    UPDATE control.kb_index_versions
+                    UPDATE control.kb_index_versions AS version
                     SET status = %s, updated_at = %s
-                    WHERE tenant_id = %s AND kb_id = %s AND index_version = %s
+                    WHERE version.tenant_id = %s
+                      AND version.kb_id = %s
+                      AND version.index_version = %s
+                      AND (
+                        (%s = 'active' AND version.status IN ('building', 'active'))
+                        OR (
+                            %s IN ('retiring', 'retired')
+                            AND version.status IN ('building', 'active', 'retiring', 'retired')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM control.kbs AS kb
+                                WHERE kb.tenant_id = version.tenant_id
+                                  AND kb.kb_id = version.kb_id
+                                  AND kb.active_index_version = version.index_version
+                            )
+                        )
+                        OR (%s = 'building' AND version.status = 'building')
+                      )
                     RETURNING *
                     """,
-                    (status, updated_at, tenant_id, kb_id, index_version),
+                    (
+                        status,
+                        updated_at,
+                        tenant_id,
+                        kb_id,
+                        index_version,
+                        status,
+                        status,
+                        status,
+                    ),
                 )
             ).fetchone()
         return _kb_index(row) if row is not None else None
@@ -681,6 +787,19 @@ class PostgresControlRepository:
                 "SELECT pg_advisory_xact_lock(hashtextextended('nexa:accounts:' || %s, 0))",
                 (tenant_id,),
             )
+            transaction = self._transaction.set(conn)
+            try:
+                return await fn(self)
+            finally:
+                self._transaction.reset(transaction)
+
+    async def run_in_control_write[T](
+        self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
+    ) -> T:
+        del tenant_id
+        if self._transaction.get() is not None:
+            return await fn(self)
+        async with self._connection() as conn:
             transaction = self._transaction.set(conn)
             try:
                 return await fn(self)

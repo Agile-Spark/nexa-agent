@@ -513,6 +513,14 @@ def test_enums_errors_and_event_cursor_contracts():
         error = cls("message")
         assert isinstance(error, DomainError) and error.code == code and error.message == "message"
     assert issubclass(ActiveReferencesError, VersionConflict)
+    from nexa.contracts.run import jsonb_canonical
+
+    assert jsonb_canonical({"n": 1e20, "x": 1.0, "arr": [1e16, 1]}) == {
+        "n": 100000000000000000000,
+        "x": 1.0,
+        "arr": [10000000000000000, 1],
+    }
+    assert jsonb_canonical({"n": 1e20}) != {"n": 2}
 
 
 def test_admin_control_dtos_are_frozen():
@@ -643,6 +651,7 @@ def test_protocol_ports_and_scenario_signatures():
                 "revoke_principal_sessions": ["self", "tenant_id", "principal_id", "revoked_at"],
                 "get_active_policy": ["self", "tenant_id"],
                 "run_in_account_lock": ["self", "tenant_id", "fn"],
+                "run_in_control_write": ["self", "tenant_id", "fn"],
                 "get_scene_release": ["self", "tenant_id", "scene_id", "scene_version"],
                 "list_scene_releases": ["self", "tenant_id", "scene_id", "status"],
                 "upsert_scene_release": ["self", "record"],
@@ -852,6 +861,7 @@ def test_protocol_ports_and_scenario_signatures():
         "extensions": {"CredentialResolverPort": {}, "DataLifecyclePort": {}, "BudgetPort": {}},
     }
     (result_type,) = ControlStorePort.run_in_account_lock.__type_params__
+    (control_write_result,) = ControlStorePort.run_in_control_write.__type_params__
     protocol_annotations = {
         ControlStorePort: {
             "get_tenant": {"tenant_id": str, "return": Mapping[str, Any] | None},
@@ -912,6 +922,11 @@ def test_protocol_ports_and_scenario_signatures():
                 "tenant_id": str,
                 "fn": Callable[[ControlStorePort], Awaitable[result_type]],
                 "return": result_type,
+            },
+            "run_in_control_write": {
+                "tenant_id": str,
+                "fn": Callable[[ControlStorePort], Awaitable[control_write_result]],
+                "return": control_write_result,
             },
             "get_scene_release": {
                 "tenant_id": str,

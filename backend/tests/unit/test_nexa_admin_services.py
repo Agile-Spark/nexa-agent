@@ -101,6 +101,9 @@ class MemoryControl:
         self.kbs: dict[tuple[str, str], KBRecord] = {}
         self.indexes: dict[tuple[str, str, str], KBIndexVersionRecord] = {}
 
+    async def run_in_control_write(self, tenant_id: str, fn):
+        return await fn(self)
+
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
         return self.principals.get((tenant_id, principal_id))
 
@@ -442,3 +445,93 @@ async def test_kb_retire_default_alias_force_and_active_pointer():
     other_runs.set_refs("tenant", "index", "other", "v1", 0)
     await other.retire_index_version(ctx, kb_id="other", index_version="v1")
     assert other_runs.calls[-1][-1] == ()
+
+
+async def test_release_cannot_demote_active_or_rewrite_manifest():
+    service, control, _, audit = _release_service()
+    ctx = _ctx()
+    await service.publish_release(
+        ctx, scene_id="knowledge_qa", scene_version="1", manifest={"n": 1e20}
+    )
+    stored = control.releases[("tenant", "knowledge_qa", "1")]
+    assert stored.manifest["n"] == 100000000000000000000
+    republished = await service.publish_release(
+        ctx, scene_id="knowledge_qa", scene_version="1", manifest={"n": 1e20}
+    )
+    assert republished.status == "active"
+    with pytest.raises(VersionConflict):
+        await service.publish_release(
+            ctx,
+            scene_id="knowledge_qa",
+            scene_version="1",
+            manifest={"n": 1e20},
+            status="draft",
+        )
+    assert audit.events[-1]["result"] == "denied"
+    with pytest.raises(VersionConflict):
+        await service.publish_release(
+            ctx, scene_id="knowledge_qa", scene_version="1", manifest={"n": 2}
+        )
+    assert control.releases[("tenant", "knowledge_qa", "1")].status == "active"
+    assert control.releases[("tenant", "knowledge_qa", "1")].manifest["n"] == 100000000000000000000
+
+
+async def test_kb_pointer_and_index_status_constraints():
+    service, control, runs, audit = _kb_service()
+    ctx = _ctx()
+    await service.register_kb(ctx, kb_id="company-policy", name="Policy")
+    await service.register_index_version(
+        ctx,
+        kb_id="company-policy",
+        index_version="v1",
+        embedding_model="bge-m3",
+        dim=1024,
+    )
+    with pytest.raises(VersionConflict):
+        await service.register_kb(
+            ctx, kb_id="company-policy", name="Policy", active_index_version="v1"
+        )
+    await service.activate_index_version(ctx, kb_id="company-policy", index_version="v1")
+    await service.switch_active_index(ctx, kb_id="company-policy", index_version="v1")
+    with pytest.raises(VersionConflict):
+        await service.register_index_version(
+            ctx,
+            kb_id="company-policy",
+            index_version="v1",
+            embedding_model="other-model",
+            dim=8,
+            status="building",
+        )
+    current = await control.get_kb_index_version("tenant", "company-policy", "v1")
+    assert current is not None
+    assert current.status == "active"
+    assert current.embedding_model == "bge-m3"
+    assert current.dim == 1024
+    await service.register_index_version(
+        ctx,
+        kb_id="company-policy",
+        index_version="v2",
+        embedding_model="bge-m3",
+        dim=1024,
+        status="active",
+    )
+    await service.switch_active_index(ctx, kb_id="company-policy", index_version="v2")
+    runs.set_refs("tenant", "index", "company-policy", "v1", 1)
+    retiring = await service.retire_index_version(
+        ctx, kb_id="company-policy", index_version="v1", force=True
+    )
+    assert retiring.status == "retiring"
+    with pytest.raises(VersionConflict):
+        await service.register_index_version(
+            ctx,
+            kb_id="company-policy",
+            index_version="v1",
+            embedding_model="bge-m3",
+            dim=1024,
+            status="active",
+        )
+    with pytest.raises(VersionConflict):
+        await service.register_kb(
+            ctx, kb_id="company-policy", name="Policy", active_index_version="v1"
+        )
+    assert audit.events[-1]["result"] == "denied"

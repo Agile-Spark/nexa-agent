@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from decimal import Decimal
 from hashlib import sha256
 import json
 import math
@@ -76,6 +77,31 @@ def canonical_digest(payload: Mapping[str, Any]) -> str:
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()
+
+
+def jsonb_canonical(value: Any) -> Any:
+    """Normalize JSON to the representation PostgreSQL JSONB returns through json.loads."""
+
+    validate_json_input(value)
+    return _jsonb_canonical(value)
+
+
+def _jsonb_canonical(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonb_canonical(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonb_canonical(item) for item in value]
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        token = json.dumps(value, allow_nan=False)
+        number = Decimal(token)
+        if "." not in token and number == number.to_integral_value():
+            return int(number)
+        return json.loads(token)
+    raise ValueError("JSON values must be objects, arrays, strings, numbers, booleans, or null")
 
 
 @dataclass(frozen=True, slots=True)

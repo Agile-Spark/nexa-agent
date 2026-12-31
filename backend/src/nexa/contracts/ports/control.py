@@ -67,6 +67,10 @@ class ControlStorePort(Protocol):
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T: ...
 
+    async def run_in_control_write[T](
+        self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
+    ) -> T: ...
+
     async def get_scene_release(
         self, tenant_id: str, scene_id: str, scene_version: str
     ) -> SceneReleaseRecord | None: ...
