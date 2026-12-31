@@ -26,10 +26,10 @@ models:
   verify: auto
 
 effort:
-  spec: medium
+  spec: high
   design: high
-  plan: medium
-  implement: medium
+  plan: high
+  implement: high
   review: high
 
 approval_required_paths: [migrations/, auth/, .github/, backend/src/rag_agent/infrastructure/db/, backend/src/rag_agent/identity/, backend/src/api/admin/routers/auth.py]
