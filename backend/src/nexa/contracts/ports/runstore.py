@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Protocol
 
@@ -63,6 +63,16 @@ class RunStorePort(RunReaderPort, Protocol):
     ) -> tuple[ResumeSignal, ...]: ...
     async def list_expired_running_runs(self) -> tuple[StaleRunCandidate, ...]: ...
     async def recover_stalled_queued_jobs(self, stalled_seconds: float) -> int: ...
+
+    async def count_active_snapshot_refs(
+        self,
+        tenant_id: str,
+        ref_kind: str,
+        ref_key: str,
+        ref_version: str,
+        *,
+        alias_ref_keys: Sequence[str] = (),
+    ) -> int: ...
 
 
 class ApprovalStorePort(Protocol):

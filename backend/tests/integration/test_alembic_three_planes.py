@@ -1,3 +1,4 @@
+import ast
 import os
 import subprocess
 import sys
@@ -173,6 +174,99 @@ def test_tenant_fk_and_uniqueness_guards(migrated_temp_db: str) -> None:
         with pytest.raises(UniqueViolation):
             conn.execute(ledger, ("default", "op2"))
         conn.execute(ledger, ("b", "op1"))
+
+
+def test_0005_grant_migration_is_zero_ddl_and_app_role_can_write_control_tables(
+    temp_database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "migrations"
+        / "versions"
+        / "0005_grant_control_admin_writes.py"
+    ).read_text()
+    tree = ast.parse(source)
+    ddl = {"CREATE", "ALTER", "DROP"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            tokens = {part.strip(",()").upper() for part in node.value.replace(".", " ").split()}
+            assert tokens.isdisjoint(ddl), node.value
+    role = f"nexa_test_role_{uuid4().hex}"
+    role_name = sql.Identifier(role)
+    with psycopg.connect(temp_database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {}").format(role_name))
+        try:
+            monkeypatch.setenv("NEXA_DB_APP_ROLE", role)
+            upgrade_db(temp_database_url)
+            _alembic(temp_database_url, "upgrade", "head")
+            assert _alembic(temp_database_url, "current").strip() == f"{alembic_head()} (head)"
+            assert alembic_head() == "0005"
+            verify_db_baseline(temp_database_url)
+            conn.execute(sql.SQL("SET ROLE {}").format(role_name))
+            conn.execute(
+                """
+                INSERT INTO control.kbs(tenant_id, kb_id, name)
+                VALUES ('default', 'kb-grant', 'KB')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE control.kbs SET name = 'KB2'
+                WHERE tenant_id = 'default' AND kb_id = 'kb-grant'
+                """
+            )
+            assert conn.execute(
+                "SELECT name FROM control.kbs WHERE kb_id = 'kb-grant'"
+            ).fetchone() == ("KB2",)
+            conn.execute(
+                """
+                INSERT INTO control.kb_index_versions(
+                    tenant_id, kb_id, index_version, embedding_model, dim, status
+                ) VALUES ('default', 'kb-grant', 'v1', 'embedding', 1024, 'building')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE control.kb_index_versions SET status = 'active'
+                WHERE tenant_id = 'default' AND kb_id = 'kb-grant' AND index_version = 'v1'
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO control.scene_releases(
+                    tenant_id, scene_id, scene_version, manifest_jsonb, status
+                ) VALUES ('default', 'scene', '1', '{}'::jsonb, 'draft')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE control.scene_releases SET status = 'active'
+                WHERE tenant_id = 'default' AND scene_id = 'scene' AND scene_version = '1'
+                """
+            )
+            for statement in (
+                "DELETE FROM control.scene_releases WHERE scene_id = 'scene'",
+                "DELETE FROM control.kbs WHERE kb_id = 'kb-grant'",
+                "DELETE FROM control.kb_index_versions WHERE kb_id = 'kb-grant'",
+            ):
+                with pytest.raises(InsufficientPrivilege):
+                    conn.execute(statement)
+            conn.execute(
+                """
+                INSERT INTO control.audit_logs(tenant_id, audit_id, action, target, result)
+                VALUES ('default', 'audit-grant', 'test', 'target', 'ok')
+                """
+            )
+            for statement in (
+                "UPDATE control.audit_logs SET result = 'mutated' WHERE audit_id = 'audit-grant'",
+                "DELETE FROM control.audit_logs WHERE audit_id = 'audit-grant'",
+            ):
+                with pytest.raises(InsufficientPrivilege):
+                    conn.execute(statement)
+        finally:
+            conn.execute("RESET ROLE")
+            conn.execute(sql.SQL("DROP OWNED BY {}").format(role_name))
+            conn.execute(sql.SQL("DROP ROLE {}").format(role_name))
 
 
 def test_audit_role_and_owner_cannot_mutate(

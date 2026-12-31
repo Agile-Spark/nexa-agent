@@ -4,6 +4,13 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, Protocol
 
+from ..control import (
+    KBIndexStatus,
+    KBIndexVersionRecord,
+    KBRecord,
+    SceneReleaseRecord,
+    SceneReleaseStatus,
+)
 from ..security import AuthSessionRecord, PolicyRecord, PrincipalRecord, SecurityContext
 
 
@@ -59,6 +66,69 @@ class ControlStorePort(Protocol):
     async def run_in_account_lock[T](
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T: ...
+
+    async def get_scene_release(
+        self, tenant_id: str, scene_id: str, scene_version: str
+    ) -> SceneReleaseRecord | None: ...
+
+    async def list_scene_releases(
+        self,
+        tenant_id: str,
+        scene_id: str | None = None,
+        *,
+        status: SceneReleaseStatus | None = None,
+    ) -> tuple[SceneReleaseRecord, ...]: ...
+
+    async def upsert_scene_release(self, record: SceneReleaseRecord) -> SceneReleaseRecord: ...
+
+    async def update_scene_release_status(
+        self,
+        tenant_id: str,
+        scene_id: str,
+        scene_version: str,
+        status: SceneReleaseStatus,
+        *,
+        updated_at: datetime,
+    ) -> SceneReleaseRecord | None: ...
+
+    async def get_kb(self, tenant_id: str, kb_id: str) -> KBRecord | None: ...
+
+    async def upsert_kb(self, record: KBRecord) -> KBRecord: ...
+
+    async def set_kb_active_index_version(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        active_index_version: str | None,
+        *,
+        updated_at: datetime,
+    ) -> KBRecord | None: ...
+
+    async def get_kb_index_version(
+        self, tenant_id: str, kb_id: str, index_version: str
+    ) -> KBIndexVersionRecord | None: ...
+
+    async def list_kb_index_versions(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        *,
+        status: KBIndexStatus | None = None,
+    ) -> tuple[KBIndexVersionRecord, ...]: ...
+
+    async def upsert_kb_index_version(
+        self, record: KBIndexVersionRecord
+    ) -> KBIndexVersionRecord: ...
+
+    async def update_kb_index_version_status(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        index_version: str,
+        status: KBIndexStatus,
+        *,
+        updated_at: datetime,
+    ) -> KBIndexVersionRecord | None: ...
 
 
 class PolicyEnginePort(Protocol):

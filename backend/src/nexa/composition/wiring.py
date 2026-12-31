@@ -28,6 +28,7 @@ from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
 from ..l6_adapters.repositories.control_repo import PostgresControlRepository
 from ..l6_adapters.repositories.model_ledger import PostgresModelRunLedger
 from ..l6_adapters.repositories.run_repo import PostgresRunRepository
+from ..l2_application.admin import KBService, ReleaseService
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..x1_governance.api import X1GovernanceFacade
 from ..x1_governance.identity.clock import Clock
@@ -142,6 +143,7 @@ def build_container(
             clock=clock,
         )
     knowledge = None
+    release_service = kb_service = None
     run_store = job_queue = session_service = run_service = event_relay = lease_sweeper = (
         worker_runtime
     ) = pool = None
@@ -207,6 +209,11 @@ def build_container(
             lease_ttl_seconds=settings.run_lease_ttl_seconds,
             control_store=store,
         )
+        assert store is not None and policy is not None
+        release_service = ReleaseService(store, run_store, policy, store)
+        kb_service = KBService(
+            store, run_store, policy, store, default_kb_id=settings.knowledge_kb_id
+        )
         if role == "worker":
             lease_sweeper = LeaseSweeper(
                 run_store,
@@ -237,6 +244,8 @@ def build_container(
         job_queue=job_queue,
         session_service=session_service,
         run_service=run_service,
+        release_service=release_service,
+        kb_service=kb_service,
         event_relay=event_relay,
         lease_sweeper=lease_sweeper,
         worker_runtime=worker_runtime,

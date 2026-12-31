@@ -14,7 +14,9 @@ from typing import Any, Literal, get_type_hints
 import pytest
 
 from nexa.contracts import errors
+from nexa.contracts.control import KBIndexVersionRecord, KBRecord, SceneReleaseRecord
 from nexa.contracts.errors import (
+    ActiveReferencesError,
     ApprovalMismatch,
     DomainError,
     ReplayBlocked,
@@ -504,17 +506,74 @@ def test_enums_errors_and_event_cursor_contracts():
     for cls, code in (
         (StaleLease, "stale_lease"),
         (VersionConflict, "version_conflict"),
+        (ActiveReferencesError, "active_references_exist"),
         (ApprovalMismatch, "approval_mismatch"),
         (ReplayBlocked, "replay_blocked"),
     ):
         error = cls("message")
         assert isinstance(error, DomainError) and error.code == code and error.message == "message"
+    assert issubclass(ActiveReferencesError, VersionConflict)
+
+
+def test_admin_control_dtos_are_frozen():
+    now = datetime.now(UTC)
+    samples = {
+        SceneReleaseRecord: SceneReleaseRecord(
+            "tenant", "scene", "v1", {"prompt": "1"}, "active", now, now
+        ),
+        KBRecord: KBRecord("tenant", "kb", "Knowledge", "v1", now, now),
+        KBIndexVersionRecord: KBIndexVersionRecord(
+            "tenant", "kb", "v1", "bge-m3", 1024, "active", now, now
+        ),
+    }
+    expected = {
+        SceneReleaseRecord: {
+            "tenant_id": str,
+            "scene_id": str,
+            "scene_version": str,
+            "manifest": Mapping[str, Any],
+            "status": Literal["draft", "active", "retiring", "retired"],
+            "created_at": datetime,
+            "updated_at": datetime,
+        },
+        KBRecord: {
+            "tenant_id": str,
+            "kb_id": str,
+            "name": str,
+            "active_index_version": str | None,
+            "created_at": datetime,
+            "updated_at": datetime,
+        },
+        KBIndexVersionRecord: {
+            "tenant_id": str,
+            "kb_id": str,
+            "index_version": str,
+            "embedding_model": str,
+            "dim": int,
+            "status": Literal["building", "active", "retiring", "retired"],
+            "created_at": datetime,
+            "updated_at": datetime,
+        },
+    }
+    for cls, sample in samples.items():
+        assert is_dataclass(cls) and cls.__dataclass_params__.frozen
+        assert {field.name for field in fields(cls)} == set(expected[cls])
+        assert get_type_hints(cls) == expected[cls]
+        with pytest.raises(FrozenInstanceError):
+            setattr(sample, next(iter(expected[cls])), None)
     assert EventCursor.parse("run:3").format() == "run:3"
     with pytest.raises(ValueError):
         EventCursor.parse("bad")
 
 
 def test_protocol_ports_and_scenario_signatures():
+    from nexa.contracts.control import (
+        KBIndexStatus,
+        KBIndexVersionRecord,
+        KBRecord,
+        SceneReleaseRecord,
+        SceneReleaseStatus,
+    )
     from nexa.contracts.ports.connector_read import BizReadPort
     from nexa.contracts.ports.connector_write import BizWritePort
     from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
@@ -584,6 +643,37 @@ def test_protocol_ports_and_scenario_signatures():
                 "revoke_principal_sessions": ["self", "tenant_id", "principal_id", "revoked_at"],
                 "get_active_policy": ["self", "tenant_id"],
                 "run_in_account_lock": ["self", "tenant_id", "fn"],
+                "get_scene_release": ["self", "tenant_id", "scene_id", "scene_version"],
+                "list_scene_releases": ["self", "tenant_id", "scene_id", "status"],
+                "upsert_scene_release": ["self", "record"],
+                "update_scene_release_status": [
+                    "self",
+                    "tenant_id",
+                    "scene_id",
+                    "scene_version",
+                    "status",
+                    "updated_at",
+                ],
+                "get_kb": ["self", "tenant_id", "kb_id"],
+                "upsert_kb": ["self", "record"],
+                "set_kb_active_index_version": [
+                    "self",
+                    "tenant_id",
+                    "kb_id",
+                    "active_index_version",
+                    "updated_at",
+                ],
+                "get_kb_index_version": ["self", "tenant_id", "kb_id", "index_version"],
+                "list_kb_index_versions": ["self", "tenant_id", "kb_id", "status"],
+                "upsert_kb_index_version": ["self", "record"],
+                "update_kb_index_version_status": [
+                    "self",
+                    "tenant_id",
+                    "kb_id",
+                    "index_version",
+                    "status",
+                    "updated_at",
+                ],
             },
             "PolicyEnginePort": {"authorize": ["self", "ctx", "action", "resource", "attrs"]},
             "AuditLogPort": {"append": ["self", "ctx", "event"]},
@@ -625,6 +715,14 @@ def test_protocol_ports_and_scenario_signatures():
                 "list_unconsumed_signals": ["self", "tenant_id", "run_id", "limit"],
                 "list_expired_running_runs": ["self"],
                 "recover_stalled_queued_jobs": ["self", "stalled_seconds"],
+                "count_active_snapshot_refs": [
+                    "self",
+                    "tenant_id",
+                    "ref_kind",
+                    "ref_key",
+                    "ref_version",
+                    "alias_ref_keys",
+                ],
             },
             "ApprovalStorePort": {"record_approval_decision": ["self", "cmd"]},
             "OperationLedgerPort": {
@@ -815,6 +913,63 @@ def test_protocol_ports_and_scenario_signatures():
                 "fn": Callable[[ControlStorePort], Awaitable[result_type]],
                 "return": result_type,
             },
+            "get_scene_release": {
+                "tenant_id": str,
+                "scene_id": str,
+                "scene_version": str,
+                "return": SceneReleaseRecord | None,
+            },
+            "list_scene_releases": {
+                "tenant_id": str,
+                "scene_id": str | None,
+                "status": SceneReleaseStatus | None,
+                "return": tuple[SceneReleaseRecord, ...],
+            },
+            "upsert_scene_release": {
+                "record": SceneReleaseRecord,
+                "return": SceneReleaseRecord,
+            },
+            "update_scene_release_status": {
+                "tenant_id": str,
+                "scene_id": str,
+                "scene_version": str,
+                "status": SceneReleaseStatus,
+                "updated_at": datetime,
+                "return": SceneReleaseRecord | None,
+            },
+            "get_kb": {"tenant_id": str, "kb_id": str, "return": KBRecord | None},
+            "upsert_kb": {"record": KBRecord, "return": KBRecord},
+            "set_kb_active_index_version": {
+                "tenant_id": str,
+                "kb_id": str,
+                "active_index_version": str | None,
+                "updated_at": datetime,
+                "return": KBRecord | None,
+            },
+            "get_kb_index_version": {
+                "tenant_id": str,
+                "kb_id": str,
+                "index_version": str,
+                "return": KBIndexVersionRecord | None,
+            },
+            "list_kb_index_versions": {
+                "tenant_id": str,
+                "kb_id": str,
+                "status": KBIndexStatus | None,
+                "return": tuple[KBIndexVersionRecord, ...],
+            },
+            "upsert_kb_index_version": {
+                "record": KBIndexVersionRecord,
+                "return": KBIndexVersionRecord,
+            },
+            "update_kb_index_version_status": {
+                "tenant_id": str,
+                "kb_id": str,
+                "index_version": str,
+                "status": KBIndexStatus,
+                "updated_at": datetime,
+                "return": KBIndexVersionRecord | None,
+            },
         },
         PolicyEnginePort: {
             "authorize": {
@@ -886,6 +1041,14 @@ def test_protocol_ports_and_scenario_signatures():
             },
             "list_expired_running_runs": {"return": tuple[StaleRunCandidate, ...]},
             "recover_stalled_queued_jobs": {"stalled_seconds": float, "return": int},
+            "count_active_snapshot_refs": {
+                "tenant_id": str,
+                "ref_kind": str,
+                "ref_key": str,
+                "ref_version": str,
+                "alias_ref_keys": Sequence[str],
+                "return": int,
+            },
         },
         ApprovalStorePort: {
             "record_approval_decision": {
@@ -1091,6 +1254,12 @@ def test_protocol_ports_and_scenario_signatures():
             "password_hash",
             "updated_at",
         },
+        ("ControlStorePort", "list_scene_releases"): {"status"},
+        ("ControlStorePort", "update_scene_release_status"): {"updated_at"},
+        ("ControlStorePort", "set_kb_active_index_version"): {"updated_at"},
+        ("ControlStorePort", "list_kb_index_versions"): {"status"},
+        ("ControlStorePort", "update_kb_index_version_status"): {"updated_at"},
+        ("RunStorePort", "count_active_snapshot_refs"): {"alias_ref_keys"},
         ("RunStorePort", "create_run_with_snapshot"): {
             "snapshot",
             "session",
@@ -1115,6 +1284,9 @@ def test_protocol_ports_and_scenario_signatures():
             "scopes": None,
             "password_hash": None,
         },
+        ("ControlStorePort", "list_scene_releases"): {"scene_id": None, "status": None},
+        ("ControlStorePort", "list_kb_index_versions"): {"status": None},
+        ("RunStorePort", "count_active_snapshot_refs"): {"alias_ref_keys": ()},
         ("PolicyEnginePort", "authorize"): {"attrs": None},
         ("KnowledgeIndexPort", "search"): {
             "index_versions": None,

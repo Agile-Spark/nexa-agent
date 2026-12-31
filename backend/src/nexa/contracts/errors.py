@@ -27,6 +27,10 @@ class VersionConflict(DomainError):
     code = "version_conflict"
 
 
+class ActiveReferencesError(VersionConflict):
+    code = "active_references_exist"
+
+
 class ApprovalMismatch(DomainError):
     code = "approval_mismatch"
 

@@ -12,6 +12,7 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
+from nexa.contracts.control import KBIndexVersionRecord, KBRecord, SceneReleaseRecord
 from nexa.contracts.errors import AccountConflictError, ControlStoreUnavailableError
 from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.security import (
@@ -23,6 +24,42 @@ from nexa.contracts.security import (
     SecurityContext,
 )
 from nexa.l6_adapters.db.transition_transaction import transition_connection
+
+
+def _scene_release(row: DictRow) -> SceneReleaseRecord:
+    return SceneReleaseRecord(
+        tenant_id=row["tenant_id"],
+        scene_id=row["scene_id"],
+        scene_version=row["scene_version"],
+        manifest=dict(row["manifest_jsonb"] or {}),
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _kb(row: DictRow) -> KBRecord:
+    return KBRecord(
+        tenant_id=row["tenant_id"],
+        kb_id=row["kb_id"],
+        name=row["name"],
+        active_index_version=row["active_index_version"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _kb_index(row: DictRow) -> KBIndexVersionRecord:
+    return KBIndexVersionRecord(
+        tenant_id=row["tenant_id"],
+        kb_id=row["kb_id"],
+        index_version=row["index_version"],
+        embedding_model=row["embedding_model"],
+        dim=row["dim"],
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _principal(row: DictRow) -> PrincipalRecord:
@@ -396,6 +433,235 @@ class PostgresControlRepository:
             """,
             (revoked_at, tenant_id, principal_id),
         )
+
+    async def get_scene_release(
+        self, tenant_id: str, scene_id: str, scene_version: str
+    ) -> SceneReleaseRecord | None:
+        row = await self._one(
+            """
+            SELECT * FROM control.scene_releases
+            WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+            """,
+            (tenant_id, scene_id, scene_version),
+        )
+        return _scene_release(row) if row is not None else None
+
+    async def list_scene_releases(
+        self,
+        tenant_id: str,
+        scene_id: str | None = None,
+        *,
+        status: str | None = None,
+    ) -> tuple[SceneReleaseRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.scene_releases
+                    WHERE tenant_id = %s
+                      AND (%s::text IS NULL OR scene_id = %s)
+                      AND (%s::text IS NULL OR status = %s)
+                    ORDER BY updated_at DESC, created_at DESC, scene_version DESC
+                    """,
+                    (tenant_id, scene_id, scene_id, status, status),
+                )
+            ).fetchall()
+        return tuple(_scene_release(row) for row in rows)
+
+    async def upsert_scene_release(self, record: SceneReleaseRecord) -> SceneReleaseRecord:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO control.scene_releases (
+                        tenant_id, scene_id, scene_version, manifest_jsonb, status,
+                        created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, scene_id, scene_version) DO UPDATE SET
+                        manifest_jsonb = excluded.manifest_jsonb,
+                        status = excluded.status,
+                        updated_at = excluded.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        record.tenant_id,
+                        record.scene_id,
+                        record.scene_version,
+                        Jsonb(dict(record.manifest)),
+                        record.status,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+            ).fetchone()
+        assert row is not None
+        return _scene_release(row)
+
+    async def update_scene_release_status(
+        self,
+        tenant_id: str,
+        scene_id: str,
+        scene_version: str,
+        status: str,
+        *,
+        updated_at: datetime,
+    ) -> SceneReleaseRecord | None:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    UPDATE control.scene_releases
+                    SET status = %s, updated_at = %s
+                    WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+                    RETURNING *
+                    """,
+                    (status, updated_at, tenant_id, scene_id, scene_version),
+                )
+            ).fetchone()
+        return _scene_release(row) if row is not None else None
+
+    async def get_kb(self, tenant_id: str, kb_id: str) -> KBRecord | None:
+        row = await self._one(
+            "SELECT * FROM control.kbs WHERE tenant_id = %s AND kb_id = %s",
+            (tenant_id, kb_id),
+        )
+        return _kb(row) if row is not None else None
+
+    async def upsert_kb(self, record: KBRecord) -> KBRecord:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO control.kbs (
+                        tenant_id, kb_id, name, active_index_version, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, kb_id) DO UPDATE SET
+                        name = excluded.name,
+                        active_index_version = excluded.active_index_version,
+                        updated_at = excluded.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        record.tenant_id,
+                        record.kb_id,
+                        record.name,
+                        record.active_index_version,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+            ).fetchone()
+        assert row is not None
+        return _kb(row)
+
+    async def set_kb_active_index_version(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        active_index_version: str | None,
+        *,
+        updated_at: datetime,
+    ) -> KBRecord | None:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    UPDATE control.kbs
+                    SET active_index_version = %s, updated_at = %s
+                    WHERE tenant_id = %s AND kb_id = %s
+                    RETURNING *
+                    """,
+                    (active_index_version, updated_at, tenant_id, kb_id),
+                )
+            ).fetchone()
+        return _kb(row) if row is not None else None
+
+    async def get_kb_index_version(
+        self, tenant_id: str, kb_id: str, index_version: str
+    ) -> KBIndexVersionRecord | None:
+        row = await self._one(
+            """
+            SELECT * FROM control.kb_index_versions
+            WHERE tenant_id = %s AND kb_id = %s AND index_version = %s
+            """,
+            (tenant_id, kb_id, index_version),
+        )
+        return _kb_index(row) if row is not None else None
+
+    async def list_kb_index_versions(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        *,
+        status: str | None = None,
+    ) -> tuple[KBIndexVersionRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.kb_index_versions
+                    WHERE tenant_id = %s AND kb_id = %s
+                      AND (%s::text IS NULL OR status = %s)
+                    ORDER BY created_at DESC, index_version DESC
+                    """,
+                    (tenant_id, kb_id, status, status),
+                )
+            ).fetchall()
+        return tuple(_kb_index(row) for row in rows)
+
+    async def upsert_kb_index_version(self, record: KBIndexVersionRecord) -> KBIndexVersionRecord:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO control.kb_index_versions (
+                        tenant_id, kb_id, index_version, embedding_model, dim, status,
+                        created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, kb_id, index_version) DO UPDATE SET
+                        embedding_model = excluded.embedding_model,
+                        dim = excluded.dim,
+                        status = excluded.status,
+                        updated_at = excluded.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        record.tenant_id,
+                        record.kb_id,
+                        record.index_version,
+                        record.embedding_model,
+                        record.dim,
+                        record.status,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+            ).fetchone()
+        assert row is not None
+        return _kb_index(row)
+
+    async def update_kb_index_version_status(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        index_version: str,
+        status: str,
+        *,
+        updated_at: datetime,
+    ) -> KBIndexVersionRecord | None:
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    UPDATE control.kb_index_versions
+                    SET status = %s, updated_at = %s
+                    WHERE tenant_id = %s AND kb_id = %s AND index_version = %s
+                    RETURNING *
+                    """,
+                    (status, updated_at, tenant_id, kb_id, index_version),
+                )
+            ).fetchone()
+        return _kb_index(row) if row is not None else None
 
     async def get_active_policy(self, tenant_id: str) -> PolicyRecord | None:
         row = await self._one(

@@ -14,6 +14,7 @@ from ..contracts.ports.knowledge import KnowledgeIndexPort
 from ..contracts.ports.model_gateway import ModelGatewayPort
 from ..contracts.ports.queue import JobQueuePort
 from ..contracts.ports.runstore import EventStreamPort, RunStorePort
+from ..l2_application.admin import KBService, ReleaseService
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..l4_capabilities.tools import ToolExecutor, ToolRegistry
 from ..l6_adapters.repositories.chat_compat import PostgresChatCompatibility
@@ -73,6 +74,8 @@ class AppContainer:
     job_queue: JobQueuePort | None = None
     session_service: SessionService | None = None
     run_service: RunService | None = None
+    release_service: ReleaseService | None = None
+    kb_service: KBService | None = None
     event_relay: EventRelay | None = None
     lease_sweeper: LeaseSweeper | None = None
     worker_runtime: WorkerRuntime | None = None
