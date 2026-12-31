@@ -12,18 +12,18 @@ agents:
   spec: antigravity
   design: codex
   plan: antigravity
-  implement: codex
+  implement: cursor
   review: codex
-  verify: claude
+  verify: cursor
 
 models:
   intake: "deepseek-v4-1-flash-261214[1m]"
   spec: gemini-4-neon
   design: gpt-6.2-sol
   plan: gemini-4-neon
-  implement: gpt-6.2-sol
+  implement: auto
   review: gpt-6.2-sol
-  verify: "deepseek-v4-1-flash-261214[1m]"
+  verify: auto
 
 effort:
   spec: medium
