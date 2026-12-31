@@ -60,6 +60,7 @@ class ReleaseService:
         return await authorize_admin(
             store,
             self._policy_engine,
+            self._audit_log,
             ctx,
             action=_AUTH_ACTION,
             resource=_AUTH_RESOURCE,
@@ -79,7 +80,7 @@ class ReleaseService:
         error: Exception,
     ) -> None:
         await persist_denied_audit(
-            store,
+            self._audit_log,
             ctx,
             action=action,
             target=target,
@@ -180,7 +181,7 @@ class ReleaseService:
                     error=exc,
                 )
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="release:publish",
                 target=target,
@@ -235,7 +236,7 @@ class ReleaseService:
                     error=VersionConflict("retired scene release cannot be activated"),
                 )
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="release:activate",
                 target=target,
@@ -267,7 +268,7 @@ class ReleaseService:
                 raise ResourceNotFoundError("scene release not found")
             if existing.status == "retired":
                 await write_audit(
-                    store,
+                    self._audit_log,
                     ctx,
                     action="release:retire",
                     target=target,
@@ -301,7 +302,7 @@ class ReleaseService:
                     raise ResourceNotFoundError("scene release not found")
                 raise VersionConflict("scene release status changed concurrently")
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="release:retire",
                 target=target,

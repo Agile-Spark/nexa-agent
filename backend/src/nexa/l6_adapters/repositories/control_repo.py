@@ -30,6 +30,20 @@ from nexa.contracts.security import (
 )
 from nexa.l6_adapters.db.transition_transaction import transition_connection
 
+control_write_transaction: ContextVar[tuple[str, psycopg.AsyncConnection[DictRow]] | None] = (
+    ContextVar("control_write_transaction", default=None)
+)
+
+
+def control_write_connection(database_url: str) -> psycopg.AsyncConnection[DictRow] | None:
+    transaction = control_write_transaction.get()
+    if transaction is None:
+        return None
+    url, conn = transaction
+    if database_url != url:
+        raise ValueError("control write participants must use the same database")
+    return conn
+
 
 def _scene_release(row: DictRow) -> SceneReleaseRecord:
     return SceneReleaseRecord(
@@ -95,10 +109,17 @@ class PostgresControlRepository:
             "control_transaction", default=None
         )
 
+    def _shared_connection(self) -> psycopg.AsyncConnection[DictRow] | None:
+        return (
+            self._transaction.get()
+            or control_write_connection(self._database_url)
+            or transition_connection(self._database_url)
+        )
+
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
         try:
-            transaction = self._transaction.get() or transition_connection(self._database_url)
+            transaction = self._shared_connection()
             if transaction is not None:
                 yield transaction
             else:
@@ -120,12 +141,10 @@ class PostgresControlRepository:
             await conn.execute(statement, params)
 
     def _in_write_transaction(self) -> bool:
-        return self._transaction.get() is not None
+        return self._shared_connection() is not None
 
     def _lock_share(self) -> str:
-        if self._in_write_transaction() or transition_connection(self._database_url) is not None:
-            return " FOR SHARE"
-        return ""
+        return " FOR SHARE" if self._in_write_transaction() else ""
 
     def _lock_update(self) -> str:
         return " FOR UPDATE" if self._in_write_transaction() else ""
@@ -166,10 +185,8 @@ class PostgresControlRepository:
             await self._lock_kb_key(tenant_id, kb_id)
             return await fn()
 
-        if self._in_write_transaction() or transition_connection(self._database_url) is not None:
-            if self._in_write_transaction():
-                return await body()
-            return await fn()
+        if self._in_write_transaction():
+            return await body()
         return await self.run_in_control_write(tenant_id, lambda _store: body())
 
     async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None:
@@ -635,7 +652,16 @@ class PostgresControlRepository:
                         """
                         INSERT INTO control.kbs (
                             tenant_id, kb_id, name, active_index_version, created_at, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s)
+                        )
+                        SELECT %s, %s, %s, %s, %s, %s
+                        WHERE %s::text IS NULL
+                           OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = %s
+                                  AND version.kb_id = %s
+                                  AND version.index_version = %s
+                                  AND version.status = 'active'
+                           )
                         ON CONFLICT (tenant_id, kb_id) DO UPDATE SET
                             name = excluded.name,
                             active_index_version = CASE
@@ -665,6 +691,10 @@ class PostgresControlRepository:
                             record.active_index_version,
                             created_at,
                             updated_at,
+                            record.active_index_version,
+                            record.tenant_id,
+                            record.kb_id,
+                            record.active_index_version,
                         ),
                     )
                 ).fetchone()
@@ -864,6 +894,20 @@ class PostgresControlRepository:
         )
         return PolicyRecord(**row) if row is not None else None
 
+    def _publish_write_connection(
+        self, conn: psycopg.AsyncConnection[DictRow]
+    ) -> tuple[object, object | None]:
+        own = self._transaction.set(conn)
+        published = None
+        if control_write_transaction.get() is None:
+            published = control_write_transaction.set((self._database_url, conn))
+        return own, published
+
+    def _reset_write_connection(self, own: object, published: object | None) -> None:
+        if published is not None:
+            control_write_transaction.reset(published)
+        self._transaction.reset(own)
+
     async def run_in_account_lock[T](
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T:
@@ -872,24 +916,24 @@ class PostgresControlRepository:
                 "SELECT pg_advisory_xact_lock(hashtextextended('nexa:accounts:' || %s, 0))",
                 (tenant_id,),
             )
-            transaction = self._transaction.set(conn)
+            own, published = self._publish_write_connection(conn)
             try:
                 return await fn(self)
             finally:
-                self._transaction.reset(transaction)
+                self._reset_write_connection(own, published)
 
     async def run_in_control_write[T](
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T:
         del tenant_id
-        if self._transaction.get() is not None:
+        if self._shared_connection() is not None:
             return await fn(self)
         async with self._connection() as conn:
-            transaction = self._transaction.set(conn)
+            own, published = self._publish_write_connection(conn)
             try:
                 return await fn(self)
             finally:
-                self._transaction.reset(transaction)
+                self._reset_write_connection(own, published)
 
     def _audit_params(
         self, ctx: SecurityContext | None, event: Mapping[str, Any]
@@ -917,6 +961,9 @@ class PostgresControlRepository:
             """,
             self._audit_params(ctx, event),
         )
+
+    async def persist(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        await self.persist_audit(ctx, event)
 
     async def append_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
         await self.append(ctx, event)

@@ -69,6 +69,9 @@ class MemoryAudit:
     async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
         self.events.append(dict(event))
 
+    async def persist(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        self.events.append(dict(event))
+
 
 class MemoryPolicy:
     async def authorize(
@@ -346,6 +349,20 @@ async def test_release_publish_activate_and_immutability():
             ctx, scene_id="knowledge_qa", scene_version="1", manifest={"a": 1}
         )
     assert control.releases[("tenant", "knowledge_qa", "1")].status == "retired"
+
+
+async def test_release_publish_rejects_non_string_manifest_keys():
+    service, control, _, audit = _release_service()
+    ctx = _ctx()
+    with pytest.raises(ValueError, match="JSON object keys must be strings"):
+        await service.publish_release(
+            ctx,
+            scene_id="knowledge_qa",
+            scene_version="keys",
+            manifest={"nested": {"(1, 2)": "preserve", (1, 2): "overwrite"}},
+        )
+    assert control.releases == {}
+    assert audit.events == []
 
 
 async def test_release_retire_active_refs_force_and_idempotent():

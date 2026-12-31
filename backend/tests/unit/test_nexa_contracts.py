@@ -525,6 +525,10 @@ def test_enums_errors_and_event_cursor_contracts():
     assert jsonb_canonical({"n": 1.25e17}) == {"n": 125000000000000000}
     assert jsonb_canonical({"n": -0.0}) == {"n": 0.0}
     assert jsonb_canonical({"n": 1e20}) != {"n": 2}
+    with pytest.raises(ValueError, match="JSON object keys must be strings"):
+        jsonb_canonical({(1, 2): "overwrite", "(1, 2)": "preserve"})
+    with pytest.raises(ValueError, match="JSON object keys must be strings"):
+        jsonb_canonical({"nested": {(1, 2): "overwrite", "(1, 2)": "preserve"}})
 
 
 def test_admin_control_dtos_are_frozen():
@@ -691,7 +695,10 @@ def test_protocol_ports_and_scenario_signatures():
                 ],
             },
             "PolicyEnginePort": {"authorize": ["self", "ctx", "action", "resource", "attrs"]},
-            "AuditLogPort": {"append": ["self", "ctx", "event"]},
+            "AuditLogPort": {
+                "append": ["self", "ctx", "event"],
+                "persist": ["self", "ctx", "event"],
+            },
         },
         "runstore": {
             "RunReaderPort": {"get_run": ["self", "tenant_id", "run_id"]},
@@ -1016,7 +1023,12 @@ def test_protocol_ports_and_scenario_signatures():
                 "ctx": SecurityContext | None,
                 "event": Mapping[str, Any],
                 "return": type(None),
-            }
+            },
+            "persist": {
+                "ctx": SecurityContext | None,
+                "event": Mapping[str, Any],
+                "return": type(None),
+            },
         },
         RunReaderPort: {"get_run": {"tenant_id": str, "run_id": str, "return": RunRecord | None}},
         RunStorePort: {

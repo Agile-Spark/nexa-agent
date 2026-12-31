@@ -54,6 +54,7 @@ class KBService:
         return await authorize_admin(
             store,
             self._policy_engine,
+            self._audit_log,
             ctx,
             action="kb:write" if write else "kb:read",
             resource=f"kb:{kb_id}",
@@ -77,7 +78,7 @@ class KBService:
         error: Exception,
     ) -> None:
         await persist_denied_audit(
-            store,
+            self._audit_log,
             ctx,
             action=action,
             target=target,
@@ -161,7 +162,7 @@ class KBService:
                 )
             )
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="kb:register",
                 target=target,
@@ -260,7 +261,7 @@ class KBService:
                 )
             )
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="kb:register_index_version",
                 target=target,
@@ -316,7 +317,7 @@ class KBService:
                     error=VersionConflict("kb index version cannot be activated"),
                 )
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="kb:activate_index_version",
                 target=target,
@@ -366,7 +367,7 @@ class KBService:
                     raise ResourceNotFoundError("kb not found")
                 raise VersionConflict("only an active index version can become the kb pointer")
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="kb:switch_active_index",
                 target=target,
@@ -411,7 +412,7 @@ class KBService:
                 )
             if existing.status == "retired":
                 await write_audit(
-                    store,
+                    self._audit_log,
                     ctx,
                     action="kb:retire_index_version",
                     target=target,
@@ -459,7 +460,7 @@ class KBService:
                     )
                 raise VersionConflict("kb index version status changed concurrently")
             await write_audit(
-                store,
+                self._audit_log,
                 ctx,
                 action="kb:retire_index_version",
                 target=target,

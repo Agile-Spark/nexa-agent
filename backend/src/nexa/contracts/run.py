@@ -66,7 +66,10 @@ def validate_json_input(value: Any, *, max_depth: int | None = None) -> None:
             # Remove the container from the active path after visiting its children.
             stack.append((value, None))
             if isinstance(value, Mapping):
-                stack.extend((key, depth + 1) for key in value)
+                for key in value:
+                    if not isinstance(key, str):
+                        raise ValueError("JSON object keys must be strings")
+                    stack.append((key, depth + 1))
                 stack.extend((item, depth + 1) for item in value.values())
             else:
                 stack.extend((item, depth + 1) for item in value)
@@ -88,7 +91,9 @@ def jsonb_canonical(value: Any) -> Any:
 
 def _jsonb_canonical(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(key): _jsonb_canonical(item) for key, item in value.items()}
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("JSON object keys must be strings")
+        return {key: _jsonb_canonical(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonb_canonical(item) for item in value]
     if isinstance(value, bool) or value is None or isinstance(value, str):

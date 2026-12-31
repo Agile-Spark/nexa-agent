@@ -7,7 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from nexa.contracts.errors import AuthorizationError
-from nexa.contracts.ports.control import ControlStorePort, PolicyEnginePort
+from nexa.contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEnginePort
 from nexa.contracts.run import validate_persistable_string
 from nexa.contracts.security import SecurityContext
 
@@ -45,7 +45,7 @@ def _audit_event(
 
 
 async def write_audit(
-    store: ControlStorePort,
+    audit_log: AuditLogPort,
     ctx: SecurityContext,
     *,
     action: str,
@@ -53,21 +53,21 @@ async def write_audit(
     result: str,
     payload: Mapping[str, Any] | None = None,
 ) -> None:
-    await store.append_audit(
+    await audit_log.append(
         ctx,
         _audit_event(ctx, action=action, target=target, result=result, payload=payload),
     )
 
 
 async def persist_denied_audit(
-    store: ControlStorePort,
+    audit_log: AuditLogPort,
     ctx: SecurityContext,
     *,
     action: str,
     target: str,
     payload: Mapping[str, Any] | None = None,
 ) -> None:
-    await store.persist_audit(
+    await audit_log.persist(
         ctx,
         _audit_event(ctx, action=action, target=target, result="denied", payload=payload),
     )
@@ -76,6 +76,7 @@ async def persist_denied_audit(
 async def authorize_admin(
     control_store: ControlStorePort,
     policy_engine: PolicyEnginePort,
+    audit_log: AuditLogPort,
     ctx: SecurityContext,
     *,
     action: str,
@@ -101,7 +102,7 @@ async def authorize_admin(
             reason = "authorization_denied"
     if reason is not None:
         await persist_denied_audit(
-            control_store,
+            audit_log,
             ctx,
             action=audit_action,
             target=target,
