@@ -299,6 +299,8 @@ class TransitionCommand:
     result_payload: Mapping[str, Any] | None = None
     next_job: EnqueueSpec | None = None
     finalize_success: FinalizeSuccess | None = None
+    invalidated_approval_id: str | None = None
+    invalidated_approval_status: Literal["invalidated", "expired"] = "invalidated"
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,6 +395,8 @@ class ApprovalDraft:
     reason: str | None = None
     expires_at: datetime | None = None
     interrupt_id: str | None = None
+    supersedes_approval_id: str | None = None
+    supersedes_status: Literal["invalidated", "expired"] = "invalidated"
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +414,7 @@ class ScenarioRunContext:
     snapshot: RunSnapshot
     run_id: str
     session_id: str | None = None
+    lease: LeaseToken | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +435,8 @@ class ScenarioOutcome:
     result_payload: Mapping[str, Any] | None = None
     error_code: str | None = None
     finalize_success: FinalizeSuccess | None = None
+    invalidated_approval_id: str | None = None
+    invalidated_approval_status: Literal["invalidated", "expired"] = "invalidated"
 
 
 @dataclass(frozen=True, slots=True)

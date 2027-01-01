@@ -14,7 +14,12 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.security import PrincipalKind, SecurityContext
 from nexa.contracts.tool import ToolSpec
-from nexa.l4_capabilities.tools import ToolExecutor, ToolRegistry
+from nexa.l4_capabilities.tools import (
+    ToolExecutor,
+    ToolRegistry,
+    register_business_write_tools,
+)
+from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
 from nexa.x1_governance.audit.service import AuditService
 
 SPEC = ToolSpec(
@@ -217,3 +222,27 @@ async def test_tool_outcome_is_audited_even_if_cancellation_repeats(outcome, aud
     row = audit.append.await_args.args[1]
     assert row["result"] == audit_result
     assert row["action"] == "tool:execute:sample"
+
+
+def test_register_write_and_biz_create_ticket_spec():
+    registry = ToolRegistry()
+    handler = AsyncMock()
+    with pytest.raises(ValueError):
+        registry.register_write(SPEC, handler)
+    connector = FaultInjectableTicketConnector()
+    register_business_write_tools(registry, connector)
+    spec = registry.get("biz_create_ticket").spec
+    assert spec.version == "1"
+    assert spec.effect == "write"
+    assert spec.required_scopes == ("biz:ticket:write",)
+    assert spec.approval_policy == "always"
+    assert spec.supports_idempotency is True
+    assert spec.supports_lookup is True
+    assert spec.input_schema["additionalProperties"] is False
+    assert spec.output_schema["additionalProperties"] is False
+    assert registry.list_specs("write") == (spec,)
+    tool = registry.get("biz_create_ticket")
+    assert tool.write_command is not None
+    assert tool.target_validator is not None
+    with pytest.raises(ValueError):
+        register_business_write_tools(registry, connector)

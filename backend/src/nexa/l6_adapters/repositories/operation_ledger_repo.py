@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from typing import Any, Literal
+
+from psycopg import AsyncConnection
+from psycopg import Error as PostgresError
+from psycopg.errors import UniqueViolation
+from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
+
+from nexa.contracts.errors import (
+    ApprovalMismatch,
+    ControlStoreUnavailableError,
+    ReplayBlocked,
+    StaleLease,
+    VersionConflict,
+)
+from nexa.contracts.tool import (
+    OperationRecord,
+    ReserveDecision,
+    ReserveOperationRequest,
+    ReserveOperationResult,
+)
+
+_PAYLOAD_FIELDS = (
+    "run_id",
+    "logical_step",
+    "tool_name",
+    "tool_version",
+    "target_resource",
+    "canonical_args_hash",
+)
+_RECONCILE_STATUSES = frozenset({"intent", "in_flight", "unknown", "manual_review"})
+
+
+class PostgresOperationLedgerRepository:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool: AsyncConnectionPool | None = None,
+        read_only: bool = False,
+    ) -> None:
+        self.database_url = database_url
+        self.pool = pool
+        self._read_only = read_only
+
+    @asynccontextmanager
+    async def _conn(self) -> AsyncIterator[AsyncConnection[DictRow]]:
+        try:
+            if self.pool is not None:
+                async with self.pool.connection() as conn:
+                    yield conn
+            else:
+                async with await AsyncConnection.connect(
+                    self.database_url,
+                    row_factory=dict_row,
+                    options="-c search_path=runtime,public",
+                ) as conn:
+                    yield conn
+        except (PostgresError, PoolTimeout, PoolClosed, OSError) as exc:
+            raise ControlStoreUnavailableError("operation ledger unavailable") from exc
+
+    @staticmethod
+    def _record_from_row(row: Mapping[str, Any]) -> OperationRecord:
+        payload = row.get("result_payload")
+        return OperationRecord(
+            tenant_id=row["tenant_id"],
+            operation_id=row["operation_id"],
+            run_id=row["run_id"],
+            logical_step=row["logical_step"],
+            tool_name=row["tool_name"],
+            tool_version=row["tool_version"],
+            target_resource=row["target_resource"],
+            canonical_args_hash=row["canonical_args_hash"],
+            approval_id=row["approval_id"],
+            fencing_token=int(row["fencing_token"]),
+            status=row["status"],
+            updated_at=row["updated_at"],
+            provider_ref=row.get("provider_ref"),
+            result_payload=dict(payload) if payload is not None else None,
+        )
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise ReplayBlocked("operation ledger is read-only")
+
+    @staticmethod
+    def _assert_payload(existing: OperationRecord, req: ReserveOperationRequest) -> None:
+        if any(getattr(existing, field) != getattr(req, field) for field in _PAYLOAD_FIELDS):
+            raise ApprovalMismatch(
+                "operation id payload conflict",
+                detail={
+                    "reason": "operation_id_payload_conflict",
+                    "operation_id": req.operation_id,
+                },
+            )
+
+    @classmethod
+    def _existing_result(
+        cls, existing: OperationRecord, req: ReserveOperationRequest
+    ) -> ReserveOperationResult:
+        cls._assert_payload(existing, req)
+        if existing.status == "succeeded":
+            return ReserveOperationResult(ReserveDecision.REUSE, existing)
+        if existing.status in _RECONCILE_STATUSES:
+            return ReserveOperationResult(ReserveDecision.RECONCILE, existing)
+        if existing.status == "failed":
+            raise VersionConflict(
+                "operation already failed",
+                detail={"operation_id": req.operation_id, "status": "failed"},
+            )
+        raise VersionConflict(
+            "operation status is not reservable",
+            detail={"operation_id": req.operation_id, "status": existing.status},
+        )
+
+    async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None:
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(
+                    """SELECT * FROM runtime.operation_ledger
+                       WHERE tenant_id=%s AND operation_id=%s""",
+                    (tenant_id, operation_id),
+                )
+            ).fetchone()
+            return self._record_from_row(row) if row else None
+
+    async def _locked_operation(
+        self, conn: AsyncConnection[DictRow], tenant_id: str, operation_id: str
+    ) -> OperationRecord | None:
+        row = await (
+            await conn.execute(
+                """SELECT * FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s FOR UPDATE""",
+                (tenant_id, operation_id),
+            )
+        ).fetchone()
+        return self._record_from_row(row) if row else None
+
+    async def _check_lease(
+        self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
+    ) -> Mapping[str, Any]:
+        row = await (
+            await conn.execute(
+                """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
+                   FROM runtime.runs
+                   WHERE tenant_id=%s AND run_id=%s FOR SHARE""",
+                (req.tenant_id, req.run_id),
+            )
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] != "running"
+            or not row["lease_valid"]
+            or row["lease_owner"] != req.lease_owner
+            or int(row["fencing_token"]) != req.fencing_token
+        ):
+            raise StaleLease("stale lease or fencing token")
+        return row
+
+    async def _lock_approval(
+        self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
+    ) -> Mapping[str, Any] | None:
+        if req.approval_id:
+            return await (
+                await conn.execute(
+                    """SELECT *, (expires_at > clock_timestamp()) AS not_expired
+                       FROM runtime.approvals
+                       WHERE tenant_id=%s AND approval_id=%s FOR UPDATE""",
+                    (req.tenant_id, req.approval_id),
+                )
+            ).fetchone()
+        return await (
+            await conn.execute(
+                """SELECT *, (expires_at > clock_timestamp()) AS not_expired
+                   FROM runtime.approvals
+                   WHERE tenant_id=%s AND run_id=%s AND operation_id=%s
+                     AND status='approved'
+                   ORDER BY created_at DESC
+                   LIMIT 1
+                   FOR UPDATE""",
+                (req.tenant_id, req.run_id, req.operation_id),
+            )
+        ).fetchone()
+
+    @staticmethod
+    def _approval_mismatch(reason: str, approval_id: str | None) -> ApprovalMismatch:
+        detail: dict[str, Any] = {"reason": reason}
+        if approval_id is not None:
+            detail["approval_id"] = approval_id
+        return ApprovalMismatch("approval payload mismatch", detail=detail)
+
+    def _validate_approval(
+        self,
+        approval: Mapping[str, Any] | None,
+        req: ReserveOperationRequest,
+        run_row: Mapping[str, Any],
+    ) -> str:
+        approval_id = None if approval is None else approval["approval_id"]
+        if approval is None or approval["tenant_id"] != req.tenant_id:
+            raise self._approval_mismatch("approval_not_found", req.approval_id or approval_id)
+        if approval["status"] != "approved":
+            raise self._approval_mismatch("approval_not_approved", approval["approval_id"])
+        if not approval["not_expired"]:
+            raise self._approval_mismatch("approval_expired", approval["approval_id"])
+        if approval["run_id"] != req.run_id:
+            raise self._approval_mismatch("run_id_mismatch", approval["approval_id"])
+        if (
+            approval["principal_id"] != req.principal_id
+            or approval["principal_id"] != run_row["principal_id"]
+        ):
+            raise self._approval_mismatch("principal_mismatch", approval["approval_id"])
+        if approval["tool_name"] != req.tool_name or approval["tool_version"] != req.tool_version:
+            raise self._approval_mismatch("tool_mismatch", approval["approval_id"])
+        if approval["target_resource"] != req.target_resource:
+            raise self._approval_mismatch("target_resource_mismatch", approval["approval_id"])
+        if approval["canonical_args_hash"] != req.canonical_args_hash:
+            raise self._approval_mismatch("args_hash_mismatch", approval["approval_id"])
+        if approval["operation_id"] != req.operation_id:
+            raise self._approval_mismatch("operation_id_mismatch", approval["approval_id"])
+        return approval["approval_id"]
+
+    async def _consume_approval(
+        self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest, approval_id: str
+    ) -> None:
+        cur = await conn.execute(
+            """UPDATE runtime.approvals
+                  SET status = 'consumed', updated_at = clock_timestamp()
+                WHERE tenant_id = %s AND approval_id = %s AND run_id = %s
+                  AND status = 'approved' AND expires_at > clock_timestamp()""",
+            (req.tenant_id, approval_id, req.run_id),
+        )
+        if cur.rowcount != 1:
+            raise self._approval_mismatch("approval_cas_failed", approval_id)
+
+    async def _insert_in_flight(
+        self,
+        conn: AsyncConnection[DictRow],
+        req: ReserveOperationRequest,
+        consumed_approval_id: str | None,
+    ) -> OperationRecord:
+        row = await (
+            await conn.execute(
+                """INSERT INTO runtime.operation_ledger(
+                       tenant_id, operation_id, run_id, logical_step, tool_name, tool_version,
+                       target_resource, canonical_args_hash, approval_id, fencing_token, status
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'in_flight')
+                   RETURNING *""",
+                (
+                    req.tenant_id,
+                    req.operation_id,
+                    req.run_id,
+                    req.logical_step,
+                    req.tool_name,
+                    req.tool_version,
+                    req.target_resource,
+                    req.canonical_args_hash,
+                    consumed_approval_id,
+                    req.fencing_token,
+                ),
+            )
+        ).fetchone()
+        assert row is not None
+        return self._record_from_row(row)
+
+    async def _reserve_in_tx(
+        self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
+    ) -> ReserveOperationResult:
+        existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+        if existing is not None:
+            return self._existing_result(existing, req)
+        run_row = await self._check_lease(conn, req)
+        consumed_approval_id = None
+        if req.require_approval:
+            approval = await self._lock_approval(conn, req)
+            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            if existing is not None:
+                return self._existing_result(existing, req)
+            consumed_approval_id = self._validate_approval(approval, req, run_row)
+            await self._consume_approval(conn, req, consumed_approval_id)
+        else:
+            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            if existing is not None:
+                return self._existing_result(existing, req)
+        inserted = await self._insert_in_flight(conn, req, consumed_approval_id)
+        return ReserveOperationResult(
+            ReserveDecision.NEW, inserted, consumed_approval_id=consumed_approval_id
+        )
+
+    async def reserve_once(self, req: ReserveOperationRequest) -> ReserveOperationResult:
+        self._require_writable()
+        unique_violation = False
+        result: ReserveOperationResult | None = None
+        async with self._conn() as conn:
+            try:
+                async with conn.transaction():
+                    result = await self._reserve_in_tx(conn, req)
+            except UniqueViolation:
+                unique_violation = True
+        if unique_violation:
+            existing = await self.get_operation(req.tenant_id, req.operation_id)
+            if existing is not None:
+                return self._existing_result(existing, req)
+            raise VersionConflict(
+                "logical_step already reserved",
+                detail={"run_id": req.run_id, "logical_step": req.logical_step},
+            )
+        assert result is not None
+        return result
+
+    async def update_status(
+        self,
+        *,
+        tenant_id: str,
+        operation_id: str,
+        lease_owner: str,
+        fencing_token: int,
+        expected_statuses: tuple[str, ...],
+        next_status: Literal["in_flight", "succeeded", "failed", "unknown", "manual_review"],
+        provider_ref: str | None = None,
+        result_payload: Mapping[str, Any] | None = None,
+    ) -> OperationRecord:
+        self._require_writable()
+        async with self._conn() as conn:
+            async with conn.transaction():
+                current = await (
+                    await conn.execute(
+                        """SELECT * FROM runtime.operation_ledger
+                           WHERE tenant_id=%s AND operation_id=%s FOR UPDATE""",
+                        (tenant_id, operation_id),
+                    )
+                ).fetchone()
+                if current is None:
+                    raise VersionConflict(
+                        "operation status conflict",
+                        detail={"operation_id": operation_id},
+                    )
+                run_row = await (
+                    await conn.execute(
+                        """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
+                           FROM runtime.runs
+                           WHERE tenant_id=%s AND run_id=%s FOR UPDATE""",
+                        (tenant_id, current["run_id"]),
+                    )
+                ).fetchone()
+                if (
+                    run_row is None
+                    or run_row["status"] != "running"
+                    or run_row["lease_owner"] != lease_owner
+                    or int(run_row["fencing_token"]) != fencing_token
+                    or not run_row["lease_valid"]
+                ):
+                    raise StaleLease("stale lease or fencing token")
+                updated = await (
+                    await conn.execute(
+                        """UPDATE runtime.operation_ledger
+                              SET status=%s,
+                                  fencing_token=%s,
+                                  provider_ref=COALESCE(%s, provider_ref),
+                                  result_payload=COALESCE(%s, result_payload),
+                                  updated_at=clock_timestamp()
+                            WHERE tenant_id=%s AND operation_id=%s
+                              AND status = ANY(%s)
+                              AND fencing_token <= %s
+                            RETURNING *""",
+                        (
+                            next_status,
+                            fencing_token,
+                            provider_ref,
+                            Jsonb(dict(result_payload)) if result_payload is not None else None,
+                            tenant_id,
+                            operation_id,
+                            list(expected_statuses),
+                            fencing_token,
+                        ),
+                    )
+                ).fetchone()
+                if updated is None:
+                    raise VersionConflict(
+                        "operation status conflict",
+                        detail={"operation_id": operation_id},
+                    )
+                return self._record_from_row(updated)

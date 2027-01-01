@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from ..run import (
     ApprovalDecisionCommand,
@@ -17,6 +17,12 @@ from ..run import (
     StaleRunCandidate,
     TransitionCommand,
     TransitionResult,
+)
+from ..tool import (
+    ApprovalView,
+    OperationRecord,
+    ReserveOperationRequest,
+    ReserveOperationResult,
 )
 
 
@@ -73,16 +79,49 @@ class RunStorePort(RunReaderPort, Protocol):
         *,
         alias_ref_keys: Sequence[str] = (),
     ) -> int: ...
+    async def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalView | None: ...
+    async def list_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[ApprovalView, ...], int]: ...
 
 
 class ApprovalStorePort(Protocol):
     async def record_approval_decision(self, cmd: ApprovalDecisionCommand) -> TransitionResult: ...
+    async def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalView | None: ...
+    async def list_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[ApprovalView, ...], int]: ...
 
 
 class OperationLedgerPort(Protocol):
-    async def get_operation(self, tenant_id: str, operation_id: str): ...
-    async def reserve_once(self, record: Any): ...
-    async def update_status(self, record: Any): ...
+    async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None: ...
+    async def reserve_once(self, req: ReserveOperationRequest) -> ReserveOperationResult: ...
+    async def update_status(
+        self,
+        *,
+        tenant_id: str,
+        operation_id: str,
+        lease_owner: str,
+        fencing_token: int,
+        expected_statuses: tuple[str, ...],
+        next_status: Literal["in_flight", "succeeded", "failed", "unknown", "manual_review"],
+        provider_ref: str | None = None,
+        result_payload: Mapping[str, Any] | None = None,
+    ) -> OperationRecord: ...
 
 
 class EventStreamPort(Protocol):
