@@ -12,6 +12,7 @@ from nexa.contracts.errors import (
     CheckpointEncodingError,
     ControlStoreUnavailableError,
     DomainError,
+    KnowledgeStoreUnavailableError,
     ReplayBlocked,
 )
 from nexa.contracts.run import (
@@ -117,7 +118,10 @@ class LangGraphScenarioBridge:
                 finalize_success=finalizer,
             )
         except (DomainError, GraphRecursionError) as exc:
-            if isinstance(exc, (ReplayBlocked, ControlStoreUnavailableError)):
+            if ctx.mode == "offline_replay" and isinstance(
+                exc,
+                (ReplayBlocked, ControlStoreUnavailableError, KnowledgeStoreUnavailableError),
+            ):
                 raise
             code = exc.code if isinstance(exc, DomainError) else "graph_recursion_limit"
             # Discard writes that cannot be committed with the terminal event.

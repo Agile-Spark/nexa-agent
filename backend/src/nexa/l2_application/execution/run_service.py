@@ -12,6 +12,7 @@ from nexa.contracts.control import KBIndexVersionRecord
 from nexa.contracts.errors import (
     AuthorizationError,
     ControlStoreUnavailableError,
+    KnowledgeStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
@@ -629,12 +630,16 @@ class RunService:
                 target_checkpoint_id,
                 target_signal,
             )
-        except (ReplayBlocked, ControlStoreUnavailableError):
+        except (ReplayBlocked, ControlStoreUnavailableError, KnowledgeStoreUnavailableError):
             raise
         if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
             raise ReplayBlocked("offline replay is blocked")
         if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:
             raise ControlStoreUnavailableError("control store unavailable during offline replay")
+        if outcome.kind == "failed" and outcome.error_code == KnowledgeStoreUnavailableError.code:
+            raise KnowledgeStoreUnavailableError(
+                "knowledge store unavailable during offline replay"
+            )
         # Checkpoint writes stay in the DeferredPostgresSaver memory session and
         # are discarded with the replay call. Never flush, lease, or commit.
         return self._offline_result(

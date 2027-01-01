@@ -15,6 +15,7 @@ from nexa.composition.wiring import _jsonable_replay
 from nexa.contracts.errors import (
     AuthorizationError,
     ControlStoreUnavailableError,
+    KnowledgeStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
 )
@@ -186,6 +187,7 @@ async def test_replay_offline_keeps_business_failed_report(replay_service):
     [
         (ReplayBlocked.code, ReplayBlocked),
         (ControlStoreUnavailableError.code, ControlStoreUnavailableError),
+        (KnowledgeStoreUnavailableError.code, KnowledgeStoreUnavailableError),
     ],
 )
 async def test_replay_offline_reraises_blocked_and_store_failures(
@@ -214,7 +216,19 @@ def test_jsonable_replay_converts_mapping_proxy():
     )
     payload = _jsonable_replay(result)
     assert payload["result_payload"] == {"ok": 1, "nested": {"x": "y"}}
+    assert payload["source_status"] == "succeeded"
     json.dumps(payload, allow_nan=False)
+
+
+def test_jsonable_replay_rejects_non_string_keys_and_plain_value_objects():
+    with pytest.raises(TypeError, match="keys must be strings"):
+        _jsonable_replay({1: "first", "1": "second"})
+
+    class HasValue:
+        value = "scalar"
+
+    with pytest.raises(TypeError):
+        json.dumps(_jsonable_replay({"item": HasValue()}), allow_nan=False)
 
 
 def test_cli_verify_db_baseline_and_offline_replay_parsing(monkeypatch, capsys):
@@ -335,6 +349,40 @@ def test_cli_offline_replay_rejects_non_json_before_stdout(monkeypatch, capsys, 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err
+
+
+def test_cli_offline_replay_rejects_unpaired_surrogate_before_stdout(monkeypatch, capsys):
+    from entrypoints import cli
+
+    async def fake_replay(*args, **kwargs):
+        return {"answer": "\ud800"}
+
+    monkeypatch.setattr(
+        cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="postgresql://db")
+    )
+    monkeypatch.setattr(cli, "run_offline_replay", fake_replay)
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    assert cli.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+
+
+def test_cli_verify_db_baseline_keeps_legacy_argument_exits(monkeypatch, capsys):
+    from entrypoints import cli
+
+    monkeypatch.setattr(
+        cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="postgresql://db")
+    )
+    monkeypatch.setattr("nexa.composition.wiring.verify_db_baseline", lambda url: None)
+    monkeypatch.setattr("sys.argv", ["cli", "verify-db-baseline", "--"])
+    assert cli.main() == 0
+    assert "Database baseline verified." in capsys.readouterr().out
+
+    monkeypatch.setattr("sys.argv", ["cli", "verify-db-baseline", "--bad"])
+    assert cli.main() == 2
 
 
 def test_cli_offline_replay_business_failed_exits_zero(monkeypatch, capsys):

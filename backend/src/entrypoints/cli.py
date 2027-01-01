@@ -14,24 +14,42 @@ def main() -> int:
 
     from nexa.composition.wiring import verify_db_baseline
 
-    class _Parser(argparse.ArgumentParser):
+    def _cli_command(argv: list[str]) -> str | None:
+        for arg in argv:
+            if arg == "--":
+                continue
+            if arg.startswith("-"):
+                continue
+            return arg
+        return None
+
+    class _ReplayParser(argparse.ArgumentParser):
         def error(self, message: str) -> None:
             self.print_usage(sys.stderr)
             print(f"error: {message}", file=sys.stderr)
             raise SystemExit(1)
 
-    parser = _Parser(prog="python -m entrypoints.cli")
+    parser_cls = (
+        _ReplayParser if _cli_command(sys.argv[1:]) == "offline-replay" else argparse.ArgumentParser
+    )
+    parser = parser_cls(prog="python -m entrypoints.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("verify-db-baseline")
     replay = subparsers.add_parser("offline-replay")
     replay.add_argument("--tenant-id", required=True)
     replay.add_argument("--run-id", required=True)
     replay.add_argument("--checkpoint-id")
+    argv = list(sys.argv[1:])
+    # origin/main accepted a trailing `--` on the legacy positional command.
+    if _cli_command(argv) == "verify-db-baseline":
+        argv = [arg for arg in argv if arg != "--"]
     try:
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
     except SystemExit as exc:
         code = exc.code
-        return 0 if code in (0, None) else 1
+        if code in (0, None):
+            return 0
+        return code if isinstance(code, int) else 1
     try:
         settings = NexaSettings.from_env()
     except Exception as exc:
@@ -58,11 +76,12 @@ def main() -> int:
             )
         )
         payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
+        payload.encode("utf-8")
+        sys.stdout.write(payload)
+        sys.stdout.write("\n")
     except Exception as exc:
         print(str(exc) or exc.__class__.__name__, file=sys.stderr)
         return 1
-    sys.stdout.write(payload)
-    sys.stdout.write("\n")
     return 0
 
 

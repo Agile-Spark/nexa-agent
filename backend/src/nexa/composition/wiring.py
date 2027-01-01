@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from ..contracts.errors import ModelRequestError
+from ..contracts.errors import ModelRequestError, ReplayBlocked
 from ..contracts.model import ModelDeploymentSpec
 from ..contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
 from ..contracts.run import Scenario
@@ -220,6 +221,8 @@ def build_container(
             scenario_registry = {
                 scenario.scene_id: {scenario.scene_version: scenario} for scenario in scenarios
             }
+        elif replay:
+            _reject_live_bound_scenarios(scenario_registry)
         run_service = RunService(
             run_store,
             session_service,
@@ -301,15 +304,78 @@ def wire_offline_replay(settings=None, *, scenario_registry=None):
     return build_container("offline_replay", settings, scenario_registry=scenario_registry)
 
 
+_LIVE_WALK_SKIP_MODULES = (
+    "langgraph",
+    "langchain",
+    "langchain_core",
+    "pydantic",
+    "litellm",
+    "openai",
+    "httpx",
+    "psycopg",
+    "psycopg_pool",
+)
+
+
+def _scenario_children(obj: Any) -> tuple[Any, ...]:
+    if isinstance(obj, Mapping):
+        return tuple(obj.values())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return tuple(obj)
+    data = getattr(obj, "__dict__", None)
+    if isinstance(data, dict):
+        return tuple(data.values())
+    return ()
+
+
+def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
+    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+        return False
+    seen = seen if seen is not None else set()
+    ident = id(obj)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    module = getattr(type(obj), "__module__", "") or ""
+    if module.startswith(_LIVE_WALK_SKIP_MODULES):
+        return False
+    if isinstance(obj, (PostgresModelRunLedger, PlaceholderWritePort)):
+        return True
+    if isinstance(obj, ModelGateway) and obj._ledger._hook is not None:
+        return True
+    if isinstance(obj, KnowledgeService) and obj._audit is not None:
+        return True
+    if isinstance(obj, PostgresControlRepository) and not obj._read_only:
+        return True
+    return any(_binds_live_writes(child, seen) for child in _scenario_children(obj))
+
+
+def _reject_live_bound_scenarios(registry: Mapping[str, Mapping[str, Scenario]]) -> None:
+    for versions in registry.values():
+        for scenario in versions.values():
+            if _binds_live_writes(scenario):
+                raise ReplayBlocked(
+                    "offline replay refuses scenarios bound to live write dependencies"
+                )
+
+
 def _jsonable_replay(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(key): _jsonable_replay(item) for key, item in value.items()}
+        converted: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("offline replay JSON object keys must be strings")
+            converted[key] = _jsonable_replay(item)
+        return converted
     if is_dataclass(value) and not isinstance(value, type):
         return {field.name: _jsonable_replay(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, (list, tuple)):
         return [_jsonable_replay(item) for item in value]
-    if hasattr(value, "value") and not isinstance(value, (str, bytes)):
-        return value.value
+    if isinstance(value, Enum):
+        return _jsonable_replay(value.value)
+    if isinstance(value, str):
+        value.encode("utf-8")
+        return value
     return value
 
 

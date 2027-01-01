@@ -31,6 +31,7 @@ from nexa.contracts.errors import (
     ActiveReferencesError,
     AuthorizationError,
     ControlStoreUnavailableError,
+    KnowledgeStoreUnavailableError,
     ReplayBlocked,
     VersionConflict,
 )
@@ -477,6 +478,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
                 (TN, v1.scene_id),
             )
         retired_advanced = v1.advanced
+        retired_v2_advanced = v2.advanced
         await worker.run_service.submit_approval_decision(
             ctx,
             run_id=blocked_retired.run.run_id,
@@ -501,6 +503,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         assert event[0]["reason"] == "scene_release_retired"
         assert _signal_unconsumed(url, blocked_retired.run.run_id)
         assert v1.advanced == retired_advanced
+        assert v2.advanced == retired_v2_advanced
 
         with psycopg.connect(url) as conn:
             conn.execute(
@@ -510,6 +513,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
             )
         registry[v1.scene_id].pop("1")
         missing_advanced = v1.advanced
+        missing_v2_advanced = v2.advanced
         await worker.run_service.submit_approval_decision(
             ctx,
             run_id=missing.run.run_id,
@@ -529,6 +533,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         assert _blocked_event(url, missing.run.run_id)[0]["reason"] == "scene_artifact_missing"
         assert _signal_unconsumed(url, missing.run.run_id)
         assert v1.advanced == missing_advanced
+        assert v2.advanced == missing_v2_advanced
 
 
 async def test_offline_replay_runtime_check_cli_and_zero_writes(migrated_temp_db):
@@ -962,6 +967,25 @@ async def test_read_only_control_repo_ignores_live_transactions(migrated_temp_db
             ).fetchone()
             assert after["n"] == before["n"]
             await live.execute("ROLLBACK")
+
+            async def _inspect_account_lock(store):
+                async with store._connection() as nested:
+                    assert nested is not live
+                    row = await (await nested.execute("SHOW transaction_read_only")).fetchone()
+                    assert row["transaction_read_only"] == "on"
+                acquired = await (
+                    await live.execute(
+                        """SELECT pg_try_advisory_xact_lock(
+                               hashtextextended('nexa:accounts:' || %s, 0)
+                           ) AS locked""",
+                        (TN,),
+                    )
+                ).fetchone()
+                return acquired["locked"]
+
+            await live.execute("BEGIN")
+            assert await readonly.run_in_account_lock(TN, _inspect_account_lock) is True
+            await live.execute("ROLLBACK")
         finally:
             control_write_transaction.reset(write_token)
             transition_transaction.reset(token)
@@ -1041,3 +1065,204 @@ async def test_offline_replay_cli_propagates_graph_blocked_and_store_errors(
             ["cli", "offline-replay", "--tenant-id", TN, "--run-id", run_id],
         )
         assert await asyncio.to_thread(cli.main) == 1
+
+
+async def test_offline_replay_rejects_live_scenario_registry(migrated_temp_db, tmp_path):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """model_list:
+  - model_name: chat-default
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: offline
+      mock_response: "offline-replay-answer"
+""",
+        encoding="utf-8",
+    )
+    settings = NexaSettings(
+        database_url=url,
+        model_config_path=str(config),
+        embedding_provider="litellm",
+        chat_model="chat-default",
+    )
+    worker = wire_worker(settings)
+    async with worker.worker_runtime.open():
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="general_chat",
+            scene_version="1",
+            input_payload={"question": "queued-hello", "history": []},
+        )
+        queued_id = queued.run.run_id
+        before = _table_snapshot(url)
+        attempts_before = _model_attempts(url)
+        with pytest.raises(ReplayBlocked):
+            await worker.run_service.replay_offline(TN, queued_id)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            await run_offline_replay(
+                settings,
+                tenant_id=TN,
+                run_id=queued_id,
+                scenario_registry=worker.run_service.scenario_registry,
+            )
+        assert _model_attempts(url) == attempts_before
+        assert _table_snapshot(url) == before
+
+
+async def test_live_bridge_control_store_unavailable_fails_run(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx, scene_id="runtime_check", scene_version="1", input_payload={"ok": True}
+        )
+        run_id = created.run.run_id
+
+        class RaisingScenario:
+            scene_id = "runtime_check"
+            scene_version = "1"
+            manifest = ControlledScenario.manifest
+
+            def __init__(self, saver):
+                self.bridge = LangGraphScenarioBridge(saver)
+                graph = StateGraph(dict)
+                graph.add_node("raise_error", self._raise)
+                graph.add_edge(START, "raise_error")
+                graph.add_edge("raise_error", END)
+                self.graph = graph.compile()
+
+            async def _raise(self, state):
+                raise ControlStoreUnavailableError("control store unavailable")
+
+            async def advance(self, ctx, checkpoint_id, signal):
+                return await self.bridge.advance(
+                    self.graph,
+                    ctx,
+                    checkpoint_id,
+                    signal,
+                    initial_input=lambda: {"ok": True},
+                    result_payload=lambda state: {"ok": True},
+                )
+
+        worker.run_service.scenario_registry = {
+            "runtime_check": {"1": RaisingScenario(worker.run_store.saver)}
+        }
+        result = await worker.run_service.advance_run(TN, run_id, owner_id="fail-owner")
+        assert result.status is RunStatus.FAILED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run.status is RunStatus.FAILED
+        assert run.state_version == 1
+        assert _failed_event(url, run_id)[0]["error_code"] == ControlStoreUnavailableError.code
+
+
+async def test_offline_replay_cli_knowledge_store_unavailable_exits_one(
+    kb_settings, monkeypatch, tmp_path
+):
+    url = kb_settings.database_url
+    ctx = _seed_principal(
+        url, OWNER, ("employee",), allowed=(KNOWLEDGE_KB,), scopes=("knowledge:test",)
+    )
+    _grant_kb_read(url, KNOWLEDGE_KB)
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """INSERT INTO control.kbs (tenant_id, kb_id, name, active_index_version)
+               VALUES (%s,%s,%s,'v1')""",
+            (TN, KNOWLEDGE_KB, "policies"),
+        )
+        conn.execute(
+            """INSERT INTO control.kb_index_versions
+               (tenant_id,kb_id,index_version,embedding_model,dim,status)
+               VALUES (%s,%s,'v1','fake',1024,'active')""",
+            (TN, KNOWLEDGE_KB),
+        )
+    await asyncio.to_thread(_seed_docs, kb_settings, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """
+model_list:
+  - model_name: chat-default
+    litellm_params: {model: openai/gpt-4o-mini, api_key: offline}
+  - model_name: bge-m3
+    litellm_params: {model: openai/bge-m3, api_key: offline}
+    model_info: {mode: embedding}
+  - model_name: rerank
+    litellm_params: {model: cohere/rerank-v3.5, api_key: offline}
+    model_info: {mode: rerank}
+""",
+        encoding="utf-8",
+    )
+    provider = OfflineProvider("standard")
+
+    async def complete(self, request, *, deployment):
+        return await provider.acomplete(request, deployment=deployment)
+
+    async def embed(self, request, *, deployment):
+        return await provider.aembed(request, deployment=deployment)
+
+    async def rerank(self, request, *, deployment):
+        return await provider.arerank(request, deployment=deployment)
+
+    monkeypatch.setattr(LiteLLMModelProvider, "acomplete", complete)
+    monkeypatch.setattr(LiteLLMModelProvider, "aembed", embed)
+    monkeypatch.setattr(LiteLLMModelProvider, "arerank", rerank)
+    settings = NexaSettings(
+        database_url=url,
+        model_config_path=str(config),
+        embedding_provider="litellm",
+        knowledge_tenant_id=TN,
+        knowledge_kb_id=KNOWLEDGE_KB,
+        knowledge_schema=kb_settings.schema,
+        knowledge_rerank_model="rerank",
+        chat_model="chat-default",
+    )
+    worker = wire_worker(settings)
+    async with worker.worker_runtime.open():
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="knowledge_qa",
+            scene_version="1",
+            input_payload={"question": QUESTION, "history": []},
+        )
+        queued_id = queued.run.run_id
+
+    hook_dir = tmp_path / "cli-hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "from nexa.l6_adapters.model_runtime import LiteLLMModelProvider\n"
+        "from tests.integration.test_nexa_knowledge_qa import OfflineProvider\n"
+        "_provider = OfflineProvider('standard')\n"
+        "async def _complete(self, request, *, deployment):\n"
+        "    return await _provider.acomplete(request, deployment=deployment)\n"
+        "async def _embed(self, request, *, deployment):\n"
+        "    return await _provider.aembed(request, deployment=deployment)\n"
+        "async def _rerank(self, request, *, deployment):\n"
+        "    return await _provider.arerank(request, deployment=deployment)\n"
+        "LiteLLMModelProvider.acomplete = _complete\n"
+        "LiteLLMModelProvider.aembed = _embed\n"
+        "LiteLLMModelProvider.arerank = _rerank\n",
+        encoding="utf-8",
+    )
+    missing_schema = "ingest_test_missing_schema"
+    failed = _cli_replay(
+        url,
+        queued_id,
+        extra_env={
+            "RAG_MODEL_CONFIG": str(config),
+            "RAG_EMBEDDING_PROVIDER": "litellm",
+            "RAG_CHAT_MODEL": "chat-default",
+            "NEXA_KNOWLEDGE_TENANT_ID": TN,
+            "NEXA_KNOWLEDGE_KB_ID": KNOWLEDGE_KB,
+            "NEXA_KNOWLEDGE_SCHEMA": missing_schema,
+            "NEXA_KNOWLEDGE_RERANK_MODEL": "rerank",
+        },
+        pythonpath=f"{hook_dir}{os.pathsep}{BACKEND}",
+    )
+    assert failed.returncode == 1
+    assert failed.stdout == ""
+    assert failed.stderr
+    assert (
+        "knowledge" in failed.stderr.lower() or KnowledgeStoreUnavailableError.code in failed.stderr
+    )

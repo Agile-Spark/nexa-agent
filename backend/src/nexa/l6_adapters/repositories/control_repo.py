@@ -923,6 +923,9 @@ class PostgresControlRepository:
     async def run_in_account_lock[T](
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T:
+        # Read-only replay must not take the live account write lock.
+        if self._read_only:
+            return await fn(self)
         async with self._connection() as conn:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended('nexa:accounts:' || %s, 0))",

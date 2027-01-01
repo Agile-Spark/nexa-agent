@@ -70,6 +70,12 @@ def test_offline_replay_container_disables_writes_and_ledger(tmp_path):
     assert live.model_gateway._ledger._hook is not None
     assert live.run_service is not None
     assert live.run_service.offline_replay is False
+    with pytest.raises(ReplayBlocked, match="live write"):
+        build_container(
+            "offline_replay",
+            settings,
+            scenario_registry=live.run_service.scenario_registry,
+        )
 
 
 def test_api_placeholder_write_lookup_uses_shared_status_enum():
