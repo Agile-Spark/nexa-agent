@@ -80,20 +80,24 @@ class RunService:
         self.default_kb_id = default_kb_id
 
     async def _lookup_kb_index_version(
-        self, tenant_id: str, ref_key: str, index_version: str
+        self,
+        tenant_id: str,
+        ref_key: str,
+        index_version: str,
+        *,
+        store: ControlStorePort | None = None,
     ) -> KBIndexVersionRecord | None:
-        if self.control_store is None:
+        control_store = self.control_store if store is None else store
+        if control_store is None:
             return None
         if ref_key == "default" and self.default_kb_id is not None:
-            record = await self.control_store.get_kb_index_version(
+            record = await control_store.get_kb_index_version(
                 tenant_id, self.default_kb_id, index_version
             )
             if record is not None or self.default_kb_id == "default":
                 return record
-            return await self.control_store.get_kb_index_version(
-                tenant_id, "default", index_version
-            )
-        return await self.control_store.get_kb_index_version(tenant_id, ref_key, index_version)
+            return await control_store.get_kb_index_version(tenant_id, "default", index_version)
+        return await control_store.get_kb_index_version(tenant_id, ref_key, index_version)
 
     async def _resolve_scenario_for_create(
         self, tenant_id: str, scene_id: str, scene_version: str | None
@@ -146,17 +150,29 @@ class RunService:
         if digest != snapshot.manifest_digest:
             return None, "manifest_digest_mismatch"
         if self.control_store is not None:
-            release = await self.control_store.get_scene_release(
-                snapshot.tenant_id, snapshot.scene_id, snapshot.scene_version
+            return await self.control_store.run_in_control_write(
+                snapshot.tenant_id,
+                lambda store: self._inspect_control_versions(store, snapshot, scenario),
             )
-            if release is not None and release.status == "retired":
-                return None, "scene_release_retired"
-            for ref_key, index_version in sorted(snapshot.index_versions.items()):
-                record = await self._lookup_kb_index_version(
-                    snapshot.tenant_id, ref_key, index_version
-                )
-                if record is not None and record.status == "retired":
-                    return None, "kb_index_version_retired"
+        return scenario, None
+
+    async def _inspect_control_versions(
+        self,
+        store: ControlStorePort,
+        snapshot: RunSnapshot,
+        scenario: Scenario,
+    ) -> tuple[Scenario | None, str | None]:
+        release = await store.get_scene_release(
+            snapshot.tenant_id, snapshot.scene_id, snapshot.scene_version
+        )
+        if release is not None and release.status == "retired":
+            return None, "scene_release_retired"
+        for ref_key, index_version in sorted(snapshot.index_versions.items()):
+            record = await self._lookup_kb_index_version(
+                snapshot.tenant_id, ref_key, index_version, store=store
+            )
+            if record is not None and record.status == "retired":
+                return None, "kb_index_version_retired"
         return scenario, None
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
@@ -314,6 +330,13 @@ class RunService:
         signals = await self.run_store.list_unconsumed_signals(tenant_id, run_id, limit=1)
         signal = signals[0] if signals else None
         scenario, blocked_reason = await self._check_snapshot_compatibility(snapshot)
+        security = None
+        if blocked_reason is None:
+            security = await self._scenario_security(run)
+            if security is not None:
+                # Re-check after principal load so an in-flight retire that
+                # started after the first read still serializes before advance.
+                scenario, blocked_reason = await self._check_snapshot_compatibility(snapshot)
         if blocked_reason is not None:
             outcome = ScenarioOutcome(
                 "blocked_version",
@@ -330,25 +353,23 @@ class RunService:
                 ),
                 error_code="blocked_version",
             )
+        elif security is None:
+            code = AuthorizationError.code
+            outcome = ScenarioOutcome(
+                "failed",
+                candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
+                error_code=code,
+            )
         else:
             assert scenario is not None
-            security = await self._scenario_security(run)
-            if security is None:
-                code = AuthorizationError.code
-                outcome = ScenarioOutcome(
-                    "failed",
-                    candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
-                    error_code=code,
-                )
-            else:
-                context = ScenarioRunContext(
-                    "resume" if run.checkpoint_id is not None else run.mode,
-                    security,
-                    snapshot,
-                    run_id,
-                    run.session_id,
-                )
-                outcome = await scenario.advance(context, run.checkpoint_id, signal)
+            context = ScenarioRunContext(
+                "resume" if run.checkpoint_id is not None else run.mode,
+                security,
+                snapshot,
+                run_id,
+                run.session_id,
+            )
+            outcome = await scenario.advance(context, run.checkpoint_id, signal)
         return TransitionCommand(
             tenant_id,
             run_id,

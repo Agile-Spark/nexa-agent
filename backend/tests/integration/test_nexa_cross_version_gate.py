@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -7,6 +8,7 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.types import Interrupt
 from psycopg.types.json import Jsonb
+from tests.integration.test_nexa_admin_services import _wait_for_lock_waiters
 
 from nexa.composition import NexaSettings
 from nexa.composition.wiring import wire_worker
@@ -440,3 +442,159 @@ async def test_resume_rechecks_current_principal_and_policy(migrated_temp_db, ca
             assert scenario.advanced == 1
         else:
             assert scenario.advanced == 2
+
+
+ADMIN = "cross-version-admin"
+
+
+def _seed_admin(url):
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """INSERT INTO control.principals
+               (tenant_id, principal_id, principal_kind, username, username_key,
+                password_hash, roles, allowed_kb_ids, status)
+               VALUES (%s,%s,'user',%s,%s,'unused',%s,%s,'active')""",
+            (TN, ADMIN, ADMIN, ADMIN, ["admin"], [KB]),
+        )
+    now = datetime.now(UTC)
+    return SecurityContext(
+        TN,
+        ADMIN,
+        ADMIN,
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset({KB}),
+        "request-cross-version-admin",
+        now,
+        now + timedelta(hours=1),
+    )
+
+
+def _pause_ref_count(run_store):
+    original = run_store.count_active_snapshot_refs
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def wrapped(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        if not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return result
+
+    run_store.count_active_snapshot_refs = wrapped
+    return paused, resume, original
+
+
+async def _assert_retire_race_blocks_advance(
+    worker, scenario, created, retire_task, paused, resume
+):
+    await paused.wait()
+    advance_task = asyncio.create_task(
+        worker.run_service.advance_run(TN, created.run.run_id, owner_id="race-owner")
+    )
+    waiter = asyncio.create_task(
+        _wait_for_lock_waiters(worker.settings.database_url, query_contains="pg_advisory_xact_lock")
+    )
+    done, _pending = await asyncio.wait(
+        {advance_task, waiter}, return_when=asyncio.FIRST_COMPLETED, timeout=5
+    )
+    if advance_task in done:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        result = advance_task.result()
+        raise AssertionError(
+            "worker finished before retire committed: "
+            f"status={result.status} advanced={scenario.advanced}"
+        )
+    await waiter
+    current = await worker.run_store.get_run(TN, created.run.run_id)
+    assert current.status is RunStatus.RUNNING
+    assert scenario.advanced == 0
+    resume.set()
+    retired = await retire_task
+    result = await advance_task
+    completed = await worker.run_store.get_run(TN, created.run.run_id)
+    event = _blocked_event(worker.settings.database_url, created.run.run_id)
+    return retired, result, completed, event
+
+
+async def test_retire_release_race_blocks_new_run_before_scenario(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1")
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    paused, resume, original = _pause_ref_count(worker.run_store)
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        retire_task = asyncio.create_task(
+            worker.release_service.retire_release(
+                admin, scene_id=scenario.scene_id, scene_version="1"
+            )
+        )
+        await paused.wait()
+        created = await worker.run_service.create_run(
+            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+        )
+        try:
+            retired, result, completed, event = await _assert_retire_race_blocks_advance(
+                worker, scenario, created, retire_task, paused, resume
+            )
+        finally:
+            worker.run_store.count_active_snapshot_refs = original
+            resume.set()
+            if not retire_task.done():
+                retire_task.cancel()
+                await asyncio.gather(retire_task, return_exceptions=True)
+        assert retired.status == "retired"
+        assert result.status is RunStatus.BLOCKED_VERSION
+        assert completed.status is RunStatus.BLOCKED_VERSION
+        assert event is not None
+        assert event[0]["reason"] == "scene_release_retired"
+        assert scenario.advanced == 0
+
+
+async def test_retire_index_race_blocks_new_run_before_scenario(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", index_versions={"default": "v1"})
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}}, default_kb_id=KB)
+    worker.kb_service._default_kb_id = KB
+    scenario.pool = worker.run_pool
+    paused, resume, original = _pause_ref_count(worker.run_store)
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        _insert_index(url, KB, "v2", "active")
+        _insert_index(url, KB, "v1", "active")
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE control.kbs SET active_index_version='v2', updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND kb_id=%s""",
+                (TN, KB),
+            )
+        retire_task = asyncio.create_task(
+            worker.kb_service.retire_index_version(admin, kb_id=KB, index_version="v1")
+        )
+        await paused.wait()
+        created = await worker.run_service.create_run(
+            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+        )
+        try:
+            retired, result, completed, event = await _assert_retire_race_blocks_advance(
+                worker, scenario, created, retire_task, paused, resume
+            )
+        finally:
+            worker.run_store.count_active_snapshot_refs = original
+            resume.set()
+            if not retire_task.done():
+                retire_task.cancel()
+                await asyncio.gather(retire_task, return_exceptions=True)
+        assert retired.status == "retired"
+        assert result.status is RunStatus.BLOCKED_VERSION
+        assert completed.status is RunStatus.BLOCKED_VERSION
+        assert event is not None
+        assert event[0]["reason"] == "kb_index_version_retired"
+        assert scenario.advanced == 0

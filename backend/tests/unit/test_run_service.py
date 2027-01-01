@@ -103,6 +103,11 @@ async def test_resume_loads_current_principal_before_entering_scenario(run_servi
     service.run_store.list_unconsumed_signals.return_value = ()
     control = AsyncMock()
     service.control_store = control
+
+    async def _passthrough(_tenant_id, fn):
+        return await fn(control)
+
+    control.run_in_control_write.side_effect = _passthrough
     control.get_principal.return_value = (
         None
         if state == "missing"
@@ -175,6 +180,11 @@ def _gated_service(*, versions=("1",), index_versions=None, default_kb_id=None):
     control.get_scene_release.return_value = None
     control.list_scene_releases.return_value = ()
     control.get_kb_index_version.return_value = None
+
+    async def _passthrough(_tenant_id, fn):
+        return await fn(control)
+
+    control.run_in_control_write.side_effect = _passthrough
     service = RunService(
         store,
         SessionService(store),
