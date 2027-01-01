@@ -102,8 +102,13 @@ class PolicyEngine:
         required = attrs.get("required_scopes", ()) if action.startswith("tool:execute:") else ()
         if not _strings(required):
             return False
-        allowed = rules.get("default_effect") == "allow" and all(
-            any(_matches(grant, scope) for grant in scopes) for scope in required
+        # Skip-approval is fail-closed: default_effect=allow is not an explicit
+        # grant of tool:skip_approval:<tool>. Only a matching allow rule grants it.
+        skip_approval = action.startswith("tool:skip_approval:")
+        allowed = (
+            not skip_approval
+            and rules.get("default_effect") == "allow"
+            and all(any(_matches(grant, scope) for grant in scopes) for scope in required)
         )
         for rule in entries:
             if (

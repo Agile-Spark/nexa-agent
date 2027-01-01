@@ -1,6 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -9,11 +9,15 @@ from nexa.contracts.errors import (
     AuthorizationError,
     ReplayBlocked,
     ResourceNotFoundError,
+    StaleLease,
     ToolArgumentsValidationError,
     ToolExecutionForbiddenError,
+    VersionConflict,
 )
+from nexa.contracts.ports.connector_write import WriteLookupStatus
+from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.run import LeaseToken, canonical_digest
-from nexa.contracts.security import PrincipalKind, SecurityContext
+from nexa.contracts.security import PolicyRecord, PrincipalKind, SecurityContext
 from nexa.contracts.tool import (
     OperationRecord,
     ReconcileDecision,
@@ -30,6 +34,7 @@ from nexa.l4_capabilities.tools import (
 )
 from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
 from nexa.x1_governance.audit.service import AuditService
+from nexa.x1_governance.policy.engine import PolicyEngine
 
 ARGS = {"project_key": "ops", "title": "Printer", "priority": "high"}
 TARGET = "ticket:ops"
@@ -37,15 +42,15 @@ PLAN = WritePlan("op-1", "biz_create_ticket:rev1", "biz_create_ticket", "1", TAR
 LEASE = LeaseToken("tenant", "run-1", "worker-1", 3, 1)
 
 
-def _security():
+def _security(*, tenant_id="tenant", scopes=frozenset()):
     return SecurityContext(
-        tenant_id="tenant",
+        tenant_id=tenant_id,
         principal_id="principal",
         request_id="request",
         actor_id="actor",
         principal_kind=PrincipalKind.USER,
         roles=frozenset(),
-        scopes=frozenset(),
+        scopes=scopes,
         allowed_kb_ids=frozenset(),
         issued_at=datetime.now(UTC),
         expires_at=datetime.now(UTC) + timedelta(minutes=1),
@@ -57,6 +62,25 @@ class MemoryLedger:
         self.rows: dict[tuple[str, str], OperationRecord] = {}
         self.reserve_calls = 0
         self.update_calls = 0
+        self.lease_owner = "worker-1"
+        self.fencing_token = 3
+        self.lease_valid = True
+
+    async def assert_active_lease(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
+    ) -> None:
+        del tenant_id, run_id
+        if (
+            not self.lease_valid
+            or lease_owner != self.lease_owner
+            or fencing_token != self.fencing_token
+        ):
+            raise StaleLease("stale lease or fencing token")
 
     async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None:
         return self.rows.get((tenant_id, operation_id))
@@ -280,6 +304,16 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
     again = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert again.reason == "already_succeeded"
     assert connector.lookup_count == 1
+    ledger.rows[("tenant", "op-1")] = replace(ledger.rows[("tenant", "op-1")], status="failed")
+    failed_short = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert failed_short.reason == "already_failed"
+    assert connector.lookup_count == 1
+    ledger.rows[("tenant", "op-1")] = replace(
+        ledger.rows[("tenant", "op-1")], status="manual_review"
+    )
+    review_short = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert review_short.reason == "already_manual_review"
+    assert connector.lookup_count == 1
 
     connector.configure_operation("op-2", "failed", lookup_override="failed")
     plan = replace(PLAN, operation_id="op-2")
@@ -313,7 +347,7 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
         status="unknown",
         result_payload=None,
     )
-    connector.send_calls.append({"operation_id": "op-4"})
+    connector.send_calls.append({"operation_id": "op-4", "tenant_id": "tenant"})
     indeterminate = await executor.reconcile(_security(), "biz_create_ticket", "op-4", lease=LEASE)
     assert indeterminate.decision is ReconcileDecision.MANUAL_REVIEW
     assert indeterminate.reason == "manual_review_required"
@@ -389,3 +423,347 @@ async def test_reconcile_missing_operation():
     executor, *_ = _harness()
     with pytest.raises(ResourceNotFoundError):
         await executor.reconcile(_security(), "biz_create_ticket", "missing", lease=LEASE)
+
+
+def _policy_engine(rules: dict) -> PolicyEngine:
+    now = datetime.now(UTC)
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = PolicyRecord("tenant", "v1", rules, True, now, now)
+    return PolicyEngine(store)
+
+
+async def test_policy_driven_default_allow_does_not_skip_approval():
+    registry = ToolRegistry()
+    connector = FaultInjectableTicketConnector()
+    register_business_write_tools(registry, connector)
+    tool = registry.get("biz_create_ticket")
+    registry._tools["biz_create_ticket"] = replace(
+        tool, spec=replace(tool.spec, approval_policy="policy_driven")
+    )
+    ledger = MemoryLedger()
+    audit = AsyncMock()
+    executor = ToolExecutor(
+        registry,
+        _policy_engine({"default_effect": "allow", "role_scopes": {}, "rules": []}),
+        AuditService(audit),
+        operation_ledger=ledger,
+    )
+    ctx = _security(scopes=frozenset({"biz:ticket:write"}))
+    with pytest.raises(ApprovalMismatch):
+        await executor.execute(
+            ctx,
+            "biz_create_ticket",
+            ARGS,
+            target_resource=TARGET,
+            write_plan=PLAN,
+            approval_id=None,
+            lease=LEASE,
+        )
+    assert connector.send_count == 0
+    assert ledger.rows == {}
+
+
+async def test_policy_driven_explicit_skip_rule_allows_without_approval():
+    registry = ToolRegistry()
+    connector = FaultInjectableTicketConnector()
+    register_business_write_tools(registry, connector)
+    tool = registry.get("biz_create_ticket")
+    registry._tools["biz_create_ticket"] = replace(
+        tool, spec=replace(tool.spec, approval_policy="policy_driven")
+    )
+    ledger = MemoryLedger()
+    audit = AsyncMock()
+    executor = ToolExecutor(
+        registry,
+        _policy_engine(
+            {
+                "default_effect": "allow",
+                "role_scopes": {},
+                "rules": [
+                    {
+                        "id": "skip",
+                        "effect": "allow",
+                        "roles": ["*"],
+                        "actions": ["tool:skip_approval:biz_create_ticket"],
+                        "resources": ["*"],
+                    },
+                    {
+                        "id": "deny-skip",
+                        "effect": "deny",
+                        "roles": ["*"],
+                        "actions": ["tool:skip_approval:other_tool"],
+                        "resources": ["*"],
+                    },
+                ],
+            }
+        ),
+        AuditService(audit),
+        operation_ledger=ledger,
+    )
+    ctx = _security(scopes=frozenset({"biz:ticket:write"}))
+    result = await executor.execute(
+        ctx,
+        "biz_create_ticket",
+        ARGS,
+        target_resource=TARGET,
+        write_plan=PLAN,
+        approval_id=None,
+        lease=LEASE,
+    )
+    assert result.status is ToolWriteStatus.EXECUTED
+    assert connector.send_count == 1
+
+
+async def test_policy_driven_explicit_deny_keeps_approval_required():
+    registry = ToolRegistry()
+    connector = FaultInjectableTicketConnector()
+    register_business_write_tools(registry, connector)
+    tool = registry.get("biz_create_ticket")
+    registry._tools["biz_create_ticket"] = replace(
+        tool, spec=replace(tool.spec, approval_policy="policy_driven")
+    )
+    executor = ToolExecutor(
+        registry,
+        _policy_engine(
+            {
+                "default_effect": "allow",
+                "role_scopes": {},
+                "rules": [
+                    {
+                        "id": "allow-skip",
+                        "effect": "allow",
+                        "roles": ["*"],
+                        "actions": ["tool:skip_approval:biz_create_ticket"],
+                        "resources": ["*"],
+                    },
+                    {
+                        "id": "deny-skip",
+                        "effect": "deny",
+                        "roles": ["*"],
+                        "actions": ["tool:skip_approval:biz_create_ticket"],
+                        "resources": ["*"],
+                    },
+                ],
+            }
+        ),
+        AuditService(AsyncMock()),
+        operation_ledger=MemoryLedger(),
+    )
+    ctx = _security(scopes=frozenset({"biz:ticket:write"}))
+    with pytest.raises(ApprovalMismatch):
+        await executor.execute(
+            ctx,
+            "biz_create_ticket",
+            ARGS,
+            target_resource=TARGET,
+            write_plan=PLAN,
+            approval_id=None,
+            lease=LEASE,
+        )
+    assert connector.send_count == 0
+
+
+async def test_foreign_lease_tenant_cannot_execute_or_lookup():
+    executor, connector, ledger, *_ = _harness()
+    foreign = replace(LEASE, tenant_id="other")
+    with pytest.raises(StaleLease):
+        await _execute(executor, lease=foreign)
+    assert connector.send_count == 0
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "in_flight",
+        datetime.now(UTC),
+    )
+    with pytest.raises(StaleLease):
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=foreign)
+    assert connector.lookup_count == 0
+
+
+async def test_stale_fence_reconcile_does_not_lookup():
+    executor, connector, ledger, *_ = _harness()
+    ledger.fencing_token = 9
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "in_flight",
+        datetime.now(UTC),
+    )
+    with pytest.raises(StaleLease):
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert connector.lookup_count == 0
+    assert ledger.rows[("tenant", "op-1")].status == "in_flight"
+
+
+async def test_offline_replay_rejects_run_plan_and_target_mismatch():
+    executor, connector, ledger, *_ = _harness()
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "succeeded",
+        datetime.now(UTC),
+        "TKT-op-1",
+        {"ticket_id": "TKT-op-1"},
+    )
+    other_run = replace(LEASE, run_id="run-other")
+    with pytest.raises(ReplayBlocked):
+        await _execute(executor, mode="offline_replay", lease=other_run, approval_id=None)
+    with pytest.raises(ReplayBlocked):
+        await _execute(
+            executor,
+            mode="offline_replay",
+            write_plan=replace(PLAN, tool_version="99"),
+            lease=LEASE,
+            approval_id=None,
+        )
+    with pytest.raises(ReplayBlocked):
+        await _execute(
+            executor,
+            mode="offline_replay",
+            target_resource="ticket:other",
+            lease=LEASE,
+            approval_id=None,
+        )
+    assert connector.send_count == 0
+    assert connector.lookup_count == 0
+
+
+async def test_reconcile_rejects_tool_version_mismatch_without_lookup():
+    executor, connector, ledger, *_ = _harness()
+    tool = executor._registry.get("biz_create_ticket")
+    executor._registry._tools["biz_create_ticket"] = replace(
+        tool, spec=replace(tool.spec, version="2")
+    )
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "in_flight",
+        datetime.now(UTC),
+    )
+    with pytest.raises(VersionConflict):
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert connector.lookup_count == 0
+    assert ledger.rows[("tenant", "op-1")].status == "in_flight"
+
+
+async def test_connector_isolates_tenants_and_fences_late_sends():
+    connector = FaultInjectableTicketConnector()
+    tenant_a = _security(tenant_id="tenant-a")
+    tenant_b = _security(tenant_id="tenant-b")
+    connector.configure_operation("op-shared", "succeed", tenant_id="tenant-a")
+    connector.configure_operation("op-shared", "failed", tenant_id="tenant-b")
+    accepted = await connector.send(tenant_a, "op-shared", TARGET, ARGS)
+    assert accepted["project_key"] == "ops"
+    lookup_a = await connector.lookup(tenant_a, "op-shared")
+    assert lookup_a.status is WriteLookupStatus.SUCCEEDED
+    lookup_b = await connector.lookup(tenant_b, "op-shared")
+    assert lookup_b.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    with pytest.raises(RuntimeError):
+        await connector.send(
+            tenant_b, "op-shared", "ticket:other", {**ARGS, "project_key": "other"}
+        )
+    lookup_b_after = await connector.lookup(tenant_b, "op-shared")
+    assert lookup_b_after.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    lookup_a_again = await connector.lookup(tenant_a, "op-shared")
+    assert lookup_a_again.status is WriteLookupStatus.SUCCEEDED
+    assert lookup_a_again.result_payload["project_key"] == "ops"
+
+
+async def test_in_flight_lookup_is_indeterminate_until_send_finishes():
+    import threading
+
+    connector = FaultInjectableTicketConnector()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pause() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    connector.configure_operation("op-1", "succeed", on_before_accept=pause)
+    ctx = _security()
+
+    async def do_send():
+        return await connector.send(ctx, "op-1", TARGET, ARGS)
+
+    import asyncio
+
+    task = asyncio.create_task(do_send())
+    await asyncio.to_thread(entered.wait, 5)
+    lookup = await connector.lookup(ctx, "op-1")
+    assert lookup.status is WriteLookupStatus.INDETERMINATE
+    release.set()
+    await task
+    done = await connector.lookup(ctx, "op-1")
+    assert done.status is WriteLookupStatus.SUCCEEDED
+
+
+async def test_audit_failure_does_not_mask_domain_errors_or_results():
+    executor, connector, ledger, _, audit = _harness()
+    audit.append.side_effect = RuntimeError("audit down")
+    with pytest.raises(ApprovalMismatch):
+        await _execute(executor, approval_id=None)
+    assert connector.send_count == 0
+
+    connector.configure_operation("op-1", "accepted_then_unknown")
+    result = await _execute(executor)
+    assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
+    assert result.reason == "write_outcome_unknown"
+    assert ledger.rows[("tenant", "op-1")].status == "unknown"
+
+    executor2, connector2, _, _, audit2 = _harness()
+    executed = await _execute(executor2)
+    assert executed.status is ToolWriteStatus.EXECUTED
+    audit2.append.side_effect = RuntimeError("audit down")
+    ledger2 = executor2._operation_ledger
+    ledger2.rows[("tenant", "op-1")] = replace(
+        ledger2.rows[("tenant", "op-1")], status="unknown", result_payload=None
+    )
+    reconciled = await executor2.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert reconciled.decision is ReconcileDecision.SUCCEEDED
+
+
+async def test_denied_audit_includes_operation_and_approval_ids():
+    class StaleLedger(MemoryLedger):
+        async def reserve_once(self, req):
+            raise StaleLease("stale lease or fencing token")
+
+    executor, connector, _, _, audit = _harness(ledger=StaleLedger())
+    with pytest.raises(StaleLease):
+        await _execute(executor)
+    assert connector.send_count == 0
+    payload = audit.append.await_args.args[1]["payload_jsonb"]
+    assert payload["operation_id"] == "op-1"
+    assert payload["approval_id"] == "appr-1"

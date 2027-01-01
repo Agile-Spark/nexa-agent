@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -10,6 +11,7 @@ FaultMode = Literal["succeed", "accepted_then_unknown", "failed", "indeterminate
 LookupOverride = (
     WriteLookupStatus | Literal["succeeded", "failed", "definitely_not_accepted", "indeterminate"]
 )
+OperationKey = tuple[str, str]
 
 
 class FaultInjectableTicketConnector:
@@ -19,9 +21,12 @@ class FaultInjectableTicketConnector:
         self.default_mode = default_mode
         self.send_calls: list[dict[str, Any]] = []
         self.lookup_calls: list[dict[str, Any]] = []
-        self._modes: dict[str, dict[str, Any]] = {}
-        self._accepted: dict[str, dict[str, Any]] = {}
-        self._failed_lookup: dict[str, WriteLookupStatus] = {}
+        self._modes: dict[OperationKey, dict[str, Any]] = {}
+        self._default_modes: dict[str, dict[str, Any]] = {}
+        self._accepted: dict[OperationKey, dict[str, Any]] = {}
+        self._failed_lookup: dict[OperationKey, WriteLookupStatus] = {}
+        self._in_flight: set[OperationKey] = set()
+        self._rejected: set[OperationKey] = set()
 
     @property
     def send_count(self) -> int:
@@ -31,31 +36,52 @@ class FaultInjectableTicketConnector:
     def lookup_count(self) -> int:
         return len(self.lookup_calls)
 
+    @staticmethod
+    def _tenant_id(ctx: SecurityContext | None) -> str:
+        if ctx is None:
+            return ""
+        return ctx.tenant_id
+
+    @staticmethod
+    def _key(tenant_id: str, operation_id: str) -> OperationKey:
+        return (tenant_id, operation_id)
+
     def configure_operation(
         self,
         operation_id: str,
         mode: FaultMode,
         *,
+        tenant_id: str | None = None,
         lookup_override: LookupOverride | None = None,
+        on_before_accept: Callable[[], None] | None = None,
         on_after_accept: Callable[[], None] | None = None,
         error: BaseException | None = None,
     ) -> None:
-        self._modes[operation_id] = {
+        config = {
             "mode": mode,
             "lookup_override": lookup_override,
+            "on_before_accept": on_before_accept,
             "on_after_accept": on_after_accept,
             "error": error,
         }
+        if tenant_id is None:
+            self._default_modes[operation_id] = config
+        else:
+            self._modes[self._key(tenant_id, operation_id)] = config
 
-    def _config(self, operation_id: str) -> dict[str, Any]:
+    def _config(self, tenant_id: str, operation_id: str) -> dict[str, Any]:
         return self._modes.get(
-            operation_id,
-            {
-                "mode": self.default_mode,
-                "lookup_override": None,
-                "on_after_accept": None,
-                "error": None,
-            },
+            self._key(tenant_id, operation_id),
+            self._default_modes.get(
+                operation_id,
+                {
+                    "mode": self.default_mode,
+                    "lookup_override": None,
+                    "on_before_accept": None,
+                    "on_after_accept": None,
+                    "error": None,
+                },
+            ),
         )
 
     @staticmethod
@@ -81,57 +107,80 @@ class FaultInjectableTicketConnector:
         target_resource: str,
         payload: Mapping[str, Any],
     ) -> Mapping[str, Any]:
+        tenant_id = self._tenant_id(ctx)
+        key = self._key(tenant_id, operation_id)
         self.send_calls.append(
             {
                 "operation_id": operation_id,
                 "target_resource": target_resource,
                 "payload": dict(payload),
-                "tenant_id": ctx.tenant_id,
+                "tenant_id": tenant_id,
             }
         )
-        if operation_id in self._accepted:
-            return dict(self._accepted[operation_id])
-        config = self._config(operation_id)
+        if key in self._accepted:
+            return dict(self._accepted[key])
+        if key in self._rejected:
+            raise RuntimeError("ticket write was fenced after a not-accepted lookup")
+        config = self._config(tenant_id, operation_id)
         mode = config["mode"]
         error = config["error"]
-        if mode == "failed":
-            lookup_status = config["lookup_override"] or WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
-            self._failed_lookup[operation_id] = self._as_lookup_status(lookup_status)
-            raise error if error is not None else RuntimeError("ticket write failed")
-        if mode == "indeterminate":
-            raise error if error is not None else TimeoutError("ticket write timed out")
-        result = self._ticket_payload(operation_id, target_resource, payload)
-        self._accepted[operation_id] = result
-        if mode == "accepted_then_unknown":
-            callback = config["on_after_accept"]
-            if callback is not None:
-                callback()
-            raise error if error is not None else TimeoutError("ticket write outcome unknown")
-        return dict(result)
+        self._in_flight.add(key)
+        try:
+            before = config.get("on_before_accept")
+            if before is not None:
+                await asyncio.to_thread(before)
+            if key in self._rejected:
+                raise RuntimeError("ticket write was fenced after a not-accepted lookup")
+            if mode == "failed":
+                lookup_status = (
+                    config["lookup_override"] or WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+                )
+                self._failed_lookup[key] = self._as_lookup_status(lookup_status)
+                raise error if error is not None else RuntimeError("ticket write failed")
+            if mode == "indeterminate":
+                raise error if error is not None else TimeoutError("ticket write timed out")
+            result = self._ticket_payload(operation_id, target_resource, payload)
+            self._accepted[key] = result
+            if mode == "accepted_then_unknown":
+                callback = config["on_after_accept"]
+                if callback is not None:
+                    await asyncio.to_thread(callback)
+                raise error if error is not None else TimeoutError("ticket write outcome unknown")
+            return dict(result)
+        finally:
+            self._in_flight.discard(key)
 
     async def lookup(self, ctx: SecurityContext, operation_id: str) -> WriteLookupResult:
-        self.lookup_calls.append({"operation_id": operation_id, "tenant_id": ctx.tenant_id})
-        config = self._config(operation_id)
+        tenant_id = self._tenant_id(ctx)
+        key = self._key(tenant_id, operation_id)
+        self.lookup_calls.append({"operation_id": operation_id, "tenant_id": tenant_id})
+        config = self._config(tenant_id, operation_id)
         override = config["lookup_override"]
         if override is not None:
             status = self._as_lookup_status(override)
-            accepted = self._accepted.get(operation_id)
+            accepted = self._accepted.get(key)
             return WriteLookupResult(
                 status,
                 provider_ref=None if accepted is None else accepted["ticket_id"],
                 result_payload=None if accepted is None else dict(accepted),
             )
-        if operation_id in self._accepted:
-            accepted = self._accepted[operation_id]
+        if key in self._accepted:
+            accepted = self._accepted[key]
             return WriteLookupResult(
                 WriteLookupStatus.SUCCEEDED,
                 provider_ref=accepted["ticket_id"],
                 result_payload=dict(accepted),
             )
-        if operation_id in self._failed_lookup:
-            return WriteLookupResult(self._failed_lookup[operation_id])
+        if key in self._in_flight:
+            return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
+        if key in self._failed_lookup:
+            return WriteLookupResult(self._failed_lookup[key])
         if config["mode"] == "indeterminate" and any(
-            call["operation_id"] == operation_id for call in self.send_calls
+            call["operation_id"] == operation_id and call.get("tenant_id", tenant_id) == tenant_id
+            for call in self.send_calls
         ):
             return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
+        # No in-flight send and no accepted result: fence late arrivals so a
+        # delayed request cannot succeed after this lookup reports not accepted.
+        self._rejected.add(key)
         return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)

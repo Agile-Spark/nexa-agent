@@ -129,6 +129,17 @@ class PostgresOperationLedgerRepository:
             ).fetchone()
             return self._record_from_row(row) if row else None
 
+    async def _peek_operation(
+        self, conn: AsyncConnection[DictRow], tenant_id: str, operation_id: str
+    ) -> Mapping[str, Any] | None:
+        return await (
+            await conn.execute(
+                """SELECT run_id FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (tenant_id, operation_id),
+            )
+        ).fetchone()
+
     async def _locked_operation(
         self, conn: AsyncConnection[DictRow], tenant_id: str, operation_id: str
     ) -> OperationRecord | None:
@@ -141,26 +152,86 @@ class PostgresOperationLedgerRepository:
         ).fetchone()
         return self._record_from_row(row) if row else None
 
-    async def _check_lease(
-        self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
+    @staticmethod
+    def _lease_matches(row: Mapping[str, Any] | None, lease_owner: str, fencing_token: int) -> bool:
+        return not (
+            row is None
+            or row["status"] != "running"
+            or not row["lease_valid"]
+            or row["lease_owner"] != lease_owner
+            or int(row["fencing_token"]) != fencing_token
+        )
+
+    def _raise_if_stale(
+        self, row: Mapping[str, Any] | None, lease_owner: str, fencing_token: int
+    ) -> Mapping[str, Any]:
+        if not self._lease_matches(row, lease_owner, fencing_token):
+            raise StaleLease("stale lease or fencing token")
+        assert row is not None
+        return row
+
+    async def _lock_run(
+        self,
+        conn: AsyncConnection[DictRow],
+        tenant_id: str,
+        run_id: str,
+        *,
+        exclusive: bool,
+    ) -> Mapping[str, Any] | None:
+        if exclusive:
+            sql = """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
+                     FROM runtime.runs
+                     WHERE tenant_id=%s AND run_id=%s FOR UPDATE"""
+        else:
+            sql = """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
+                     FROM runtime.runs
+                     WHERE tenant_id=%s AND run_id=%s FOR SHARE"""
+        return await (await conn.execute(sql, (tenant_id, run_id))).fetchone()
+
+    async def _revalidate_lease(
+        self,
+        conn: AsyncConnection[DictRow],
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
     ) -> Mapping[str, Any]:
         row = await (
             await conn.execute(
                 """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
                    FROM runtime.runs
-                   WHERE tenant_id=%s AND run_id=%s FOR SHARE""",
-                (req.tenant_id, req.run_id),
+                   WHERE tenant_id=%s AND run_id=%s""",
+                (tenant_id, run_id),
             )
         ).fetchone()
-        if (
-            row is None
-            or row["status"] != "running"
-            or not row["lease_valid"]
-            or row["lease_owner"] != req.lease_owner
-            or int(row["fencing_token"]) != req.fencing_token
-        ):
-            raise StaleLease("stale lease or fencing token")
-        return row
+        return self._raise_if_stale(row, lease_owner, fencing_token)
+
+    async def assert_active_lease(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
+    ) -> None:
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(
+                    """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
+                       FROM runtime.runs
+                       WHERE tenant_id=%s AND run_id=%s""",
+                    (tenant_id, run_id),
+                )
+            ).fetchone()
+            self._raise_if_stale(row, lease_owner, fencing_token)
+
+    async def _assert_request_lease(self, req: ReserveOperationRequest) -> None:
+        await self.assert_active_lease(
+            tenant_id=req.tenant_id,
+            run_id=req.run_id,
+            lease_owner=req.lease_owner,
+            fencing_token=req.fencing_token,
+        )
 
     async def _lock_approval(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
@@ -270,22 +341,44 @@ class PostgresOperationLedgerRepository:
     async def _reserve_in_tx(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
     ) -> ReserveOperationResult:
+        # Lock order is always Run, then ledger, then approval. Re-check the
+        # live lease with clock_timestamp() after any wait and immediately
+        # before consuming, inserting, or returning an existing decision.
+        run_row = self._raise_if_stale(
+            await self._lock_run(conn, req.tenant_id, req.run_id, exclusive=False),
+            req.lease_owner,
+            req.fencing_token,
+        )
         existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
         if existing is not None:
+            await self._revalidate_lease(
+                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+            )
             return self._existing_result(existing, req)
-        run_row = await self._check_lease(conn, req)
         consumed_approval_id = None
         if req.require_approval:
             approval = await self._lock_approval(conn, req)
             existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            run_row = await self._revalidate_lease(
+                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+            )
             if existing is not None:
                 return self._existing_result(existing, req)
             consumed_approval_id = self._validate_approval(approval, req, run_row)
+            await self._revalidate_lease(
+                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+            )
             await self._consume_approval(conn, req, consumed_approval_id)
         else:
             existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            await self._revalidate_lease(
+                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+            )
             if existing is not None:
                 return self._existing_result(existing, req)
+        await self._revalidate_lease(
+            conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+        )
         inserted = await self._insert_in_flight(conn, req, consumed_approval_id)
         return ReserveOperationResult(
             ReserveDecision.NEW, inserted, consumed_approval_id=consumed_approval_id
@@ -304,6 +397,7 @@ class PostgresOperationLedgerRepository:
         if unique_violation:
             existing = await self.get_operation(req.tenant_id, req.operation_id)
             if existing is not None:
+                await self._assert_request_lease(req)
                 return self._existing_result(existing, req)
             raise VersionConflict(
                 "logical_step already reserved",
@@ -327,6 +421,14 @@ class PostgresOperationLedgerRepository:
         self._require_writable()
         async with self._conn() as conn:
             async with conn.transaction():
+                peeked = await self._peek_operation(conn, tenant_id, operation_id)
+                if peeked is None:
+                    raise VersionConflict(
+                        "operation status conflict",
+                        detail={"operation_id": operation_id},
+                    )
+                run_row = await self._lock_run(conn, tenant_id, peeked["run_id"], exclusive=True)
+                self._raise_if_stale(run_row, lease_owner, fencing_token)
                 current = await (
                     await conn.execute(
                         """SELECT * FROM runtime.operation_ledger
@@ -339,22 +441,9 @@ class PostgresOperationLedgerRepository:
                         "operation status conflict",
                         detail={"operation_id": operation_id},
                     )
-                run_row = await (
-                    await conn.execute(
-                        """SELECT *, (lease_until > clock_timestamp()) AS lease_valid
-                           FROM runtime.runs
-                           WHERE tenant_id=%s AND run_id=%s FOR UPDATE""",
-                        (tenant_id, current["run_id"]),
-                    )
-                ).fetchone()
-                if (
-                    run_row is None
-                    or run_row["status"] != "running"
-                    or run_row["lease_owner"] != lease_owner
-                    or int(run_row["fencing_token"]) != fencing_token
-                    or not run_row["lease_valid"]
-                ):
-                    raise StaleLease("stale lease or fencing token")
+                await self._revalidate_lease(
+                    conn, tenant_id, current["run_id"], lease_owner, fencing_token
+                )
                 updated = await (
                     await conn.execute(
                         """UPDATE runtime.operation_ledger

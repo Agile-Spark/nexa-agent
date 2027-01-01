@@ -181,6 +181,38 @@ class ToolExecutor:
             reason=reason,
         )
 
+    async def _safe_audit(
+        self,
+        ctx: SecurityContext,
+        action: str,
+        resource: str,
+        result: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        try:
+            await self._audit.append(ctx, action, resource, result, payload)
+        except Exception:
+            logger.warning(
+                "Failed to write tool audit event",
+                extra={"action": action, "resource": resource, "result": result},
+                exc_info=True,
+            )
+
+    def _assert_lease_tenant(self, ctx: SecurityContext, lease: LeaseToken) -> None:
+        if lease.tenant_id != ctx.tenant_id:
+            raise StaleLease("stale lease or fencing token")
+
+    async def _assert_active_lease(self, ctx: SecurityContext, lease: LeaseToken) -> None:
+        self._assert_lease_tenant(ctx, lease)
+        checker = getattr(self._operation_ledger, "assert_active_lease", None)
+        if checker is not None:
+            await checker(
+                tenant_id=ctx.tenant_id,
+                run_id=lease.run_id,
+                lease_owner=lease.owner_id,
+                fencing_token=lease.fencing_token,
+            )
+
     async def _deny_write(
         self,
         ctx: SecurityContext,
@@ -188,8 +220,15 @@ class ToolExecutor:
         resource: str,
         audit_fields: Mapping[str, Any],
         exc: Exception,
+        *,
+        operation_id: str | None = None,
+        approval_id: str | None = None,
     ) -> None:
         payload = {**audit_fields, "reason": getattr(exc, "code", type(exc).__name__)}
+        if operation_id is not None:
+            payload["operation_id"] = operation_id
+        if approval_id is not None:
+            payload["approval_id"] = approval_id
         detail = getattr(exc, "detail", None)
         if isinstance(detail, Mapping):
             if "reason" in detail:
@@ -198,7 +237,7 @@ class ToolExecutor:
                 payload["approval_id"] = detail["approval_id"]
             if "operation_id" in detail:
                 payload["operation_id"] = detail["operation_id"]
-        await self._audit.append(ctx, action, resource, "denied", payload)
+        await self._safe_audit(ctx, action, resource, "denied", payload)
 
     async def _execute_write(
         self,
@@ -223,7 +262,15 @@ class ToolExecutor:
         try:
             if mode == "offline_replay":
                 return await self._replay_write(
-                    ctx, tool, arguments, write_plan, action, resource, audit_fields
+                    ctx,
+                    tool,
+                    arguments,
+                    write_plan,
+                    action,
+                    resource,
+                    audit_fields,
+                    target_resource=target_resource,
+                    lease=lease,
                 )
             if (
                 self._operation_ledger is None
@@ -232,6 +279,7 @@ class ToolExecutor:
                 or lease is None
             ):
                 raise ToolExecutionForbiddenError("Write tools are not assembled for execution.")
+            self._assert_lease_tenant(ctx, lease)
             if (
                 write_plan.tool_name != spec.name
                 or write_plan.tool_version != spec.version
@@ -283,10 +331,18 @@ class ToolExecutor:
             try:
                 reserved = await self._operation_ledger.reserve_once(request)
             except (ApprovalMismatch, StaleLease, VersionConflict) as exc:
-                await self._deny_write(ctx, action, write_plan.target_resource, audit_fields, exc)
+                await self._deny_write(
+                    ctx,
+                    action,
+                    write_plan.target_resource,
+                    audit_fields,
+                    exc,
+                    operation_id=write_plan.operation_id,
+                    approval_id=approval_id,
+                )
                 raise
             if reserved.decision is ReserveDecision.REUSE:
-                await self._audit.append(
+                await self._safe_audit(
                     ctx,
                     action,
                     write_plan.target_resource,
@@ -317,6 +373,7 @@ class ToolExecutor:
                     spec.version,
                     reason=f"existing_{reserved.operation.status}",
                 )
+            await self._assert_active_lease(ctx, lease)
             try:
                 outcome = await tool.write_command.send(
                     ctx, write_plan.operation_id, write_plan.target_resource, args
@@ -340,7 +397,7 @@ class ToolExecutor:
                         "Failed to mark write outcome unknown",
                         extra={"operation_id": write_plan.operation_id},
                     )
-                await self._audit.append(
+                await self._safe_audit(
                     ctx,
                     action,
                     write_plan.target_resource,
@@ -364,7 +421,7 @@ class ToolExecutor:
                 provider_ref=outcome.provider_ref,
                 result_payload=outcome.result_payload,
             )
-            await self._audit.append(
+            await self._safe_audit(
                 ctx,
                 action,
                 write_plan.target_resource,
@@ -386,12 +443,20 @@ class ToolExecutor:
             ToolArgumentsValidationError,
             AuthorizationError,
         ) as exc:
-            await self._deny_write(ctx, action, resource, audit_fields, exc)
+            await self._deny_write(
+                ctx,
+                action,
+                resource,
+                audit_fields,
+                exc,
+                operation_id=None if write_plan is None else write_plan.operation_id,
+                approval_id=approval_id,
+            )
             raise
         except (ApprovalMismatch, StaleLease, VersionConflict):
             raise
         except Exception:
-            await self._audit.append(ctx, action, resource, "error", audit_fields)
+            await self._safe_audit(ctx, action, resource, "error", audit_fields)
             raise
 
     async def _require_approval(self, ctx, spec, write_plan, attrs) -> bool:
@@ -416,9 +481,21 @@ class ToolExecutor:
         action: str,
         resource: str,
         audit_fields: Mapping[str, Any],
+        *,
+        target_resource: str | None,
+        lease: LeaseToken | None,
     ) -> ToolWriteResult:
         if write_plan is None:
             raise ReplayBlocked("offline replay forbids external write execution")
+        if (
+            write_plan.tool_name != tool.spec.name
+            or write_plan.tool_version != tool.spec.version
+            or not write_plan.target_resource
+            or (target_resource is not None and target_resource != write_plan.target_resource)
+        ):
+            raise ReplayBlocked("offline replay forbids external write execution")
+        if lease is not None:
+            self._assert_lease_tenant(ctx, lease)
         args = deepcopy(dict(arguments))
         args_hash = canonical_digest(args)
         record = None
@@ -433,11 +510,14 @@ class ToolExecutor:
             or record.canonical_args_hash != args_hash
             or record.tool_name != tool.spec.name
             or record.tool_version != tool.spec.version
+            or record.tool_name != write_plan.tool_name
+            or record.tool_version != write_plan.tool_version
             or record.target_resource != write_plan.target_resource
             or (write_plan.logical_step and record.logical_step != write_plan.logical_step)
+            or (lease is not None and record.run_id != lease.run_id)
         ):
             raise ReplayBlocked("offline replay forbids external write execution")
-        await self._audit.append(
+        await self._safe_audit(
             ctx,
             action,
             write_plan.target_resource or resource,
@@ -466,6 +546,7 @@ class ToolExecutor:
             raise ReplayBlocked("offline replay forbids production lookup")
         if lease is None or self._operation_ledger is None:
             raise ToolExecutionForbiddenError("Write tools are not assembled for execution.")
+        self._assert_lease_tenant(ctx, lease)
         tool = self._registry.get(tool_name)
         spec = tool.spec
         if spec.effect != "write":
@@ -473,7 +554,11 @@ class ToolExecutor:
         op = await self._operation_ledger.get_operation(ctx.tenant_id, operation_id)
         if op is None:
             raise ResourceNotFoundError("operation not found")
-        if op.run_id != lease.run_id or op.tool_name != tool_name:
+        if (
+            op.run_id != lease.run_id
+            or op.tool_name != tool_name
+            or op.tool_version != spec.version
+        ):
             raise VersionConflict(
                 "operation does not match the current lease or tool",
                 detail={"operation_id": operation_id},
@@ -507,6 +592,7 @@ class ToolExecutor:
             "tool_version": spec.version,
             "operation_id": operation_id,
         }
+        await self._assert_active_lease(ctx, lease)
         if not spec.supports_lookup:
             await self._operation_ledger.update_status(
                 tenant_id=ctx.tenant_id,
@@ -516,7 +602,7 @@ class ToolExecutor:
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
             )
-            await self._audit.append(
+            await self._safe_audit(
                 ctx, action, resource, "ok", {**audit_fields, "reason": "lookup_unsupported"}
             )
             return ToolReconcileResult(
@@ -539,7 +625,7 @@ class ToolExecutor:
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
             )
-            await self._audit.append(
+            await self._safe_audit(
                 ctx, action, resource, "error", {**audit_fields, "reason": "lookup_error"}
             )
             return ToolReconcileResult(
@@ -558,7 +644,7 @@ class ToolExecutor:
                 provider_ref=lookup.provider_ref,
                 result_payload=lookup.result_payload,
             )
-            await self._audit.append(ctx, action, resource, "ok", audit_fields)
+            await self._safe_audit(ctx, action, resource, "ok", audit_fields)
             return ToolReconcileResult(
                 ReconcileDecision.SUCCEEDED,
                 operation_id,
@@ -581,9 +667,7 @@ class ToolExecutor:
                 provider_ref=lookup.provider_ref,
                 result_payload=lookup.result_payload,
             )
-            await self._audit.append(
-                ctx, action, resource, "ok", {**audit_fields, "reason": reason}
-            )
+            await self._safe_audit(ctx, action, resource, "ok", {**audit_fields, "reason": reason})
             return ToolReconcileResult(
                 ReconcileDecision.FAILED,
                 operation_id,
@@ -599,7 +683,7 @@ class ToolExecutor:
             expected_statuses=_RECONCILE_STATUSES,
             next_status="manual_review",
         )
-        await self._audit.append(
+        await self._safe_audit(
             ctx, action, resource, "ok", {**audit_fields, "reason": "manual_review_required"}
         )
         return ToolReconcileResult(
