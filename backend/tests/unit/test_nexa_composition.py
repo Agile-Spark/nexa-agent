@@ -282,6 +282,111 @@ async def test_offline_replay_rejects_private_and_dict_slot_live_wrappers(tmp_pa
         assert custom.run_service.offline_replay is True
 
 
+async def test_offline_replay_rejects_container_subclass_slot_live_wrappers(tmp_path):
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import run_offline_replay, wire_offline_replay
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+    live = build_container("worker", settings)
+    assert live.run_service is not None
+    inner = live.run_service.scenario_registry["general_chat"]["1"]
+
+    class DictSlotWrap(dict):
+        __slots__ = {"inner": "wrapped", "manifest": "doc"}
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            super().__init__()
+            self.inner = wrapped
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.inner.advance(ctx, checkpoint_id, signal)
+
+    class ListPrivateSlotWrap(list):
+        __slots__ = ("__inner", "manifest")
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            super().__init__()
+            self.__inner = wrapped
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.__inner.advance(ctx, checkpoint_id, signal)
+
+    for wrapped in (DictSlotWrap(inner), ListPrivateSlotWrap(inner)):
+        registry = {"general_chat": {"1": wrapped}}
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(settings, scenario_registry=registry)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            await run_offline_replay(
+                settings,
+                tenant_id="default",
+                run_id="queued",
+                scenario_registry=registry,
+            )
+
+
+async def test_offline_replay_accepts_foreign_member_descriptor_custom_scenario(tmp_path):
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import run_offline_replay, wire_offline_replay
+    from nexa.l3_scenarios.controlled import ControlledScenario
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+
+    class SlotOwner:
+        __slots__ = ("hidden",)
+
+    class OfflineForeignDescriptor:
+        __slots__ = ("manifest", "note")
+        scene_id = "runtime_check"
+        scene_version = "1"
+        foreign_member = SlotOwner.hidden
+
+        def __init__(self):
+            self.manifest = ControlledScenario.manifest
+            self.note = "offline-foreign-descriptor"
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    scenario = OfflineForeignDescriptor()
+    registry = {"runtime_check": {"1": scenario}}
+    custom = wire_offline_replay(settings, scenario_registry=registry)
+    assert custom.run_service is not None
+    assert custom.run_service.offline_replay is True
+    if custom.run_pool is not None:
+        await custom.run_pool.close()
+    with pytest.raises(Exception, match="run store unavailable"):
+        await run_offline_replay(
+            settings,
+            tenant_id="default",
+            run_id="queued",
+            scenario_registry=registry,
+        )
+
+
 def test_api_placeholder_write_lookup_uses_shared_status_enum():
     async def run():
         result = await build_container("api").biz_write.lookup(None, "op")

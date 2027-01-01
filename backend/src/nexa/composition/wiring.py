@@ -331,6 +331,8 @@ def _slot_values(obj: Any) -> tuple[Any, ...]:
         for name, descriptor in tuple(mapping.items()):
             if name in _SKIP_SLOT_NAMES or type(descriptor) is not types.MemberDescriptorType:
                 continue
+            if getattr(descriptor, "__objclass__", None) is not base:
+                continue
             try:
                 values.append(descriptor.__get__(obj, owner))
             except AttributeError:
@@ -369,11 +371,12 @@ def _closed_over_class_functions(cls: type) -> tuple[Any, ...]:
 
 
 def _scenario_children(obj: Any) -> tuple[Any, ...]:
-    if isinstance(obj, Mapping):
-        return tuple(obj.values())
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        return tuple(obj)
     children: list[Any] = []
+    if isinstance(obj, Mapping):
+        children.extend(tuple(obj.keys()))
+        children.extend(tuple(obj.values()))
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        children.extend(tuple(obj))
     if isinstance(obj, functools.partial):
         children.append(obj.func)
         children.extend(obj.args)
