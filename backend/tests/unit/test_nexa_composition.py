@@ -56,6 +56,8 @@ def test_offline_replay_container_disables_writes_and_ledger(tmp_path):
     assert container.job_queue is None
     assert container.lease_sweeper is None
     assert container.worker_runtime is None
+    assert container.run_service is not None
+    assert container.run_service.offline_replay is True
     live = build_container(
         "api",
         NexaSettings(
@@ -66,6 +68,8 @@ def test_offline_replay_container_disables_writes_and_ledger(tmp_path):
     )
     assert live.model_gateway is not None
     assert live.model_gateway._ledger._hook is not None
+    assert live.run_service is not None
+    assert live.run_service.offline_replay is False
 
 
 def test_api_placeholder_write_lookup_uses_shared_status_enum():

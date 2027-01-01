@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from nexa.contracts.errors import AuthorizationError, ResourceNotFoundError
+from nexa.composition.wiring import _jsonable_replay
+from nexa.contracts.errors import (
+    AuthorizationError,
+    ControlStoreUnavailableError,
+    ReplayBlocked,
+    ResourceNotFoundError,
+)
 from nexa.contracts.run import (
+    OfflineReplayResult,
     RunRecord,
     RunSnapshot,
     RunStatus,
@@ -17,6 +30,8 @@ from nexa.contracts.run import (
 from nexa.contracts.security import PrincipalKind
 from nexa.l2_application.execution import RunService
 from nexa.l2_application.execution.session_service import SessionService
+
+BACKEND = Path(__file__).resolve().parents[2]
 
 
 def _snapshot(scenario) -> RunSnapshot:
@@ -57,7 +72,11 @@ def replay_service():
     relay = Mock()
     relay.notify_committed = AsyncMock()
     service = RunService(
-        store, SessionService(store), relay, scenario_registry={"scene": {"1": scenario}}
+        store,
+        SessionService(store),
+        relay,
+        scenario_registry={"scene": {"1": scenario}},
+        offline_replay=True,
     )
     store.get_run.return_value = _run()
     store.get_snapshot.return_value = _snapshot(scenario)
@@ -144,6 +163,60 @@ async def test_replay_offline_missing_run_or_snapshot(replay_service, missing):
     _assert_zero_writes(replay_service)
 
 
+async def test_replay_offline_rejects_live_assembly(replay_service):
+    replay_service.offline_replay = False
+    with pytest.raises(ReplayBlocked):
+        await replay_service.replay_offline("tenant", "run")
+    replay_service.scenario_registry["scene"]["1"].advance.assert_not_called()
+    _assert_zero_writes(replay_service)
+
+
+async def test_replay_offline_keeps_business_failed_report(replay_service):
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "failed", error_code=AuthorizationError.code
+    )
+    result = await replay_service.replay_offline("tenant", "run")
+    assert result.outcome_kind == "failed"
+    assert result.error_code == AuthorizationError.code
+    _assert_zero_writes(replay_service)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "exc_type"),
+    [
+        (ReplayBlocked.code, ReplayBlocked),
+        (ControlStoreUnavailableError.code, ControlStoreUnavailableError),
+    ],
+)
+async def test_replay_offline_reraises_blocked_and_store_failures(
+    replay_service, error_code, exc_type
+):
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "failed", error_code=error_code
+    )
+    with pytest.raises(exc_type):
+        await replay_service.replay_offline("tenant", "run")
+    _assert_zero_writes(replay_service)
+
+
+def test_jsonable_replay_converts_mapping_proxy():
+    result = OfflineReplayResult(
+        tenant_id="tenant",
+        run_id="run",
+        snapshot_id="snap",
+        scene_id="scene",
+        scene_version="1",
+        manifest_digest="digest",
+        mode="offline_replay",
+        source_status=RunStatus.SUCCEEDED,
+        outcome_kind="succeeded",
+        result_payload=MappingProxyType({"ok": 1, "nested": MappingProxyType({"x": "y"})}),
+    )
+    payload = _jsonable_replay(result)
+    assert payload["result_payload"] == {"ok": 1, "nested": {"x": "y"}}
+    json.dumps(payload, allow_nan=False)
+
+
 def test_cli_verify_db_baseline_and_offline_replay_parsing(monkeypatch, capsys):
     from entrypoints import cli
 
@@ -214,3 +287,161 @@ def test_cli_offline_replay_missing_run_returns_one(monkeypatch, capsys):
     )
     assert cli.main() == 1
     assert "run or snapshot not found" in capsys.readouterr().err
+
+
+def test_cli_offline_replay_blank_database_url(monkeypatch):
+    from entrypoints import cli
+
+    monkeypatch.setattr(cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="   "))
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+
+
+def test_cli_offline_replay_invalid_settings_are_readable(monkeypatch, capsys):
+    from entrypoints import cli
+
+    def boom():
+        raise ValueError("could not convert string to float: 'nope'")
+
+    monkeypatch.setattr(cli.NexaSettings, "from_env", boom)
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    assert cli.main() == 1
+    err = capsys.readouterr().err
+    assert "could not convert string to float" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("report", [{"amount": Decimal("1.5")}, {"score": float("nan")}])
+def test_cli_offline_replay_rejects_non_json_before_stdout(monkeypatch, capsys, report):
+    from entrypoints import cli
+
+    async def fake_replay(*args, **kwargs):
+        return report
+
+    monkeypatch.setattr(
+        cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="postgresql://db")
+    )
+    monkeypatch.setattr(cli, "run_offline_replay", fake_replay)
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    assert cli.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err
+
+
+def test_cli_offline_replay_business_failed_exits_zero(monkeypatch, capsys):
+    from entrypoints import cli
+
+    async def fake_replay(*args, **kwargs):
+        return {
+            "mode": "offline_replay",
+            "outcome_kind": "failed",
+            "error_code": "authorization_error",
+        }
+
+    monkeypatch.setattr(
+        cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="postgresql://db")
+    )
+    monkeypatch.setattr(cli, "run_offline_replay", fake_replay)
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    assert cli.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome_kind"] == "failed"
+
+
+def test_cli_offline_replay_replay_blocked_exits_one(monkeypatch, capsys):
+    from entrypoints import cli
+
+    async def boom(*args, **kwargs):
+        raise ReplayBlocked("offline replay is blocked")
+
+    monkeypatch.setattr(
+        cli.NexaSettings, "from_env", lambda: cli.NexaSettings(database_url="postgresql://db")
+    )
+    monkeypatch.setattr(cli, "run_offline_replay", boom)
+    monkeypatch.setattr(
+        "sys.argv", ["cli", "offline-replay", "--tenant-id", "t1", "--run-id", "r1"]
+    )
+    assert cli.main() == 1
+    assert "offline replay is blocked" in capsys.readouterr().err
+
+
+def test_cli_missing_run_id_subprocess_exits_one():
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "postgresql://db"
+    env["LANGSMITH_TRACING"] = "false"
+    result = subprocess.run(
+        [sys.executable, "-m", "entrypoints.cli", "offline-replay", "--tenant-id", "t1"],
+        cwd=BACKEND,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr
+
+
+def test_cli_blank_database_url_subprocess_exits_one():
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "   "
+    env["LANGSMITH_TRACING"] = "false"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "entrypoints.cli",
+            "offline-replay",
+            "--tenant-id",
+            "t1",
+            "--run-id",
+            "r1",
+        ],
+        cwd=BACKEND,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "DATABASE_URL" in result.stderr
+    assert result.stdout == ""
+
+
+def test_cli_invalid_runtime_setting_subprocess_is_readable():
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "postgresql://db"
+    env["NEXA_RUN_LEASE_TTL_SECONDS"] = "nope"
+    env["LANGSMITH_TRACING"] = "false"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "entrypoints.cli",
+            "offline-replay",
+            "--tenant-id",
+            "t1",
+            "--run-id",
+            "r1",
+        ],
+        cwd=BACKEND,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert result.stderr
+    assert result.stdout == ""

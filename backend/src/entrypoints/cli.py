@@ -14,16 +14,30 @@ def main() -> int:
 
     from nexa.composition.wiring import verify_db_baseline
 
-    parser = argparse.ArgumentParser(prog="python -m entrypoints.cli")
+    class _Parser(argparse.ArgumentParser):
+        def error(self, message: str) -> None:
+            self.print_usage(sys.stderr)
+            print(f"error: {message}", file=sys.stderr)
+            raise SystemExit(1)
+
+    parser = _Parser(prog="python -m entrypoints.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("verify-db-baseline")
     replay = subparsers.add_parser("offline-replay")
     replay.add_argument("--tenant-id", required=True)
     replay.add_argument("--run-id", required=True)
     replay.add_argument("--checkpoint-id")
-    args = parser.parse_args()
-    settings = NexaSettings.from_env()
-    database_url = settings.database_url
+    try:
+        args = parser.parse_args()
+    except SystemExit as exc:
+        code = exc.code
+        return 0 if code in (0, None) else 1
+    try:
+        settings = NexaSettings.from_env()
+    except Exception as exc:
+        print(str(exc) or exc.__class__.__name__, file=sys.stderr)
+        return 1
+    database_url = (settings.database_url or "").strip()
     if not database_url:
         parser.exit(1, "Set DATABASE_URL to a PostgreSQL database.\n")
     if args.command == "verify-db-baseline":
@@ -43,10 +57,11 @@ def main() -> int:
                 checkpoint_id=args.checkpoint_id,
             )
         )
+        payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
     except Exception as exc:
         print(str(exc) or exc.__class__.__name__, file=sys.stderr)
         return 1
-    json.dump(report, sys.stdout, ensure_ascii=False)
+    sys.stdout.write(payload)
     sys.stdout.write("\n")
     return 0
 

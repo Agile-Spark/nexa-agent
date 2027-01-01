@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -228,6 +228,7 @@ def build_container(
             lease_ttl_seconds=settings.run_lease_ttl_seconds,
             control_store=store,
             default_kb_id=settings.knowledge_kb_id,
+            offline_replay=replay,
         )
         assert store is not None and policy is not None
         if not replay:
@@ -301,10 +302,10 @@ def wire_offline_replay(settings=None, *, scenario_registry=None):
 
 
 def _jsonable_replay(value: Any) -> Any:
-    if is_dataclass(value) and not isinstance(value, type):
-        return {key: _jsonable_replay(item) for key, item in asdict(value).items()}
     if isinstance(value, Mapping):
         return {str(key): _jsonable_replay(item) for key, item in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _jsonable_replay(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, (list, tuple)):
         return [_jsonable_replay(item) for item in value]
     if hasattr(value, "value") and not isinstance(value, (str, bytes)):

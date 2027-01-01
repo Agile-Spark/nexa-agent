@@ -10,7 +10,9 @@ from pathlib import Path
 import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.graph import END, START, StateGraph
 from langgraph.types import Interrupt
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from tests.integration.test_nexa_knowledge_qa import (
     DOC,
@@ -23,10 +25,12 @@ from tests.integration.test_nexa_knowledge_qa import (
 from tests.integration.test_nexa_knowledge_qa import KB as KNOWLEDGE_KB
 
 from nexa.composition import NexaSettings
+from nexa.composition.container import PlaceholderWritePort
 from nexa.composition.wiring import run_offline_replay, wire_offline_replay, wire_worker
 from nexa.contracts.errors import (
     ActiveReferencesError,
     AuthorizationError,
+    ControlStoreUnavailableError,
     ReplayBlocked,
     VersionConflict,
 )
@@ -39,8 +43,14 @@ from nexa.contracts.run import (
 )
 from nexa.contracts.security import SecurityContext
 from nexa.l3_scenarios.controlled import ControlledScenario
+from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
 from nexa.l6_adapters.checkpointer import DeferredPostgresSaver
+from nexa.l6_adapters.db.transition_transaction import transition_transaction
 from nexa.l6_adapters.model_runtime import LiteLLMModelProvider
+from nexa.l6_adapters.repositories.control_repo import (
+    PostgresControlRepository,
+    control_write_transaction,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -135,9 +145,29 @@ class VersionedScenario:
         self.policy = policy
         self.kb_id = kb_id
         self.advanced = 0
+        self.last_checkpoint_id = None
+        self.last_signal = None
+
+    async def _pending_interrupt_ids(self, thread, checkpoint_id):
+        saver = DeferredPostgresSaver(self.pool)
+        session = saver.open_session(thread, checkpoint_id)
+        saved = await session.saver.aget_tuple(_config(thread, checkpoint_id))
+        if saved is None:
+            return ()
+        found = []
+        for item in saved.pending_writes or ():
+            channel = item[1] if len(item) > 1 else None
+            value = item[2] if len(item) > 2 else None
+            if channel != "__interrupt__":
+                continue
+            interrupts = value if isinstance(value, (list, tuple)) else (value,)
+            found.extend(getattr(interrupt, "id", None) for interrupt in interrupts)
+        return tuple(found)
 
     async def advance(self, ctx, checkpoint_id, signal):
         self.advanced += 1
+        self.last_checkpoint_id = checkpoint_id
+        self.last_signal = signal
         if not self.pause:
             return ScenarioOutcome(
                 "succeeded",
@@ -147,6 +177,21 @@ class VersionedScenario:
         saver = DeferredPostgresSaver(self.pool)
         thread = f"{ctx.security.tenant_id}:{ctx.run_id}"
         if signal is not None:
+            pending = (
+                await self._pending_interrupt_ids(thread, checkpoint_id) if checkpoint_id else ()
+            )
+            if (
+                checkpoint_id is None
+                or signal.interrupt_id != "interrupt-1"
+                or pending != ("interrupt-1",)
+            ):
+                return ScenarioOutcome(
+                    "failed",
+                    candidate_events=(
+                        CandidateEvent("run.failed", {"error_code": "approval_mismatch"}),
+                    ),
+                    error_code="approval_mismatch",
+                )
             if self.policy is not None:
                 allowed = await self.policy.authorize(
                     ctx.security, "kb:read", f"kb:{self.kb_id}", {"kb_id": self.kb_id}
@@ -267,6 +312,38 @@ def _blocked_event(url, run_id):
         ).fetchone()
 
 
+def _failed_event(url, run_id):
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT payload_jsonb FROM runtime.run_events
+               WHERE run_id=%s AND event_type='run.failed'
+               ORDER BY seq DESC LIMIT 1""",
+            (run_id,),
+        ).fetchone()
+
+
+def _run_row(url, run_id):
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            "SELECT status, state_version FROM runtime.runs WHERE run_id=%s",
+            (run_id,),
+        ).fetchone()
+
+
+def _model_attempts(url):
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            "SELECT count(*) FROM control.audit_logs WHERE action='model:attempt'"
+        ).fetchone()[0]
+
+
+def _kb_reads(url):
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            "SELECT count(*) FROM control.audit_logs WHERE action='kb:read'"
+        ).fetchone()[0]
+
+
 def _table_snapshot(url):
     snapshot = {}
     with psycopg.connect(url) as conn:
@@ -276,12 +353,15 @@ def _table_snapshot(url):
     return snapshot
 
 
-def _cli_replay(url, run_id, extra_env=None):
+def _cli_replay(url, run_id, extra_env=None, pythonpath=None):
     env = os.environ.copy()
     env["DATABASE_URL"] = url
     env["LANGSMITH_TRACING"] = "false"
     if extra_env:
         env.update(extra_env)
+    if pythonpath:
+        current = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = pythonpath if not current else f"{pythonpath}{os.pathsep}{current}"
     return subprocess.run(
         [
             "uv",
@@ -331,6 +411,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         snapshot = await worker.run_store.get_snapshot(TN, created.run.run_id)
         assert run.status is RunStatus.WAITING_APPROVAL
         assert run.checkpoint_id and snapshot.scene_version == "1"
+        paused_checkpoint_id = run.checkpoint_id
 
         await worker.release_service.publish_release(
             admin,
@@ -357,14 +438,12 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         completed = await worker.run_store.get_run(TN, created.run.run_id)
         assert resumed.status is RunStatus.SUCCEEDED
         assert completed.result_payload == {"scene_version": "1"}
+        assert v1.last_checkpoint_id == paused_checkpoint_id
+        assert v1.last_signal is not None
+        assert v1.last_signal.interrupt_id == "interrupt-1"
         assert v2.advanced == 0
 
-        _deny_kb_read(url, "company-policy")
-        denied_result = await _resume_run(worker, ctx, denied, waiting_denied)
-        assert denied_result.status is RunStatus.FAILED
-        failed = await worker.run_store.get_run(TN, denied.run.run_id)
-        assert failed.status is RunStatus.FAILED
-
+        disabled_advanced = v1.advanced
         with psycopg.connect(url) as conn:
             conn.execute(
                 "UPDATE control.principals SET status='disabled' WHERE principal_id=%s",
@@ -372,11 +451,24 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
             )
         disabled_result = await _resume_run(worker, ctx, disabled, waiting_disabled)
         assert disabled_result.status is RunStatus.FAILED
+        disabled_run = await worker.run_store.get_run(TN, disabled.run.run_id)
+        assert disabled_run.status is RunStatus.FAILED
+        assert v1.advanced == disabled_advanced
+        assert _failed_event(url, disabled.run.run_id)[0]["error_code"] == AuthorizationError.code
         with psycopg.connect(url) as conn:
             conn.execute(
                 "UPDATE control.principals SET status='active' WHERE principal_id=%s",
                 (OWNER,),
             )
+
+        _deny_kb_read(url, "company-policy")
+        denied_advanced = v1.advanced
+        denied_result = await _resume_run(worker, ctx, denied, waiting_denied)
+        assert denied_result.status is RunStatus.FAILED
+        failed = await worker.run_store.get_run(TN, denied.run.run_id)
+        assert failed.status is RunStatus.FAILED
+        assert v1.advanced == denied_advanced + 1
+        assert _failed_event(url, denied.run.run_id)[0]["error_code"] == AuthorizationError.code
 
         with psycopg.connect(url) as conn:
             conn.execute(
@@ -384,17 +476,59 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
                    WHERE tenant_id=%s AND scene_id=%s AND scene_version='1'""",
                 (TN, v1.scene_id),
             )
-        retired_result = await _resume_run(worker, ctx, blocked_retired, waiting_retired)
+        retired_advanced = v1.advanced
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=blocked_retired.run.run_id,
+            approval_id=waiting_retired.approval_id,
+            decision="approved",
+            expected_state_version=waiting_retired.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+        before_retired = await worker.run_store.get_run(TN, blocked_retired.run.run_id)
+        retired_result = await worker.run_service.advance_run(
+            TN, blocked_retired.run.run_id, owner_id="resume-owner"
+        )
         assert retired_result.status is RunStatus.BLOCKED_VERSION
+        retired_run = await worker.run_store.get_run(TN, blocked_retired.run.run_id)
+        assert retired_run.status is RunStatus.BLOCKED_VERSION
+        assert retired_run.state_version == before_retired.state_version + 1
+        assert _run_row(url, blocked_retired.run.run_id) == (
+            "blocked_version",
+            before_retired.state_version + 1,
+        )
         event = _blocked_event(url, blocked_retired.run.run_id)
         assert event[0]["reason"] == "scene_release_retired"
         assert _signal_unconsumed(url, blocked_retired.run.run_id)
+        assert v1.advanced == retired_advanced
 
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE control.scene_releases SET status='retiring', updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND scene_id=%s AND scene_version='1'""",
+                (TN, v1.scene_id),
+            )
         registry[v1.scene_id].pop("1")
-        missing_result = await _resume_run(worker, ctx, missing, waiting_missing)
+        missing_advanced = v1.advanced
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=missing.run.run_id,
+            approval_id=waiting_missing.approval_id,
+            decision="approved",
+            expected_state_version=waiting_missing.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+        before_missing = await worker.run_store.get_run(TN, missing.run.run_id)
+        missing_result = await worker.run_service.advance_run(
+            TN, missing.run.run_id, owner_id="resume-owner"
+        )
         assert missing_result.status is RunStatus.BLOCKED_VERSION
+        missing_run = await worker.run_store.get_run(TN, missing.run.run_id)
+        assert missing_run.status is RunStatus.BLOCKED_VERSION
+        assert missing_run.state_version == before_missing.state_version + 1
         assert _blocked_event(url, missing.run.run_id)[0]["reason"] == "scene_artifact_missing"
         assert _signal_unconsumed(url, missing.run.run_id)
+        assert v1.advanced == missing_advanced
 
 
 async def test_offline_replay_runtime_check_cli_and_zero_writes(migrated_temp_db):
@@ -448,43 +582,93 @@ async def test_offline_replay_runtime_check_cli_and_zero_writes(migrated_temp_db
     assert absent.returncode == 1
 
 
-async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_db):
+async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_db, monkeypatch):
     url = migrated_temp_db
     ctx = _seed_principal(url, OWNER, ("employee",))
-    scenario = VersionedScenario("1", pause=True, scene_id="waitprobe")
-    worker = _worker(url, {scenario.scene_id: {"1": scenario}})
-    scenario.pool = worker.run_pool
+    worker = wire_worker(NexaSettings(database_url=url))
     async with worker.worker_runtime.open():
-        created, waiting = await _pause_run(worker, ctx, scenario.scene_id, "1")
+        created = await worker.run_service.create_run(
+            ctx,
+            scene_id="runtime_check",
+            scene_version="1",
+            input_payload={"wait_approval": True},
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, created.run.run_id, owner_id="pause-owner"
+        )
         run_id = created.run.run_id
         assert waiting.status is RunStatus.WAITING_APPROVAL
+        paused = await worker.run_store.get_run(TN, run_id)
+        paused_checkpoint = paused.checkpoint_id
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+        assert _signal_unconsumed(url, run_id)
 
     before = _table_snapshot(url)
-    report = await run_offline_replay(
-        NexaSettings(database_url=url),
-        tenant_id=TN,
-        run_id=run_id,
-        scenario_registry={scenario.scene_id: {"1": scenario}},
-    )
-    assert report["outcome_kind"] == "wait_approval"
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    async with replay.run_pool:
+        report = await replay.run_service.replay_offline(TN, run_id)
+    assert report.outcome_kind == "succeeded"
+    assert report.result_payload == {"wait_approval": True}
     cli = _cli_replay(url, run_id)
-    # Default registry does not contain waitprobe, so CLI reports blocked_version JSON.
     assert cli.returncode == 0, cli.stderr
-    assert json.loads(cli.stdout)["outcome_kind"] == "blocked_version"
+    payload = json.loads(cli.stdout)
+    assert payload["outcome_kind"] == "succeeded"
+    assert payload["result_payload"] == {"wait_approval": True}
+    assert _signal_unconsumed(url, run_id)
+    run = None
+    replay_check = wire_offline_replay(NexaSettings(database_url=url))
+    async with replay_check.run_pool:
+        run = await replay_check.run_store.get_run(TN, run_id)
+    assert run.checkpoint_id == paused_checkpoint
     assert _table_snapshot(url) == before
 
     production_calls = {"send": 0, "lookup": 0}
+    original_send = PlaceholderWritePort.send
+    original_lookup = PlaceholderWritePort.lookup
 
-    class ProbeScenario:
+    async def counted_send(self, ctx, operation_id, target_resource, payload):
+        production_calls["send"] += 1
+        return await original_send(self, ctx, operation_id, target_resource, payload)
+
+    async def counted_lookup(self, ctx, operation_id):
+        production_calls["lookup"] += 1
+        return await original_lookup(self, ctx, operation_id)
+
+    monkeypatch.setattr(PlaceholderWritePort, "send", counted_send)
+    monkeypatch.setattr(PlaceholderWritePort, "lookup", counted_lookup)
+
+    class SendProbe:
         scene_id = "runtime_check"
         scene_version = "1"
         manifest = ControlledScenario.manifest
 
         def __init__(self, write):
             self.write = write
+            self.entered = 0
 
         async def advance(self, ctx, checkpoint_id, signal):
+            self.entered += 1
             await self.write.send(ctx.security, "op", "resource", {})
+            return ScenarioOutcome("succeeded")
+
+    class LookupProbe:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, write):
+            self.write = write
+            self.entered = 0
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            self.entered += 1
             await self.write.lookup(ctx.security, "op")
             return ScenarioOutcome("succeeded")
 
@@ -495,25 +679,40 @@ async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_
         )
         await live.run_service.advance_run(TN, created.run.run_id, owner_id="probe-owner")
         probe_run = created.run.run_id
+        await live.biz_write.send(None, "probe-live", "resource", {})
+        await live.biz_write.lookup(None, "probe-live")
+    assert production_calls == {"send": 1, "lookup": 1}
+    production_calls["send"] = 0
+    production_calls["lookup"] = 0
 
-    replay = wire_offline_replay(NexaSettings(database_url=url))
-    probe = ProbeScenario(replay.biz_write)
-    replay = wire_offline_replay(
+    send_replay = wire_offline_replay(NexaSettings(database_url=url))
+    send_probe = SendProbe(send_replay.biz_write)
+    send_replay = wire_offline_replay(
         NexaSettings(database_url=url),
-        scenario_registry={"runtime_check": {"1": probe}},
+        scenario_registry={"runtime_check": {"1": send_probe}},
     )
-    probe.write = replay.biz_write
+    send_probe.write = send_replay.biz_write
     before_probe = _table_snapshot(url)
-    async with replay.run_pool:
+    async with send_replay.run_pool:
         with pytest.raises(ReplayBlocked):
-            await replay.run_service.replay_offline(TN, probe_run)
+            await send_replay.run_service.replay_offline(TN, probe_run)
+    assert send_probe.entered == 1
+    lookup_replay = wire_offline_replay(NexaSettings(database_url=url))
+    lookup_probe = LookupProbe(lookup_replay.biz_write)
+    lookup_replay = wire_offline_replay(
+        NexaSettings(database_url=url),
+        scenario_registry={"runtime_check": {"1": lookup_probe}},
+    )
+    lookup_probe.write = lookup_replay.biz_write
+    async with lookup_replay.run_pool:
         with pytest.raises(ReplayBlocked):
-            await replay.biz_write.lookup(None, "op")
+            await lookup_replay.run_service.replay_offline(TN, probe_run)
+    assert lookup_probe.entered == 1
     assert production_calls == {"send": 0, "lookup": 0}
     assert _table_snapshot(url) == before_probe
 
 
-async def test_offline_replay_general_chat_mock_response(migrated_temp_db, tmp_path):
+async def test_offline_replay_general_chat_mock_response(migrated_temp_db, tmp_path, monkeypatch):
     url = migrated_temp_db
     ctx = _seed_principal(url, OWNER, ("employee",))
     config = tmp_path / "models.yaml"
@@ -533,6 +732,11 @@ async def test_offline_replay_general_chat_mock_response(migrated_temp_db, tmp_p
         embedding_provider="litellm",
         chat_model="chat-default",
     )
+    chat_env = {
+        "RAG_MODEL_CONFIG": str(config),
+        "RAG_EMBEDDING_PROVIDER": "litellm",
+        "RAG_CHAT_MODEL": "chat-default",
+    }
     worker = wire_worker(settings)
     async with worker.worker_runtime.open():
         created = await worker.run_service.create_run(
@@ -544,23 +748,49 @@ async def test_offline_replay_general_chat_mock_response(migrated_temp_db, tmp_p
         result = await worker.run_service.advance_run(TN, created.run.run_id, owner_id="chat-owner")
         assert result.status is RunStatus.SUCCEEDED
         run_id = created.run.run_id
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="general_chat",
+            scene_version="1",
+            input_payload={"question": "queued-hello", "history": []},
+        )
+        queued_id = queued.run.run_id
+        attempts_before_live = _model_attempts(url)
+        with pytest.raises(ReplayBlocked):
+            await worker.run_service.replay_offline(TN, queued_id)
+        assert _model_attempts(url) == attempts_before_live
 
     before = _table_snapshot(url)
     report = await run_offline_replay(settings, tenant_id=TN, run_id=run_id)
     assert report["mode"] == "offline_replay"
     assert report["outcome_kind"] == "succeeded"
-    cli = _cli_replay(
-        url,
-        run_id,
-        extra_env={
-            "RAG_MODEL_CONFIG": str(config),
-            "RAG_EMBEDDING_PROVIDER": "litellm",
-            "RAG_CHAT_MODEL": "chat-default",
-        },
-    )
+    cli = _cli_replay(url, run_id, extra_env=chat_env)
     assert cli.returncode == 0, cli.stderr
     assert json.loads(cli.stdout)["outcome_kind"] == "succeeded"
     assert _table_snapshot(url) == before
+
+    provider_calls = {"n": 0}
+    original = LiteLLMModelProvider.acomplete
+
+    async def counted(self, request, *, deployment):
+        provider_calls["n"] += 1
+        return await original(self, request, deployment=deployment)
+
+    monkeypatch.setattr(LiteLLMModelProvider, "acomplete", counted)
+    queued_before = _table_snapshot(url)
+    attempts_before = _model_attempts(url)
+    queued_report = await run_offline_replay(settings, tenant_id=TN, run_id=queued_id)
+    assert queued_report["outcome_kind"] == "succeeded"
+    assert queued_report["result_payload"]["answer"] == "offline-replay-answer"
+    assert provider_calls["n"] > 0
+    assert _model_attempts(url) == attempts_before
+    queued_cli = _cli_replay(url, queued_id, extra_env=chat_env)
+    assert queued_cli.returncode == 0, queued_cli.stderr
+    queued_payload = json.loads(queued_cli.stdout)
+    assert queued_payload["outcome_kind"] == "succeeded"
+    assert queued_payload["result_payload"]["answer"] == "offline-replay-answer"
+    assert _model_attempts(url) == attempts_before
+    assert _table_snapshot(url) == queued_before
 
 
 async def test_offline_replay_knowledge_qa_zero_writes(kb_settings, monkeypatch, tmp_path):
@@ -634,6 +864,13 @@ model_list:
         assert result.status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.WAITING_APPROVAL}
         run_id = created.run.run_id
         assert run is not None
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="knowledge_qa",
+            scene_version="1",
+            input_payload={"question": QUESTION, "history": []},
+        )
+        queued_id = queued.run.run_id
 
     before = _table_snapshot(url)
     report = await run_offline_replay(settings, tenant_id=TN, run_id=run_id)
@@ -641,3 +878,166 @@ model_list:
     assert "outcome_kind" in report
     json.dumps(report)
     assert _table_snapshot(url) == before
+
+    provider.requests.clear()
+    queued_before = _table_snapshot(url)
+    reads_before = _kb_reads(url)
+    attempts_before = _model_attempts(url)
+    queued_report = await run_offline_replay(settings, tenant_id=TN, run_id=queued_id)
+    assert queued_report["mode"] == "offline_replay"
+    assert queued_report["outcome_kind"] == "succeeded"
+    assert queued_report["result_payload"]["citations"]
+    assert provider.requests
+    assert _kb_reads(url) == reads_before
+    assert _model_attempts(url) == attempts_before
+    hook_dir = tmp_path / "cli-hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "from nexa.l6_adapters.model_runtime import LiteLLMModelProvider\n"
+        "from tests.integration.test_nexa_knowledge_qa import OfflineProvider\n"
+        "_provider = OfflineProvider('standard')\n"
+        "async def _complete(self, request, *, deployment):\n"
+        "    return await _provider.acomplete(request, deployment=deployment)\n"
+        "async def _embed(self, request, *, deployment):\n"
+        "    return await _provider.aembed(request, deployment=deployment)\n"
+        "async def _rerank(self, request, *, deployment):\n"
+        "    return await _provider.arerank(request, deployment=deployment)\n"
+        "LiteLLMModelProvider.acomplete = _complete\n"
+        "LiteLLMModelProvider.aembed = _embed\n"
+        "LiteLLMModelProvider.arerank = _rerank\n",
+        encoding="utf-8",
+    )
+    queued_cli = _cli_replay(
+        url,
+        queued_id,
+        extra_env={
+            "RAG_MODEL_CONFIG": str(config),
+            "RAG_EMBEDDING_PROVIDER": "litellm",
+            "RAG_CHAT_MODEL": "chat-default",
+            "NEXA_KNOWLEDGE_TENANT_ID": TN,
+            "NEXA_KNOWLEDGE_KB_ID": KNOWLEDGE_KB,
+            "NEXA_KNOWLEDGE_SCHEMA": kb_settings.schema,
+            "NEXA_KNOWLEDGE_RERANK_MODEL": "rerank",
+        },
+        pythonpath=f"{hook_dir}{os.pathsep}{BACKEND}",
+    )
+    assert queued_cli.returncode == 0, queued_cli.stderr
+    cli_payload = json.loads(queued_cli.stdout)
+    assert cli_payload["outcome_kind"] == "succeeded"
+    assert cli_payload["result_payload"]["citations"]
+    assert _kb_reads(url) == reads_before
+    assert _model_attempts(url) == attempts_before
+    assert _table_snapshot(url) == queued_before
+
+
+async def test_read_only_control_repo_ignores_live_transactions(migrated_temp_db):
+    url = migrated_temp_db
+    readonly = PostgresControlRepository(url, read_only=True)
+    async with readonly._connection() as conn:
+        row = await (await conn.execute("SHOW transaction_read_only")).fetchone()
+        assert row["transaction_read_only"] == "on"
+        independent = conn
+    async with await psycopg.AsyncConnection.connect(url, row_factory=dict_row) as live:
+        token = transition_transaction.set((url, live))
+        write_token = control_write_transaction.set((url, live))
+        try:
+            async with readonly._connection() as nested:
+                assert nested is not live
+                assert nested is not independent
+                row = await (await nested.execute("SHOW transaction_read_only")).fetchone()
+                assert row["transaction_read_only"] == "on"
+            await live.execute("BEGIN")
+            before = await (
+                await live.execute(
+                    """SELECT count(*) AS n FROM pg_locks
+                       WHERE locktype = 'advisory' AND pid = pg_backend_pid()"""
+                )
+            ).fetchone()
+            await readonly.get_scene_release(TN, "runtime_check", "1")
+            after = await (
+                await live.execute(
+                    """SELECT count(*) AS n FROM pg_locks
+                       WHERE locktype = 'advisory' AND pid = pg_backend_pid()"""
+                )
+            ).fetchone()
+            assert after["n"] == before["n"]
+            await live.execute("ROLLBACK")
+        finally:
+            control_write_transaction.reset(write_token)
+            transition_transaction.reset(token)
+
+
+async def test_offline_replay_cli_propagates_graph_blocked_and_store_errors(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx, scene_id="runtime_check", scene_version="1", input_payload={"ok": True}
+        )
+        run_id = created.run.run_id
+
+    class RaisingScenario:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, saver, error):
+            self.error = error
+            self.bridge = LangGraphScenarioBridge(saver)
+            graph = StateGraph(dict)
+            graph.add_node("raise_error", self._raise)
+            graph.add_edge(START, "raise_error")
+            graph.add_edge("raise_error", END)
+            self.graph = graph.compile()
+
+        async def _raise(self, state):
+            raise self.error
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.bridge.advance(
+                self.graph,
+                ctx,
+                checkpoint_id,
+                signal,
+                initial_input=lambda: {"ok": True},
+                result_payload=lambda state: {"ok": True},
+            )
+
+    from entrypoints import cli
+
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    for error in (
+        ReplayBlocked("offline replay is blocked"),
+        ControlStoreUnavailableError("control store unavailable"),
+    ):
+
+        async def fake_replay(
+            settings,
+            *,
+            tenant_id,
+            run_id,
+            checkpoint_id=None,
+            scenario_registry=None,
+            injected=error,
+        ):
+            from nexa.composition.wiring import _jsonable_replay
+
+            container = wire_offline_replay(settings)
+            scenario = RaisingScenario(container.run_store.saver, injected)
+            container.run_service.scenario_registry = {"runtime_check": {"1": scenario}}
+            async with container.run_pool:
+                result = await container.run_service.replay_offline(
+                    tenant_id, run_id, checkpoint_id=checkpoint_id
+                )
+            return _jsonable_replay(result)
+
+        monkeypatch.setattr(cli, "run_offline_replay", fake_replay)
+        monkeypatch.setattr(
+            "sys.argv",
+            ["cli", "offline-replay", "--tenant-id", TN, "--run-id", run_id],
+        )
+        assert await asyncio.to_thread(cli.main) == 1

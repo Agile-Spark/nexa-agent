@@ -11,6 +11,8 @@ from uuid import uuid4
 from nexa.contracts.control import KBIndexVersionRecord
 from nexa.contracts.errors import (
     AuthorizationError,
+    ControlStoreUnavailableError,
+    ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
     VersionConflict,
@@ -72,6 +74,7 @@ class RunService:
         lease_ttl_seconds: float = 30.0,
         control_store: ControlStorePort | None = None,
         default_kb_id: str | None = None,
+        offline_replay: bool = False,
     ):
         self.run_store = run_store
         self.session_service = session_service
@@ -80,6 +83,7 @@ class RunService:
         self.lease_ttl_seconds = lease_ttl_seconds
         self.control_store = control_store
         self.default_kb_id = default_kb_id
+        self.offline_replay = offline_replay
 
     def _index_lock_keys(self, snapshot: RunSnapshot) -> tuple[tuple[str, str], ...]:
         return self._index_lock_keys_from_versions(snapshot.index_versions)
@@ -571,6 +575,8 @@ class RunService:
         checkpoint_id: str | None = None,
         signal: ResumeSignal | None = None,
     ) -> OfflineReplayResult:
+        if not self.offline_replay:
+            raise ReplayBlocked("offline replay requires an offline_replay assembled RunService")
         run = await self.run_store.get_run(tenant_id, run_id)
         snapshot = await self.run_store.get_snapshot(tenant_id, run_id)
         if run is None or snapshot is None:
@@ -611,17 +617,24 @@ class RunService:
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
             )
         assert scenario is not None
-        outcome = await scenario.advance(
-            ScenarioRunContext(
-                "offline_replay",
-                security,
-                snapshot,
-                run_id,
-                run.session_id,
-            ),
-            target_checkpoint_id,
-            target_signal,
-        )
+        try:
+            outcome = await scenario.advance(
+                ScenarioRunContext(
+                    "offline_replay",
+                    security,
+                    snapshot,
+                    run_id,
+                    run.session_id,
+                ),
+                target_checkpoint_id,
+                target_signal,
+            )
+        except (ReplayBlocked, ControlStoreUnavailableError):
+            raise
+        if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
+            raise ReplayBlocked("offline replay is blocked")
+        if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:
+            raise ControlStoreUnavailableError("control store unavailable during offline replay")
         # Checkpoint writes stay in the DeferredPostgresSaver memory session and
         # are discarded with the replay call. Never flush, lease, or commit.
         return self._offline_result(

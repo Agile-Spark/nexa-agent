@@ -117,6 +117,11 @@ class PostgresControlRepository:
         return {}
 
     def _shared_connection(self) -> psycopg.AsyncConnection[DictRow] | None:
+        # Read-only replay must never borrow a live control or runtime transaction
+        # connection; those sessions are writable and would skip the read-only
+        # connect options.
+        if self._read_only:
+            return None
         return (
             self._transaction.get()
             or control_write_connection(self._database_url)
