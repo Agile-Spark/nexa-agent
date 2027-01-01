@@ -344,6 +344,36 @@ async def _sleep_until_expired(lease_until: datetime) -> None:
     await asyncio.sleep(max(0.1, remaining + 0.2))
 
 
+async def _wait_until_pg_time(url: str, sql: str, params: tuple, timeout: float = 8.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        with psycopg.connect(url) as conn:
+            if conn.execute(sql, params).fetchone()[0]:
+                return
+        await asyncio.sleep(0.05)
+    raise AssertionError("timed out waiting for PostgreSQL clock")
+
+
+def _hold_uncommitted_logical_step(
+    url: str, held: threading.Event, release: threading.Event
+) -> None:
+    conn = psycopg.connect(url)
+    try:
+        conn.execute(
+            """INSERT INTO runtime.operation_ledger(
+                   tenant_id, operation_id, run_id, logical_step, tool_name, tool_version,
+                   target_resource, canonical_args_hash, approval_id, fencing_token, status
+               ) VALUES (%s, 'op-blocker', 'run-1', 'biz_create_ticket:rev1',
+                         'biz_create_ticket', '1', 'ticket:ops', %s, NULL, 1, 'in_flight')""",
+            (TENANT, HASH),
+        )
+        held.set()
+        release.wait(timeout=30)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 async def test_lease_expiry_while_waiting_on_approval_lock_rejects_reserve(ledger_db):
     lease_until = datetime.now(UTC) + timedelta(seconds=1.5)
     _seed(ledger_db, lease_until=lease_until)
@@ -449,6 +479,74 @@ async def test_reserve_recheck_and_update_status_do_not_deadlock(ledger_db):
     assert updated.status == "succeeded"
     row = await repo.get_operation(TENANT, "op-1")
     assert row is not None and row.status == "succeeded"
+
+
+async def test_lease_expiry_after_unique_insert_wait_rolls_back_reserve(ledger_db):
+    lease_until = datetime.now(UTC) + timedelta(seconds=2)
+    _seed(ledger_db, lease_until=lease_until)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_uncommitted_logical_step,
+        args=(ledger_db, held, release),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(repo.reserve_once(_request()))
+    await _wait_for_lock(ledger_db)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT lease_until <= clock_timestamp()
+             FROM runtime.runs
+            WHERE tenant_id=%s AND run_id='run-1'""",
+        (TENANT,),
+    )
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(StaleLease):
+        await task
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 0
+
+
+async def test_approval_expiry_while_waiting_on_approval_lock_reports_expired(ledger_db):
+    expires_at = datetime.now(UTC) + timedelta(seconds=2)
+    with psycopg.connect(ledger_db, autocommit=True) as conn:
+        conn.execute(
+            """UPDATE runtime.approvals SET expires_at=%s
+               WHERE tenant_id=%s AND approval_id='appr-1'""",
+            (expires_at, TENANT),
+        )
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_row,
+        args=(
+            ledger_db,
+            "SELECT 1 FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s FOR UPDATE",
+            (TENANT, "appr-1"),
+            held,
+            release,
+        ),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(repo.reserve_once(_request()))
+    await _wait_for_lock(ledger_db)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT expires_at <= clock_timestamp()
+             FROM runtime.approvals
+            WHERE tenant_id=%s AND approval_id='appr-1'""",
+        (TENANT,),
+    )
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(ApprovalMismatch) as exc:
+        await task
+    assert exc.value.detail["reason"] == "approval_expired"
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 0
 
 
 async def test_read_only_blocks_writes(ledger_db):

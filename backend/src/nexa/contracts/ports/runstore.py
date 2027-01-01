@@ -110,6 +110,14 @@ class ApprovalStorePort(Protocol):
 class OperationLedgerPort(Protocol):
     async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None: ...
     async def reserve_once(self, req: ReserveOperationRequest) -> ReserveOperationResult: ...
+    async def assert_active_lease(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
+    ) -> None: ...
     async def update_status(
         self,
         *,

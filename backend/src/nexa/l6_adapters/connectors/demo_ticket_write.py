@@ -22,7 +22,6 @@ class FaultInjectableTicketConnector:
         self.send_calls: list[dict[str, Any]] = []
         self.lookup_calls: list[dict[str, Any]] = []
         self._modes: dict[OperationKey, dict[str, Any]] = {}
-        self._default_modes: dict[str, dict[str, Any]] = {}
         self._accepted: dict[OperationKey, dict[str, Any]] = {}
         self._failed_lookup: dict[OperationKey, WriteLookupStatus] = {}
         self._in_flight: set[OperationKey] = set()
@@ -51,37 +50,32 @@ class FaultInjectableTicketConnector:
         operation_id: str,
         mode: FaultMode,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
         lookup_override: LookupOverride | None = None,
         on_before_accept: Callable[[], None] | None = None,
         on_after_accept: Callable[[], None] | None = None,
         error: BaseException | None = None,
     ) -> None:
-        config = {
+        if not tenant_id:
+            raise ValueError("tenant_id is required for per-operation fault configuration")
+        self._modes[self._key(tenant_id, operation_id)] = {
             "mode": mode,
             "lookup_override": lookup_override,
             "on_before_accept": on_before_accept,
             "on_after_accept": on_after_accept,
             "error": error,
         }
-        if tenant_id is None:
-            self._default_modes[operation_id] = config
-        else:
-            self._modes[self._key(tenant_id, operation_id)] = config
 
     def _config(self, tenant_id: str, operation_id: str) -> dict[str, Any]:
         return self._modes.get(
             self._key(tenant_id, operation_id),
-            self._default_modes.get(
-                operation_id,
-                {
-                    "mode": self.default_mode,
-                    "lookup_override": None,
-                    "on_before_accept": None,
-                    "on_after_accept": None,
-                    "error": None,
-                },
-            ),
+            {
+                "mode": self.default_mode,
+                "lookup_override": None,
+                "on_before_accept": None,
+                "on_after_accept": None,
+                "error": None,
+            },
         )
 
     @staticmethod
@@ -155,6 +149,10 @@ class FaultInjectableTicketConnector:
         key = self._key(tenant_id, operation_id)
         self.lookup_calls.append({"operation_id": operation_id, "tenant_id": tenant_id})
         config = self._config(tenant_id, operation_id)
+        if key in self._in_flight:
+            # A late send can still succeed. Do not let lookup_override report a
+            # definite failure while the original request is still in flight.
+            return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
         override = config["lookup_override"]
         if override is not None:
             status = self._as_lookup_status(override)
@@ -171,8 +169,6 @@ class FaultInjectableTicketConnector:
                 provider_ref=accepted["ticket_id"],
                 result_payload=dict(accepted),
             )
-        if key in self._in_flight:
-            return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
         if key in self._failed_lookup:
             return WriteLookupResult(self._failed_lookup[key])
         if config["mode"] == "indeterminate" and any(

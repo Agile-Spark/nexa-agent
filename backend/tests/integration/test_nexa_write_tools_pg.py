@@ -7,9 +7,17 @@ import psycopg
 import pytest
 
 from nexa.contracts.errors import StaleLease
+from nexa.contracts.ports.runstore import OperationLedgerPort
 from nexa.contracts.run import LeaseToken, canonical_digest
 from nexa.contracts.security import PrincipalKind, SecurityContext
-from nexa.contracts.tool import ReconcileDecision, ToolWriteStatus, WritePlan
+from nexa.contracts.tool import (
+    OperationRecord,
+    ReconcileDecision,
+    ReserveOperationRequest,
+    ReserveOperationResult,
+    ToolWriteStatus,
+    WritePlan,
+)
 from nexa.l4_capabilities.tools import ToolExecutor, ToolRegistry, register_business_write_tools
 from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
 from nexa.l6_adapters.db.alembic_runner import upgrade_db
@@ -83,11 +91,46 @@ def write_db(temp_database_url: str) -> str:
     return temp_database_url
 
 
-def _executor(url: str, connector: FaultInjectableTicketConnector | None = None):
+class ProtocolOnlyLedger:
+    """Delegates only the public OperationLedgerPort methods."""
+
+    def __init__(self, inner: PostgresOperationLedgerRepository) -> None:
+        self._inner = inner
+
+    async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None:
+        return await self._inner.get_operation(tenant_id, operation_id)
+
+    async def reserve_once(self, req: ReserveOperationRequest) -> ReserveOperationResult:
+        return await self._inner.reserve_once(req)
+
+    async def assert_active_lease(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
+    ) -> None:
+        await self._inner.assert_active_lease(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            lease_owner=lease_owner,
+            fencing_token=fencing_token,
+        )
+
+    async def update_status(self, **kwargs) -> OperationRecord:
+        return await self._inner.update_status(**kwargs)
+
+
+def _executor(
+    url: str,
+    connector: FaultInjectableTicketConnector | None = None,
+    ledger: OperationLedgerPort | None = None,
+):
     registry = ToolRegistry()
     connector = connector or FaultInjectableTicketConnector()
     register_business_write_tools(registry, connector)
-    ledger = PostgresOperationLedgerRepository(url)
+    ledger = ledger or PostgresOperationLedgerRepository(url)
     policy = AsyncMock()
     policy.authorize.return_value = True
     executor = ToolExecutor(registry, policy, AuditService(AsyncMock()), operation_ledger=ledger)
@@ -118,6 +161,36 @@ async def test_foreign_tenant_lease_does_not_consume_or_send(write_db):
 
 async def test_stale_fence_reconcile_does_not_lookup(write_db):
     executor, connector, ledger = _executor(write_db)
+    result = await executor.execute(
+        _security(),
+        "biz_create_ticket",
+        ARGS,
+        target_resource=TARGET,
+        write_plan=PLAN,
+        approval_id="appr-1",
+        lease=_lease(),
+    )
+    assert result.status is ToolWriteStatus.EXECUTED
+    with psycopg.connect(write_db, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE runtime.operation_ledger SET status='in_flight' WHERE operation_id='op-1'"
+        )
+        conn.execute(
+            """UPDATE runtime.runs
+                  SET fencing_token=2, lease_owner='worker-2'
+                WHERE tenant_id=%s AND run_id='run-1'""",
+            (TENANT,),
+        )
+    with pytest.raises(StaleLease):
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=_lease(fence=1))
+    assert connector.lookup_count == 0
+    row = await ledger.get_operation(TENANT, "op-1")
+    assert row is not None and row.status == "in_flight"
+
+
+async def test_protocol_only_ledger_stale_fence_skips_lookup(write_db):
+    inner = PostgresOperationLedgerRepository(write_db)
+    executor, connector, ledger = _executor(write_db, ledger=ProtocolOnlyLedger(inner))
     result = await executor.execute(
         _security(),
         "biz_create_ticket",
@@ -191,3 +264,96 @@ async def test_takeover_lookup_does_not_fail_while_prior_send_can_arrive(write_d
     assert lookup.status.value == "succeeded"
     final = await ledger.get_operation(TENANT, "op-1")
     assert final is not None and final.status != "failed"
+
+
+async def test_in_flight_lookup_override_not_accepted_goes_manual_review(write_db):
+    connector = FaultInjectableTicketConnector()
+    entered, release = threading.Event(), threading.Event()
+
+    def pause() -> None:
+        entered.set()
+        release.wait(timeout=10)
+
+    connector.configure_operation(
+        "op-1",
+        "succeed",
+        tenant_id=TENANT,
+        lookup_override="definitely_not_accepted",
+        on_before_accept=pause,
+    )
+    executor, connector, ledger = _executor(write_db, connector)
+    send_task = asyncio.create_task(
+        executor.execute(
+            _security(),
+            "biz_create_ticket",
+            ARGS,
+            target_resource=TARGET,
+            write_plan=PLAN,
+            approval_id="appr-1",
+            lease=_lease(),
+        )
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    with psycopg.connect(write_db, autocommit=True) as conn:
+        conn.execute(
+            """UPDATE runtime.runs
+                  SET fencing_token=2, lease_owner='worker-2',
+                      lease_until=%s
+                WHERE tenant_id=%s AND run_id='run-1'""",
+            (datetime.now(UTC) + timedelta(minutes=5), TENANT),
+        )
+    reconciled = await executor.reconcile(
+        _security(),
+        "biz_create_ticket",
+        "op-1",
+        lease=_lease(owner="worker-2", fence=2),
+    )
+    assert reconciled.decision is ReconcileDecision.MANUAL_REVIEW
+    row = await ledger.get_operation(TENANT, "op-1")
+    assert row is not None and row.status == "manual_review"
+    release.set()
+    with pytest.raises(StaleLease):
+        await send_task
+    connector.configure_operation("op-1", "succeed", tenant_id=TENANT)
+    lookup = await connector.lookup(_security(), "op-1")
+    assert lookup.status.value == "succeeded"
+    final = await ledger.get_operation(TENANT, "op-1")
+    assert final is not None and final.status == "manual_review"
+
+
+async def test_determinate_failed_lookup_converges_to_failed(write_db):
+    connector = FaultInjectableTicketConnector()
+    connector.configure_operation("op-1", "failed", tenant_id=TENANT)
+    executor, connector, ledger = _executor(write_db, connector)
+    result = await executor.execute(
+        _security(),
+        "biz_create_ticket",
+        ARGS,
+        target_resource=TARGET,
+        write_plan=PLAN,
+        approval_id="appr-1",
+        lease=_lease(),
+    )
+    assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
+    row = await ledger.get_operation(TENANT, "op-1")
+    assert row is not None and row.status == "unknown"
+    reconciled = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=_lease())
+    assert reconciled.decision is ReconcileDecision.FAILED
+    assert reconciled.reason == "write_not_accepted"
+    final = await ledger.get_operation(TENANT, "op-1")
+    assert final is not None and final.status == "failed"
+    assert connector.lookup_count == 1
+
+
+async def test_configure_operation_fault_is_tenant_scoped(write_db):
+    connector = FaultInjectableTicketConnector()
+    connector.configure_operation("legacy", "failed", tenant_id=TENANT)
+    with pytest.raises(RuntimeError):
+        await connector.send(_security(), "legacy", TARGET, ARGS)
+    tenant_b = _security(tenant_id="other")
+    accepted = await connector.send(tenant_b, "legacy", TARGET, ARGS)
+    assert accepted["operation_id"] == "legacy"
+    lookup_b = await connector.lookup(tenant_b, "legacy")
+    assert lookup_b.status.value == "succeeded"
+    lookup_a = await connector.lookup(_security(), "legacy")
+    assert lookup_a.status.value == "definitely_not_accepted"

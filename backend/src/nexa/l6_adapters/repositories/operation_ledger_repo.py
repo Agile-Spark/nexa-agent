@@ -237,26 +237,40 @@ class PostgresOperationLedgerRepository:
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
     ) -> Mapping[str, Any] | None:
         if req.approval_id:
-            return await (
+            row = await (
                 await conn.execute(
-                    """SELECT *, (expires_at > clock_timestamp()) AS not_expired
-                       FROM runtime.approvals
+                    """SELECT * FROM runtime.approvals
                        WHERE tenant_id=%s AND approval_id=%s FOR UPDATE""",
                     (req.tenant_id, req.approval_id),
                 )
             ).fetchone()
-        return await (
+        else:
+            row = await (
+                await conn.execute(
+                    """SELECT * FROM runtime.approvals
+                       WHERE tenant_id=%s AND run_id=%s AND operation_id=%s
+                         AND status='approved'
+                       ORDER BY created_at DESC
+                       LIMIT 1
+                       FOR UPDATE""",
+                    (req.tenant_id, req.run_id, req.operation_id),
+                )
+            ).fetchone()
+        if row is None:
+            return None
+        # Evaluate expiry only after the row lock is held. Expressions in the
+        # locking SELECT can retain the pre-wait clock_timestamp() snapshot.
+        expiry = await (
             await conn.execute(
-                """SELECT *, (expires_at > clock_timestamp()) AS not_expired
+                """SELECT (expires_at > clock_timestamp()) AS not_expired
                    FROM runtime.approvals
-                   WHERE tenant_id=%s AND run_id=%s AND operation_id=%s
-                     AND status='approved'
-                   ORDER BY created_at DESC
-                   LIMIT 1
-                   FOR UPDATE""",
-                (req.tenant_id, req.run_id, req.operation_id),
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (req.tenant_id, row["approval_id"]),
             )
         ).fetchone()
+        locked = dict(row)
+        locked["not_expired"] = bool(expiry["not_expired"]) if expiry is not None else False
+        return locked
 
     @staticmethod
     def _approval_mismatch(reason: str, approval_id: str | None) -> ApprovalMismatch:
@@ -306,6 +320,20 @@ class PostgresOperationLedgerRepository:
             (req.tenant_id, approval_id, req.run_id),
         )
         if cur.rowcount != 1:
+            current = await (
+                await conn.execute(
+                    """SELECT status, (expires_at > clock_timestamp()) AS not_expired
+                       FROM runtime.approvals
+                       WHERE tenant_id=%s AND approval_id=%s""",
+                    (req.tenant_id, approval_id),
+                )
+            ).fetchone()
+            if (
+                current is not None
+                and current["status"] == "approved"
+                and not current["not_expired"]
+            ):
+                raise self._approval_mismatch("approval_expired", approval_id)
             raise self._approval_mismatch("approval_cas_failed", approval_id)
 
     async def _insert_in_flight(
@@ -380,6 +408,11 @@ class PostgresOperationLedgerRepository:
             conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
         )
         inserted = await self._insert_in_flight(conn, req, consumed_approval_id)
+        # Unique-index waits happen on INSERT. Re-check the live lease with
+        # clock_timestamp() after that wait and before COMMIT.
+        await self._revalidate_lease(
+            conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+        )
         return ReserveOperationResult(
             ReserveDecision.NEW, inserted, consumed_approval_id=consumed_approval_id
         )

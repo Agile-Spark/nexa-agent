@@ -282,7 +282,7 @@ async def test_reuse_and_reconcile_skip_external_write():
 )
 async def test_unknown_write_errors_mark_unknown_not_failed(error):
     connector = FaultInjectableTicketConnector()
-    connector.configure_operation("op-1", "accepted_then_unknown", error=error)
+    connector.configure_operation("op-1", "accepted_then_unknown", tenant_id="tenant", error=error)
     executor, connector, ledger, *_ = _harness(connector=connector)
     result = await _execute(executor)
     assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
@@ -315,7 +315,7 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
     assert review_short.reason == "already_manual_review"
     assert connector.lookup_count == 1
 
-    connector.configure_operation("op-2", "failed", lookup_override="failed")
+    connector.configure_operation("op-2", "failed", tenant_id="tenant", lookup_override="failed")
     plan = replace(PLAN, operation_id="op-2")
     unknown = await _execute(executor, write_plan=plan)
     assert unknown.status is ToolWriteStatus.RECONCILE_REQUIRED
@@ -340,7 +340,7 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
     assert missing.reason == "write_not_accepted"
     assert connector.send_count == 2
 
-    connector.configure_operation("op-4", "indeterminate")
+    connector.configure_operation("op-4", "indeterminate", tenant_id="tenant")
     ledger.rows[("tenant", "op-4")] = replace(
         ledger.rows[("tenant", "op-1")],
         operation_id="op-4",
@@ -712,7 +712,13 @@ async def test_in_flight_lookup_is_indeterminate_until_send_finishes():
         entered.set()
         release.wait(timeout=5)
 
-    connector.configure_operation("op-1", "succeed", on_before_accept=pause)
+    connector.configure_operation(
+        "op-1",
+        "succeed",
+        tenant_id="tenant",
+        lookup_override="definitely_not_accepted",
+        on_before_accept=pause,
+    )
     ctx = _security()
 
     async def do_send():
@@ -727,7 +733,28 @@ async def test_in_flight_lookup_is_indeterminate_until_send_finishes():
     release.set()
     await task
     done = await connector.lookup(ctx, "op-1")
-    assert done.status is WriteLookupStatus.SUCCEEDED
+    assert done.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+
+
+def test_configure_operation_requires_tenant_id():
+    connector = FaultInjectableTicketConnector()
+    with pytest.raises(TypeError):
+        connector.configure_operation("op-1", "failed")  # type: ignore[call-arg]
+
+
+async def test_configure_operation_does_not_cross_tenants():
+    connector = FaultInjectableTicketConnector()
+    tenant_a = _security(tenant_id="tenant-a")
+    tenant_b = _security(tenant_id="tenant-b")
+    connector.configure_operation("legacy", "failed", tenant_id="tenant-a")
+    with pytest.raises(RuntimeError):
+        await connector.send(tenant_a, "legacy", TARGET, ARGS)
+    accepted = await connector.send(tenant_b, "legacy", TARGET, ARGS)
+    assert accepted["operation_id"] == "legacy"
+    lookup_b = await connector.lookup(tenant_b, "legacy")
+    assert lookup_b.status is WriteLookupStatus.SUCCEEDED
+    lookup_a = await connector.lookup(tenant_a, "legacy")
+    assert lookup_a.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
 
 
 async def test_audit_failure_does_not_mask_domain_errors_or_results():
@@ -737,7 +764,7 @@ async def test_audit_failure_does_not_mask_domain_errors_or_results():
         await _execute(executor, approval_id=None)
     assert connector.send_count == 0
 
-    connector.configure_operation("op-1", "accepted_then_unknown")
+    connector.configure_operation("op-1", "accepted_then_unknown", tenant_id="tenant")
     result = await _execute(executor)
     assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
     assert result.reason == "write_outcome_unknown"

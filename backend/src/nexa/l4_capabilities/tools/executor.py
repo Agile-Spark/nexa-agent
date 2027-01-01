@@ -205,13 +205,14 @@ class ToolExecutor:
     async def _assert_active_lease(self, ctx: SecurityContext, lease: LeaseToken) -> None:
         self._assert_lease_tenant(ctx, lease)
         checker = getattr(self._operation_ledger, "assert_active_lease", None)
-        if checker is not None:
-            await checker(
-                tenant_id=ctx.tenant_id,
-                run_id=lease.run_id,
-                lease_owner=lease.owner_id,
-                fencing_token=lease.fencing_token,
-            )
+        if checker is None:
+            raise StaleLease("stale lease or fencing token")
+        await checker(
+            tenant_id=ctx.tenant_id,
+            run_id=lease.run_id,
+            lease_owner=lease.owner_id,
+            fencing_token=lease.fencing_token,
+        )
 
     async def _deny_write(
         self,

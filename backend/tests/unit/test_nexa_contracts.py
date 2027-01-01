@@ -1062,6 +1062,13 @@ def test_protocol_ports_and_scenario_signatures():
             "OperationLedgerPort": {
                 "get_operation": ["self", "tenant_id", "operation_id"],
                 "reserve_once": ["self", "req"],
+                "assert_active_lease": [
+                    "self",
+                    "tenant_id",
+                    "run_id",
+                    "lease_owner",
+                    "fencing_token",
+                ],
                 "update_status": [
                     "self",
                     "tenant_id",
@@ -1459,6 +1466,13 @@ def test_protocol_ports_and_scenario_signatures():
                 "req": ReserveOperationRequest,
                 "return": ReserveOperationResult,
             },
+            "assert_active_lease": {
+                "tenant_id": str,
+                "run_id": str,
+                "lease_owner": str,
+                "fencing_token": int,
+                "return": type(None),
+            },
             "update_status": {
                 "tenant_id": str,
                 "operation_id": str,
@@ -1685,6 +1699,12 @@ def test_protocol_ports_and_scenario_signatures():
             "status",
             "limit",
             "offset",
+        },
+        ("OperationLedgerPort", "assert_active_lease"): {
+            "tenant_id",
+            "run_id",
+            "lease_owner",
+            "fencing_token",
         },
         ("OperationLedgerPort", "update_status"): {
             "tenant_id",
