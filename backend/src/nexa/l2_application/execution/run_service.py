@@ -8,7 +8,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import uuid4
 
-from nexa.contracts.errors import AuthorizationError, ResourceNotFoundError, StaleLease
+from nexa.contracts.control import KBIndexVersionRecord
+from nexa.contracts.errors import (
+    AuthorizationError,
+    ResourceNotFoundError,
+    StaleLease,
+    VersionConflict,
+)
 from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
@@ -63,6 +69,7 @@ class RunService:
         scenario_registry: Mapping[str, Mapping[str, Scenario]],
         lease_ttl_seconds: float = 30.0,
         control_store: ControlStorePort | None = None,
+        default_kb_id: str | None = None,
     ):
         self.run_store = run_store
         self.session_service = session_service
@@ -70,6 +77,87 @@ class RunService:
         self.scenario_registry = scenario_registry
         self.lease_ttl_seconds = lease_ttl_seconds
         self.control_store = control_store
+        self.default_kb_id = default_kb_id
+
+    async def _lookup_kb_index_version(
+        self, tenant_id: str, ref_key: str, index_version: str
+    ) -> KBIndexVersionRecord | None:
+        if self.control_store is None:
+            return None
+        if ref_key == "default" and self.default_kb_id is not None:
+            record = await self.control_store.get_kb_index_version(
+                tenant_id, self.default_kb_id, index_version
+            )
+            if record is not None or self.default_kb_id == "default":
+                return record
+            return await self.control_store.get_kb_index_version(
+                tenant_id, "default", index_version
+            )
+        return await self.control_store.get_kb_index_version(tenant_id, ref_key, index_version)
+
+    async def _resolve_scenario_for_create(
+        self, tenant_id: str, scene_id: str, scene_version: str | None
+    ) -> Scenario:
+        versions = self.scenario_registry.get(scene_id, {})
+        if scene_version is not None:
+            scenario = versions.get(scene_version)
+            if scenario is None:
+                raise ResourceNotFoundError("scene version not found")
+            if self.control_store is not None:
+                release = await self.control_store.get_scene_release(
+                    tenant_id, scene_id, scene_version
+                )
+                if release is not None and release.status != "active":
+                    raise VersionConflict("scene release is not available")
+            return scenario
+        if not versions:
+            raise ResourceNotFoundError("scene version not found")
+        if self.control_store is not None:
+            releases = await self.control_store.list_scene_releases(tenant_id, scene_id)
+            if releases:
+                for release in releases:
+                    if release.status == "active" and release.scene_version in versions:
+                        return versions[release.scene_version]
+                raise VersionConflict("scene release is not available")
+        scenario = versions.get(next(iter(versions)))
+        if scenario is None:
+            raise ResourceNotFoundError("scene version not found")
+        return scenario
+
+    async def _assert_index_versions_available(self, tenant_id: str, scenario: Scenario) -> None:
+        if self.control_store is None:
+            return
+        for ref_key, index_version in scenario.manifest.index_versions.items():
+            record = await self._lookup_kb_index_version(tenant_id, ref_key, index_version)
+            if record is not None and record.status != "active":
+                raise VersionConflict("kb index version is not available")
+
+    async def _check_snapshot_compatibility(
+        self, snapshot: RunSnapshot
+    ) -> tuple[Scenario | None, str | None]:
+        scenario = self.scenario_registry.get(snapshot.scene_id, {}).get(snapshot.scene_version)
+        if scenario is None:
+            return None, "scene_artifact_missing"
+        if scenario.manifest.state_codec_version != snapshot.state_codec_version:
+            return None, "state_codec_incompatible"
+        digest = canonical_digest(
+            scenario.manifest.document(snapshot.scene_id, snapshot.scene_version)
+        )
+        if digest != snapshot.manifest_digest:
+            return None, "manifest_digest_mismatch"
+        if self.control_store is not None:
+            release = await self.control_store.get_scene_release(
+                snapshot.tenant_id, snapshot.scene_id, snapshot.scene_version
+            )
+            if release is not None and release.status == "retired":
+                return None, "scene_release_retired"
+            for ref_key, index_version in sorted(snapshot.index_versions.items()):
+                record = await self._lookup_kb_index_version(
+                    snapshot.tenant_id, ref_key, index_version
+                )
+                if record is not None and record.status == "retired":
+                    return None, "kb_index_version_retired"
+        return scenario, None
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         return await self.run_store.get_run(tenant_id, run_id)
@@ -86,8 +174,6 @@ class RunService:
         chat_compat: bool = False,
         legacy_chat_history: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
     ) -> CreateRunResult:
-        versions = self.scenario_registry.get(scene_id, {})
-        version = scene_version or next(iter(versions), None)
         payload = dict(input_payload)
         request_digest = canonical_digest(
             {
@@ -106,9 +192,8 @@ class RunService:
             )
             if replay is not None:
                 return replay
-        scenario = versions.get(version) if version is not None else None
-        if scenario is None:
-            raise ResourceNotFoundError("scene version not found")
+        scenario = await self._resolve_scenario_for_create(ctx.tenant_id, scene_id, scene_version)
+        await self._assert_index_versions_available(ctx.tenant_id, scenario)
         if chat_compat and session_id is not None:
             # The repository checks ownership and can attach a visible legacy session atomically.
             session = ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
@@ -228,15 +313,25 @@ class RunService:
             raise ResourceNotFoundError("run snapshot not found")
         signals = await self.run_store.list_unconsumed_signals(tenant_id, run_id, limit=1)
         signal = signals[0] if signals else None
-        scenario = self.scenario_registry.get(snapshot.scene_id, {}).get(snapshot.scene_version)
-        if scenario is None or (
-            canonical_digest(scenario.manifest.document(snapshot.scene_id, snapshot.scene_version))
-            != snapshot.manifest_digest
-        ):
+        scenario, blocked_reason = await self._check_snapshot_compatibility(snapshot)
+        if blocked_reason is not None:
             outcome = ScenarioOutcome(
-                "blocked_version", candidate_events=(CandidateEvent("run.blocked_version"),)
+                "blocked_version",
+                candidate_events=(
+                    CandidateEvent(
+                        "run.blocked_version",
+                        {
+                            "reason": blocked_reason,
+                            "scene_id": snapshot.scene_id,
+                            "scene_version": snapshot.scene_version,
+                            "state_codec_version": snapshot.state_codec_version,
+                        },
+                    ),
+                ),
+                error_code="blocked_version",
             )
         else:
+            assert scenario is not None
             security = await self._scenario_security(run)
             if security is None:
                 code = AuthorizationError.code
