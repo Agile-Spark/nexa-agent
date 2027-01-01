@@ -78,6 +78,118 @@ def test_offline_replay_container_disables_writes_and_ledger(tmp_path):
         )
 
 
+def test_offline_replay_rejects_wrapped_live_scenarios_and_keeps_custom_offline(tmp_path):
+    import functools
+
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import wire_offline_replay
+    from nexa.l3_scenarios.controlled import ControlledScenario
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+    live = build_container("worker", settings)
+    assert live.run_service is not None
+    inner = live.run_service.scenario_registry["general_chat"]["1"]
+
+    class SlotsWrap:
+        __slots__ = ("inner", "manifest")
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            self.inner = wrapped
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.inner.advance(ctx, checkpoint_id, signal)
+
+    class StringSlotWrap:
+        __slots__ = "inner"
+        scene_id = "general_chat"
+        scene_version = "1"
+        manifest = inner.manifest
+
+        def __init__(self, wrapped):
+            self.inner = wrapped
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.inner.advance(ctx, checkpoint_id, signal)
+
+    class UnassignedSlotWrap:
+        __slots__ = ("inner", "manifest", "unused")
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            self.inner = wrapped
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.inner.advance(ctx, checkpoint_id, signal)
+
+    def closure_wrap(wrapped):
+        class ClosureWrap:
+            scene_id = wrapped.scene_id
+            scene_version = wrapped.scene_version
+            manifest = wrapped.manifest
+
+            async def advance(self, ctx, checkpoint_id, signal):
+                return await wrapped.advance(ctx, checkpoint_id, signal)
+
+        return ClosureWrap()
+
+    class PartialWrap:
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            self.advance_fn = functools.partial(wrapped.advance)
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.advance_fn(ctx, checkpoint_id, signal)
+
+    for wrapped in (
+        SlotsWrap(inner),
+        StringSlotWrap(inner),
+        UnassignedSlotWrap(inner),
+        closure_wrap(inner),
+        PartialWrap(inner),
+    ):
+        registry = {"general_chat": {"1": wrapped}}
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(settings, scenario_registry=registry)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            build_container("offline_replay", settings, scenario_registry=registry)
+
+    class OfflineSlots:
+        __slots__ = ("manifest", "note")
+        scene_id = "runtime_check"
+        scene_version = "1"
+
+        def __init__(self):
+            self.manifest = ControlledScenario.manifest
+            self.note = "offline-custom"
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    custom = wire_offline_replay(
+        settings, scenario_registry={"runtime_check": {"1": OfflineSlots()}}
+    )
+    assert custom.run_service is not None
+    assert custom.run_service.offline_replay is True
+
+
 def test_api_placeholder_write_lookup_uses_shared_status_enum():
     async def run():
         result = await build_container("api").biz_write.lookup(None, "op")

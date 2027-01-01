@@ -1,6 +1,7 @@
 # ruff: noqa: E501,E701,E702,E401,E402,F401,F403,F405,I001
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
@@ -315,6 +316,55 @@ _LIVE_WALK_SKIP_MODULES = (
     "psycopg",
     "psycopg_pool",
 )
+_MISSING = object()
+_SKIP_SLOT_NAMES = frozenset({"__dict__", "__weakref__"})
+
+
+def _slot_names(cls: type) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for base in getattr(cls, "__mro__", ()):
+        slots = getattr(base, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        if not isinstance(slots, (list, tuple, set, frozenset)):
+            continue
+        for name in slots:
+            if not isinstance(name, str) or name in _SKIP_SLOT_NAMES or name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
+def _closed_over_class_functions(cls: type) -> tuple[Any, ...]:
+    found: list[Any] = []
+    seen: set[int] = set()
+    for base in getattr(cls, "__mro__", ()):
+        if base is object:
+            continue
+        module = getattr(base, "__module__", "") or ""
+        if isinstance(module, str) and module.startswith(_LIVE_WALK_SKIP_MODULES):
+            continue
+        mapping = getattr(base, "__dict__", None)
+        if mapping is None:
+            continue
+        for value in tuple(mapping.values()):
+            func = None
+            if isinstance(value, (staticmethod, classmethod)):
+                func = value.__func__
+            elif isinstance(value, property):
+                func = value.fget
+            elif callable(value):
+                func = value
+            if func is None or not getattr(func, "__closure__", None):
+                continue
+            ident = id(func)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            found.append(func)
+    return tuple(found)
 
 
 def _scenario_children(obj: Any) -> tuple[Any, ...]:
@@ -322,10 +372,33 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
         return tuple(obj.values())
     if isinstance(obj, (list, tuple, set, frozenset)):
         return tuple(obj)
+    children: list[Any] = []
+    if isinstance(obj, functools.partial):
+        children.append(obj.func)
+        children.extend(obj.args)
+        if obj.keywords:
+            children.extend(obj.keywords.values())
+    method_func = getattr(obj, "__func__", _MISSING)
+    method_self = getattr(obj, "__self__", _MISSING)
+    if method_func is not _MISSING and method_self is not _MISSING and callable(method_func):
+        children.append(method_self)
+        children.append(method_func)
+    closure = getattr(obj, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                children.append(cell.cell_contents)
+            except ValueError:
+                continue
     data = getattr(obj, "__dict__", None)
     if isinstance(data, dict):
-        return tuple(data.values())
-    return ()
+        children.extend(data.values())
+    for name in _slot_names(type(obj)):
+        value = getattr(obj, name, _MISSING)
+        if value is not _MISSING:
+            children.append(value)
+    children.extend(_closed_over_class_functions(type(obj)))
+    return tuple(children)
 
 
 def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:

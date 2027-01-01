@@ -1111,6 +1111,67 @@ async def test_offline_replay_rejects_live_scenario_registry(migrated_temp_db, t
         assert _table_snapshot(url) == before
 
 
+async def test_offline_replay_rejects_slots_wrapped_live_worker_scenario(
+    migrated_temp_db, tmp_path
+):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """model_list:
+  - model_name: chat-default
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: offline
+      mock_response: "offline-replay-answer"
+""",
+        encoding="utf-8",
+    )
+    settings = NexaSettings(
+        database_url=url,
+        model_config_path=str(config),
+        embedding_provider="litellm",
+        chat_model="chat-default",
+    )
+    worker = wire_worker(settings)
+    async with worker.worker_runtime.open():
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="general_chat",
+            scene_version="1",
+            input_payload={"question": "queued-hello", "history": []},
+        )
+        queued_id = queued.run.run_id
+        inner = worker.run_service.scenario_registry["general_chat"]["1"]
+
+        class SlotsWrap:
+            __slots__ = ("inner", "manifest")
+            scene_id = "general_chat"
+            scene_version = "1"
+
+            def __init__(self, wrapped):
+                self.inner = wrapped
+                self.manifest = wrapped.manifest
+
+            async def advance(self, context, checkpoint_id, signal):
+                return await self.inner.advance(context, checkpoint_id, signal)
+
+        registry = {"general_chat": {"1": SlotsWrap(inner)}}
+        before = _table_snapshot(url)
+        attempts_before = _model_attempts(url)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(settings, scenario_registry=registry)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            await run_offline_replay(
+                settings,
+                tenant_id=TN,
+                run_id=queued_id,
+                scenario_registry=registry,
+            )
+        assert _model_attempts(url) == attempts_before
+        assert _table_snapshot(url) == before
+
+
 async def test_live_bridge_control_store_unavailable_fails_run(migrated_temp_db):
     url = migrated_temp_db
     ctx = _seed_principal(url, OWNER, ("employee",))
