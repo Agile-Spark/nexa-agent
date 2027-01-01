@@ -80,8 +80,13 @@ class RunService:
         self.default_kb_id = default_kb_id
 
     def _index_lock_keys(self, snapshot: RunSnapshot) -> tuple[tuple[str, str], ...]:
+        return self._index_lock_keys_from_versions(snapshot.index_versions)
+
+    def _index_lock_keys_from_versions(
+        self, index_versions: Mapping[str, str]
+    ) -> tuple[tuple[str, str], ...]:
         keys: set[tuple[str, str]] = set()
-        for ref_key, index_version in snapshot.index_versions.items():
+        for ref_key, index_version in index_versions.items():
             if ref_key == "default" and self.default_kb_id is not None:
                 keys.add((self.default_kb_id, index_version))
                 if self.default_kb_id != "default":
@@ -141,13 +146,40 @@ class RunService:
             raise ResourceNotFoundError("scene version not found")
         return scenario
 
-    async def _assert_index_versions_available(self, tenant_id: str, scenario: Scenario) -> None:
-        if self.control_store is None:
+    async def _assert_index_versions_available(
+        self,
+        tenant_id: str,
+        scenario: Scenario,
+        *,
+        store: ControlStorePort | None = None,
+    ) -> None:
+        control_store = self.control_store if store is None else store
+        if control_store is None:
             return
         for ref_key, index_version in scenario.manifest.index_versions.items():
-            record = await self._lookup_kb_index_version(tenant_id, ref_key, index_version)
+            record = await self._lookup_kb_index_version(
+                tenant_id, ref_key, index_version, store=control_store
+            )
             if record is not None and record.status != "active":
                 raise VersionConflict("kb index version is not available")
+
+    async def _recheck_create_versions(
+        self,
+        store: ControlStorePort,
+        tenant_id: str,
+        scene_id: str,
+        scenario: Scenario,
+    ) -> None:
+        # Lock the scene release first, then mapped KB rows in global order so
+        # create_run serializes with retire_* on the same advisory keys.
+        release = await store.get_scene_release(tenant_id, scene_id, scenario.scene_version)
+        if release is not None and release.status != "active":
+            raise VersionConflict("scene release is not available")
+        for kb_id, index_version in self._index_lock_keys_from_versions(
+            scenario.manifest.index_versions
+        ):
+            await store.get_kb_index_version(tenant_id, kb_id, index_version)
+        await self._assert_index_versions_available(tenant_id, scenario, store=store)
 
     async def _check_snapshot_compatibility(
         self, snapshot: RunSnapshot
@@ -245,15 +277,37 @@ class RunService:
             input_payload=frozen_payload,
             snapshot_refs=scenario.manifest.references(scene_id, scenario.scene_version),
         )
-        result = await self.run_store.create_run_with_snapshot(
-            snapshot=snapshot,
-            session=session,
-            create_session=session_id is None,
-            idempotency_key=idempotency_key,
-            next_job=_advance_job(ctx.tenant_id, run_id, 0),
-            chat_compat=chat_compat,
-            legacy_chat_history=legacy_chat_history,
-        )
+
+        async def persist() -> CreateRunResult:
+            return await self.run_store.create_run_with_snapshot(
+                snapshot=snapshot,
+                session=session,
+                create_session=session_id is None,
+                idempotency_key=idempotency_key,
+                next_job=_advance_job(ctx.tenant_id, run_id, 0),
+                chat_compat=chat_compat,
+                legacy_chat_history=legacy_chat_history,
+            )
+
+        if self.control_store is None:
+            result = await persist()
+        else:
+
+            async def persist_under_version_locks(store: ControlStorePort) -> CreateRunResult:
+                if idempotency_key is not None:
+                    replay = await self.run_store.replay_run(
+                        ctx.tenant_id, ctx.principal_id, idempotency_key, request_digest
+                    )
+                    if replay is not None:
+                        return replay
+                # Recheck while holding the same write locks retire uses, and
+                # keep them until snapshot refs are committed on the runtime txn.
+                await self._recheck_create_versions(store, ctx.tenant_id, scene_id, scenario)
+                return await persist()
+
+            result = await self.control_store.run_in_control_write(
+                ctx.tenant_id, persist_under_version_locks
+            )
         if result.created:
             await self.event_relay.notify_committed(result.events)
         return result

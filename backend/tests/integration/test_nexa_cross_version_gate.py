@@ -12,7 +12,7 @@ from tests.integration.test_nexa_admin_services import _wait_for_lock_waiters
 
 from nexa.composition import NexaSettings
 from nexa.composition.wiring import wire_worker
-from nexa.contracts.errors import AuthorizationError, VersionConflict
+from nexa.contracts.errors import ActiveReferencesError, AuthorizationError, VersionConflict
 from nexa.contracts.model import ChatResponse, ModelDeploymentSpec, ModelRouterConfig, Usage
 from nexa.contracts.run import (
     ApprovalDraft,
@@ -522,6 +522,218 @@ async def _assert_retire_race_blocks_advance(
     return retired, result, completed, event
 
 
+def _runtime_create_counts(url):
+    with psycopg.connect(url) as conn:
+        runs = conn.execute(
+            "SELECT count(*) FROM runtime.runs WHERE tenant_id=%s", (TN,)
+        ).fetchone()[0]
+        queued = conn.execute(
+            """SELECT count(*) FROM runtime.run_events
+               WHERE tenant_id=%s AND event_type='run.queued'""",
+            (TN,),
+        ).fetchone()[0]
+        refs = conn.execute(
+            "SELECT count(*) FROM runtime.snapshot_refs WHERE tenant_id=%s", (TN,)
+        ).fetchone()[0]
+    return runs, queued, refs
+
+
+async def _wait_for_runs_insert(url):
+    await _wait_for_lock_waiters(url, query_contains="INSERT INTO runtime.runs")
+
+
+async def test_retire_release_sees_run_when_create_commits_first(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", pause=True)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        created = await worker.run_service.create_run(
+            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"ok": True}
+        )
+        assert created.created
+        with pytest.raises(ActiveReferencesError):
+            await worker.release_service.retire_release(
+                admin, scene_id=scenario.scene_id, scene_version="1"
+            )
+        retired = await worker.release_service.retire_release(
+            admin, scene_id=scenario.scene_id, scene_version="1", force=True
+        )
+        assert retired.status == "retiring"
+        current = await worker.run_store.get_run(TN, created.run.run_id)
+        assert current.status in {RunStatus.QUEUED, RunStatus.WAITING_APPROVAL, RunStatus.RUNNING}
+
+
+async def test_create_run_rejects_after_release_retire_commits(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1")
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        retired = await worker.release_service.retire_release(
+            admin, scene_id=scenario.scene_id, scene_version="1"
+        )
+        assert retired.status == "retired"
+        before = _runtime_create_counts(url)
+        with pytest.raises(VersionConflict):
+            await worker.run_service.create_run(
+                ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"late": True}
+            )
+        assert _runtime_create_counts(url) == before
+
+
+async def test_retire_index_sees_default_alias_run_when_create_commits_first(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", index_versions={"default": "v1"}, pause=True)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}}, default_kb_id=KB)
+    worker.kb_service._default_kb_id = KB
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        _insert_index(url, KB, "v2", "active")
+        _insert_index(url, KB, "v1", "active")
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE control.kbs SET active_index_version='v2', updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND kb_id=%s""",
+                (TN, KB),
+            )
+        created = await worker.run_service.create_run(
+            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"ok": True}
+        )
+        assert created.created
+        with pytest.raises(ActiveReferencesError):
+            await worker.kb_service.retire_index_version(admin, kb_id=KB, index_version="v1")
+        retired = await worker.kb_service.retire_index_version(
+            admin, kb_id=KB, index_version="v1", force=True
+        )
+        assert retired.status == "retiring"
+
+
+async def test_create_run_rejects_after_index_retire_commits(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", index_versions={"default": "v1"})
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}}, default_kb_id=KB)
+    worker.kb_service._default_kb_id = KB
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        _insert_index(url, KB, "v2", "active")
+        _insert_index(url, KB, "v1", "active")
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE control.kbs SET active_index_version='v2', updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND kb_id=%s""",
+                (TN, KB),
+            )
+        retired = await worker.kb_service.retire_index_version(admin, kb_id=KB, index_version="v1")
+        assert retired.status == "retired"
+        before = _runtime_create_counts(url)
+        with pytest.raises(VersionConflict):
+            await worker.run_service.create_run(
+                ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"late": True}
+            )
+        assert _runtime_create_counts(url) == before
+
+
+async def _assert_create_holds_version_locks_until_insert(worker, ctx, scenario, retire, *, force):
+    url = worker.settings.database_url
+    locker = psycopg.connect(url)
+    create_task = None
+    retire_task = None
+    try:
+        locker.execute("LOCK TABLE runtime.runs IN SHARE MODE")
+        create_task = asyncio.create_task(
+            worker.run_service.create_run(
+                ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+            )
+        )
+        await _wait_for_runs_insert(url)
+        retire_task = asyncio.create_task(retire(force=force))
+        await _wait_for_lock_waiters(url, query_contains="pg_advisory_xact_lock")
+        assert not retire_task.done()
+        locker.rollback()
+        created = await create_task
+        try:
+            retired = await retire_task
+        except ActiveReferencesError as exc:
+            retired = exc
+        return created, retired
+    finally:
+        if not locker.closed:
+            locker.rollback()
+            locker.close()
+        for task in (create_task, retire_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_release_retire_waits_until_racing_create_commits_refs(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", pause=True)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        created, retired = await _assert_create_holds_version_locks_until_insert(
+            worker,
+            ctx,
+            scenario,
+            lambda force: worker.release_service.retire_release(
+                admin, scene_id=scenario.scene_id, scene_version="1", force=force
+            ),
+            force=False,
+        )
+        assert created.created
+        assert isinstance(retired, ActiveReferencesError)
+
+
+async def test_index_retire_waits_until_racing_default_alias_create_commits_refs(
+    migrated_temp_db,
+):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", index_versions={"default": "v1"}, pause=True)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}}, default_kb_id=KB)
+    worker.kb_service._default_kb_id = KB
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        _insert_index(url, KB, "v2", "active")
+        _insert_index(url, KB, "v1", "active")
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE control.kbs SET active_index_version='v2', updated_at=clock_timestamp()
+                   WHERE tenant_id=%s AND kb_id=%s""",
+                (TN, KB),
+            )
+        created, retired = await _assert_create_holds_version_locks_until_insert(
+            worker,
+            ctx,
+            scenario,
+            lambda force: worker.kb_service.retire_index_version(
+                admin, kb_id=KB, index_version="v1", force=force
+            ),
+            force=False,
+        )
+        assert created.created
+        assert isinstance(retired, ActiveReferencesError)
+
+
 async def test_retire_release_race_blocks_new_run_before_scenario(migrated_temp_db):
     url = migrated_temp_db
     ctx = _seed(url)
@@ -538,24 +750,30 @@ async def test_retire_release_race_blocks_new_run_before_scenario(migrated_temp_
             )
         )
         await paused.wait()
-        created = await worker.run_service.create_run(
-            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+        create_task = asyncio.create_task(
+            worker.run_service.create_run(
+                ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+            )
         )
         try:
-            retired, result, completed, event = await _assert_retire_race_blocks_advance(
-                worker, scenario, created, retire_task, paused, resume
-            )
+            await _wait_for_lock_waiters(url, query_contains="pg_advisory_xact_lock")
+            assert not create_task.done()
+            before = _runtime_create_counts(url)
+            resume.set()
+            retired = await retire_task
+            with pytest.raises(VersionConflict):
+                await create_task
         finally:
             worker.run_store.count_active_snapshot_refs = original
             resume.set()
             if not retire_task.done():
                 retire_task.cancel()
                 await asyncio.gather(retire_task, return_exceptions=True)
+            if not create_task.done():
+                create_task.cancel()
+                await asyncio.gather(create_task, return_exceptions=True)
         assert retired.status == "retired"
-        assert result.status is RunStatus.BLOCKED_VERSION
-        assert completed.status is RunStatus.BLOCKED_VERSION
-        assert event is not None
-        assert event[0]["reason"] == "scene_release_retired"
+        assert _runtime_create_counts(url) == before
         assert scenario.advanced == 0
 
 
@@ -582,25 +800,56 @@ async def test_retire_index_race_blocks_new_run_before_scenario(migrated_temp_db
             worker.kb_service.retire_index_version(admin, kb_id=KB, index_version="v1")
         )
         await paused.wait()
-        created = await worker.run_service.create_run(
-            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+        create_task = asyncio.create_task(
+            worker.run_service.create_run(
+                ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"race": True}
+            )
         )
         try:
-            retired, result, completed, event = await _assert_retire_race_blocks_advance(
-                worker, scenario, created, retire_task, paused, resume
-            )
+            await _wait_for_lock_waiters(url, query_contains="pg_advisory_xact_lock")
+            assert not create_task.done()
+            before = _runtime_create_counts(url)
+            resume.set()
+            retired = await retire_task
+            with pytest.raises(VersionConflict):
+                await create_task
         finally:
             worker.run_store.count_active_snapshot_refs = original
             resume.set()
             if not retire_task.done():
                 retire_task.cancel()
                 await asyncio.gather(retire_task, return_exceptions=True)
+            if not create_task.done():
+                create_task.cancel()
+                await asyncio.gather(create_task, return_exceptions=True)
         assert retired.status == "retired"
-        assert result.status is RunStatus.BLOCKED_VERSION
-        assert completed.status is RunStatus.BLOCKED_VERSION
-        assert event is not None
-        assert event[0]["reason"] == "kb_index_version_retired"
+        assert _runtime_create_counts(url) == before
         assert scenario.advanced == 0
+
+
+async def test_force_retire_release_race_sees_inflight_create_ref(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    scenario = VersionedScenario("1", pause=True)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    async with worker.worker_runtime.open():
+        _insert_release(url, scenario.scene_id, "1", "active")
+        first = await worker.run_service.create_run(
+            ctx, scene_id=scenario.scene_id, scene_version="1", input_payload={"first": True}
+        )
+        created, retired = await _assert_create_holds_version_locks_until_insert(
+            worker,
+            ctx,
+            scenario,
+            lambda force: worker.release_service.retire_release(
+                admin, scene_id=scenario.scene_id, scene_version="1", force=force
+            ),
+            force=True,
+        )
+        assert first.created and created.created
+        assert retired.status == "retiring"
 
 
 class _CountingChat:

@@ -266,12 +266,12 @@ async def test_create_run_falls_back_to_default_kb_index(security_context):
     control.get_kb_index_version.side_effect = lookup
     with pytest.raises(VersionConflict):
         await service.create_run(security_context, scene_id="scene", input_payload={})
-    assert control.get_kb_index_version.await_args_list[0].args == (
-        "tenant",
-        "company-policy",
-        "v1",
+    lookups = [item.args for item in control.get_kb_index_version.await_args_list]
+    assert ("tenant", "company-policy", "v1") in lookups
+    assert ("tenant", "default", "v1") in lookups
+    assert lookups.index(("tenant", "company-policy", "v1")) < lookups.index(
+        ("tenant", "default", "v1")
     )
-    assert control.get_kb_index_version.await_args_list[1].args == ("tenant", "default", "v1")
 
 
 async def test_create_run_idempotent_replay_skips_version_gates(security_context):
