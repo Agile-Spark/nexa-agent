@@ -48,9 +48,11 @@ from nexa.contracts.run import (
     CheckpointBatchPort,
     EventCursor,
     FinalizeSuccess,
+    OfflineReplayResult,
     ResumeSignal,
     RunEvent,
     RunSnapshot,
+    RunStatus,
     ScenarioOutcome,
     ScenarioRunContext,
 )
@@ -580,6 +582,54 @@ def test_admin_control_dtos_are_frozen():
     assert EventCursor.parse("run:3").format() == "run:3"
     with pytest.raises(ValueError):
         EventCursor.parse("bad")
+
+
+def test_offline_replay_result_is_frozen():
+    sample = OfflineReplayResult(
+        "tenant",
+        "run",
+        "snap",
+        "scene",
+        "v1",
+        "digest",
+        "offline_replay",
+        RunStatus.SUCCEEDED,
+        "succeeded",
+        {"ok": True},
+        None,
+        (CandidateEvent("run.succeeded"),),
+        None,
+    )
+    expected = {
+        "tenant_id": str,
+        "run_id": str,
+        "snapshot_id": str,
+        "scene_id": str,
+        "scene_version": str,
+        "manifest_digest": str,
+        "mode": Literal["offline_replay"],
+        "source_status": RunStatus,
+        "outcome_kind": Literal[
+            "continue",
+            "wait_approval",
+            "reconcile",
+            "manual_review",
+            "succeeded",
+            "failed",
+            "blocked_version",
+        ],
+        "result_payload": Mapping[str, Any] | None,
+        "error_code": str | None,
+        "candidate_events": tuple[CandidateEvent | Mapping[str, Any], ...],
+        "blocked_reason": str | None,
+    }
+    assert is_dataclass(OfflineReplayResult) and OfflineReplayResult.__dataclass_params__.frozen
+    assert OfflineReplayResult.__slots__
+    assert {field.name for field in fields(OfflineReplayResult)} == set(expected)
+    assert get_type_hints(OfflineReplayResult) == expected
+    with pytest.raises(FrozenInstanceError):
+        sample.mode = "live"  # type: ignore[misc]
+    assert sample.candidate_events[0].event_type == "run.succeeded"
 
 
 def test_protocol_ports_and_scenario_signatures():

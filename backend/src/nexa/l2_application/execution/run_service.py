@@ -11,6 +11,9 @@ from uuid import uuid4
 from nexa.contracts.control import KBIndexVersionRecord
 from nexa.contracts.errors import (
     AuthorizationError,
+    ControlStoreUnavailableError,
+    KnowledgeStoreUnavailableError,
+    ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
     VersionConflict,
@@ -23,6 +26,8 @@ from nexa.contracts.run import (
     ChatSessionRecord,
     CreateRunResult,
     EnqueueSpec,
+    OfflineReplayResult,
+    ResumeSignal,
     RunRecord,
     RunSnapshot,
     RunStatus,
@@ -70,6 +75,7 @@ class RunService:
         lease_ttl_seconds: float = 30.0,
         control_store: ControlStorePort | None = None,
         default_kb_id: str | None = None,
+        offline_replay: bool = False,
     ):
         self.run_store = run_store
         self.session_service = session_service
@@ -78,6 +84,7 @@ class RunService:
         self.lease_ttl_seconds = lease_ttl_seconds
         self.control_store = control_store
         self.default_kb_id = default_kb_id
+        self.offline_replay = offline_replay
 
     def _index_lock_keys(self, snapshot: RunSnapshot) -> tuple[tuple[str, str], ...]:
         return self._index_lock_keys_from_versions(snapshot.index_versions)
@@ -524,6 +531,124 @@ class RunService:
             roles=principal.roles,
             scopes=principal.scopes,
             allowed_kb_ids=principal.allowed_kb_ids,
+        )
+
+    def _offline_result(
+        self,
+        run: RunRecord,
+        snapshot: RunSnapshot,
+        *,
+        outcome_kind: Literal[
+            "continue",
+            "wait_approval",
+            "reconcile",
+            "manual_review",
+            "succeeded",
+            "failed",
+            "blocked_version",
+        ],
+        result_payload: Mapping[str, Any] | None = None,
+        error_code: str | None = None,
+        candidate_events: tuple[CandidateEvent | Mapping[str, Any], ...] = (),
+        blocked_reason: str | None = None,
+    ) -> OfflineReplayResult:
+        return OfflineReplayResult(
+            tenant_id=run.tenant_id,
+            run_id=run.run_id,
+            snapshot_id=snapshot.snapshot_id,
+            scene_id=snapshot.scene_id,
+            scene_version=snapshot.scene_version,
+            manifest_digest=snapshot.manifest_digest,
+            mode="offline_replay",
+            source_status=run.status,
+            outcome_kind=outcome_kind,
+            result_payload=result_payload,
+            error_code=error_code,
+            candidate_events=candidate_events,
+            blocked_reason=blocked_reason,
+        )
+
+    async def replay_offline(
+        self,
+        tenant_id: str,
+        run_id: str,
+        *,
+        checkpoint_id: str | None = None,
+        signal: ResumeSignal | None = None,
+    ) -> OfflineReplayResult:
+        if not self.offline_replay:
+            raise ReplayBlocked("offline replay requires an offline_replay assembled RunService")
+        run = await self.run_store.get_run(tenant_id, run_id)
+        snapshot = await self.run_store.get_snapshot(tenant_id, run_id)
+        if run is None or snapshot is None:
+            raise ResourceNotFoundError("run or snapshot not found")
+        target_checkpoint_id = checkpoint_id if checkpoint_id is not None else run.checkpoint_id
+        target_signal = signal
+        if target_signal is None and target_checkpoint_id is not None:
+            signals = await self.run_store.list_unconsumed_signals(tenant_id, run_id, limit=1)
+            target_signal = signals[0] if signals else None
+        scenario, blocked_reason = await self._check_snapshot_compatibility(snapshot)
+        if blocked_reason is not None:
+            return self._offline_result(
+                run,
+                snapshot,
+                outcome_kind="blocked_version",
+                error_code="blocked_version",
+                blocked_reason=blocked_reason,
+                candidate_events=(
+                    CandidateEvent(
+                        "run.blocked_version",
+                        {
+                            "reason": blocked_reason,
+                            "scene_id": snapshot.scene_id,
+                            "scene_version": snapshot.scene_version,
+                            "state_codec_version": snapshot.state_codec_version,
+                        },
+                    ),
+                ),
+            )
+        security = await self._scenario_security(run)
+        if security is None:
+            code = AuthorizationError.code
+            return self._offline_result(
+                run,
+                snapshot,
+                outcome_kind="failed",
+                error_code=code,
+                candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
+            )
+        assert scenario is not None
+        try:
+            outcome = await scenario.advance(
+                ScenarioRunContext(
+                    "offline_replay",
+                    security,
+                    snapshot,
+                    run_id,
+                    run.session_id,
+                ),
+                target_checkpoint_id,
+                target_signal,
+            )
+        except (ReplayBlocked, ControlStoreUnavailableError, KnowledgeStoreUnavailableError):
+            raise
+        if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
+            raise ReplayBlocked("offline replay is blocked")
+        if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:
+            raise ControlStoreUnavailableError("control store unavailable during offline replay")
+        if outcome.kind == "failed" and outcome.error_code == KnowledgeStoreUnavailableError.code:
+            raise KnowledgeStoreUnavailableError(
+                "knowledge store unavailable during offline replay"
+            )
+        # Checkpoint writes stay in the DeferredPostgresSaver memory session and
+        # are discarded with the replay call. Never flush, lease, or commit.
+        return self._offline_result(
+            run,
+            snapshot,
+            outcome_kind=outcome.kind,
+            result_payload=outcome.result_payload,
+            error_code=outcome.error_code,
+            candidate_events=outcome.candidate_events,
         )
 
     async def submit_approval_decision(

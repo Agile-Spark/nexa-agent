@@ -48,6 +48,14 @@ class ReplayBlockedWritePort:
         raise ReplayBlocked("offline_replay mode forbids production write or lookup")
 
 
+class NoOpAuditLogPort:
+    async def append(self, ctx, event) -> None:
+        return None
+
+    async def persist(self, ctx, event) -> None:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class ScenarioDependencies:
     mode: str

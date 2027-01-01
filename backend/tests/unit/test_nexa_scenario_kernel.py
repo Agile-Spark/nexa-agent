@@ -8,7 +8,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from nexa.contracts.errors import ApprovalMismatch
+from nexa.contracts.errors import (
+    ApprovalMismatch,
+    ControlStoreUnavailableError,
+    KnowledgeStoreUnavailableError,
+    ReplayBlocked,
+)
 from nexa.contracts.model import Usage
 from nexa.contracts.run import ResumeSignal, RunSnapshot, ScenarioRunContext, canonical_digest
 from nexa.contracts.security import SecurityContext
@@ -275,3 +280,43 @@ def test_approval_hook_preserves_mapping_expiry_and_authors_interrupt_id():
         "actual",
     )
     assert (draft.expires_at, draft.reason, draft.interrupt_id) == (expiry, "review", "actual")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ReplayBlocked("blocked"),
+        ControlStoreUnavailableError("control down"),
+        KnowledgeStoreUnavailableError("knowledge down"),
+    ],
+)
+async def test_bridge_passthrough_store_errors_only_during_offline_replay(run_context, error):
+    async def boom(_state):
+        raise error
+
+    builder = StateGraph(dict)
+    builder.add_node("raise_error", boom)
+    builder.add_edge(START, "raise_error")
+    builder.add_edge("raise_error", END)
+    graph = builder.compile()
+    bridge = LangGraphScenarioBridge(MemoryPort())
+    live = await bridge.advance(
+        graph,
+        run_context,
+        None,
+        None,
+        initial_input=lambda: {"ok": True},
+        result_payload=dict,
+    )
+    assert live.kind == "failed"
+    assert live.error_code == error.code
+    replay_ctx = replace(run_context, mode="offline_replay")
+    with pytest.raises(type(error)):
+        await bridge.advance(
+            graph,
+            replay_ctx,
+            None,
+            None,
+            initial_input=lambda: {"ok": True},
+            result_payload=dict,
+        )
