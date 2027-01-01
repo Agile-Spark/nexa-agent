@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Interrupt
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
 from tests.integration.test_nexa_knowledge_qa import (
     DOC,
     PASSAGE,
@@ -1425,6 +1426,197 @@ async def test_offline_replay_accepts_foreign_member_descriptor_custom_scenario(
     assert report["mode"] == "offline_replay"
     assert report["outcome_kind"] == "succeeded"
     assert report["result_payload"]["slot"] == "foreign-descriptor"
+    assert _model_attempts(url) == attempts_before
+    assert _table_snapshot(url) == before
+
+
+async def test_offline_replay_rejects_class_attribute_live_worker_scenario(
+    migrated_temp_db, tmp_path
+):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        """model_list:
+  - model_name: chat-default
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: offline
+      mock_response: "offline-replay-answer"
+""",
+        encoding="utf-8",
+    )
+    settings = NexaSettings(
+        database_url=url,
+        model_config_path=str(config),
+        embedding_provider="litellm",
+        chat_model="chat-default",
+    )
+    worker = wire_worker(settings)
+    async with worker.worker_runtime.open():
+        queued = await worker.run_service.create_run(
+            ctx,
+            scene_id="general_chat",
+            scene_version="1",
+            input_payload={"question": "queued-hello", "history": []},
+        )
+        queued_id = queued.run.run_id
+        inner = worker.run_service.scenario_registry["general_chat"]["1"]
+
+        class InstanceAttrWrap:
+            scene_id = "general_chat"
+            scene_version = "1"
+
+            def __init__(self, wrapped):
+                self.live = wrapped
+                self.manifest = wrapped.manifest
+
+            async def advance(self, context, checkpoint_id, signal):
+                return await self.live.advance(context, checkpoint_id, signal)
+
+        class ClassAttrWrap:
+            scene_id = "general_chat"
+            scene_version = "1"
+            live = inner
+            manifest = inner.manifest
+
+            async def advance(self, context, checkpoint_id, signal):
+                return await self.live.advance(context, checkpoint_id, signal)
+
+        before = _table_snapshot(url)
+        attempts_before = _model_attempts(url)
+        for wrapped in (InstanceAttrWrap(inner), ClassAttrWrap()):
+            registry = {"general_chat": {"1": wrapped}}
+            with pytest.raises(ReplayBlocked, match="live write"):
+                wire_offline_replay(settings, scenario_registry=registry)
+            with pytest.raises(ReplayBlocked, match="live write"):
+                await run_offline_replay(
+                    settings,
+                    tenant_id=TN,
+                    run_id=queued_id,
+                    scenario_registry=registry,
+                )
+            assert _model_attempts(url) == attempts_before
+            assert _table_snapshot(url) == before
+
+
+async def test_offline_replay_accepts_class_level_metadata_custom_scenario(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx, scene_id="runtime_check", scene_version="1", input_payload={"ok": True}
+        )
+        run_id = created.run.run_id
+
+    class SlotOwner:
+        __slots__ = ("hidden",)
+
+    class OfflineClassMetadata:
+        __slots__ = ("manifest",)
+        scene_id = "runtime_check"
+        scene_version = "1"
+        note = "offline-class-metadata"
+        retries = 3
+        enabled = True
+        ratio = 1.5
+        empty = None
+        owner = SlotOwner
+        foreign_member = SlotOwner.hidden
+
+        def __init__(self):
+            self.manifest = ControlledScenario.manifest
+
+        @staticmethod
+        def label():
+            return "offline-class-metadata"
+
+        @classmethod
+        def kind(cls):
+            return cls.scene_id
+
+        @property
+        def title(self):
+            return self.note
+
+        async def advance(self, context, checkpoint_id, signal):
+            return ScenarioOutcome("succeeded", result_payload={"slot": "class-metadata"})
+
+    registry = {"runtime_check": {"1": OfflineClassMetadata()}}
+    before = _table_snapshot(url)
+    attempts_before = _model_attempts(url)
+    custom = wire_offline_replay(NexaSettings(database_url=url), scenario_registry=registry)
+    assert custom.run_service is not None
+    assert custom.run_service.offline_replay is True
+    if custom.run_pool is not None:
+        await custom.run_pool.close()
+    report = await run_offline_replay(
+        NexaSettings(database_url=url),
+        tenant_id=TN,
+        run_id=run_id,
+        scenario_registry=registry,
+    )
+    assert report["mode"] == "offline_replay"
+    assert report["outcome_kind"] == "succeeded"
+    assert report["result_payload"]["slot"] == "class-metadata"
+    assert _model_attempts(url) == attempts_before
+    assert _table_snapshot(url) == before
+
+
+async def test_offline_replay_rejects_worker_runtime_check_and_reads_readonly_checkpoint(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx, scene_id="runtime_check", scene_version="1", input_payload={"ok": True}
+        )
+        result = await worker.run_service.advance_run(
+            TN, created.run.run_id, owner_id="replay-owner"
+        )
+        assert result.status is RunStatus.SUCCEEDED
+        run_id = created.run.run_id
+        runtime_check = worker.run_service.scenario_registry["runtime_check"]["1"]
+        registry = {"runtime_check": {"1": runtime_check}}
+        before = _table_snapshot(url)
+        attempts_before = _model_attempts(url)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(NexaSettings(database_url=url), scenario_registry=registry)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            await run_offline_replay(
+                NexaSettings(database_url=url),
+                tenant_id=TN,
+                run_id=run_id,
+                scenario_registry=registry,
+            )
+        assert _model_attempts(url) == attempts_before
+        assert _table_snapshot(url) == before
+
+    modes: list[str] = []
+    original = DeferredPostgresSaver.aget_tuple
+
+    async def probing_aget_tuple(self, config):
+        backing = self._backing
+        pool = backing
+        if not isinstance(pool, AsyncConnectionPool):
+            pool = getattr(backing, "conn", None)
+        assert isinstance(pool, AsyncConnectionPool)
+        async with pool.connection() as conn:
+            row = await (await conn.execute("SHOW transaction_read_only")).fetchone()
+            modes.append(row["transaction_read_only"])
+        return await original(self, config)
+
+    monkeypatch.setattr(DeferredPostgresSaver, "aget_tuple", probing_aget_tuple)
+    before = _table_snapshot(url)
+    attempts_before = _model_attempts(url)
+    report = await run_offline_replay(NexaSettings(database_url=url), tenant_id=TN, run_id=run_id)
+    assert report["mode"] == "offline_replay"
+    assert report["outcome_kind"] == "succeeded"
+    assert modes
+    assert set(modes) == {"on"}
     assert _model_attempts(url) == attempts_before
     assert _table_snapshot(url) == before
 

@@ -387,6 +387,147 @@ async def test_offline_replay_accepts_foreign_member_descriptor_custom_scenario(
         )
 
 
+async def test_offline_replay_rejects_class_attribute_live_wrappers(tmp_path):
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import run_offline_replay, wire_offline_replay
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+    live = build_container("worker", settings)
+    assert live.run_service is not None
+    inner = live.run_service.scenario_registry["general_chat"]["1"]
+
+    class InstanceAttrWrap:
+        scene_id = "general_chat"
+        scene_version = "1"
+
+        def __init__(self, wrapped):
+            self.live = wrapped
+            self.manifest = wrapped.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.live.advance(ctx, checkpoint_id, signal)
+
+    class ClassAttrWrap:
+        scene_id = "general_chat"
+        scene_version = "1"
+        live = inner
+        manifest = inner.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            return await self.live.advance(ctx, checkpoint_id, signal)
+
+    for wrapped in (InstanceAttrWrap(inner), ClassAttrWrap()):
+        registry = {"general_chat": {"1": wrapped}}
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(settings, scenario_registry=registry)
+        with pytest.raises(ReplayBlocked, match="live write"):
+            await run_offline_replay(
+                settings,
+                tenant_id="default",
+                run_id="queued",
+                scenario_registry=registry,
+            )
+
+
+async def test_offline_replay_accepts_class_level_metadata_custom_scenario(tmp_path):
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import run_offline_replay, wire_offline_replay
+    from nexa.l3_scenarios.controlled import ControlledScenario
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+
+    class SlotOwner:
+        __slots__ = ("hidden",)
+
+    class OfflineClassMetadata:
+        __slots__ = ("manifest",)
+        scene_id = "runtime_check"
+        scene_version = "1"
+        note = "offline-class-metadata"
+        retries = 3
+        enabled = True
+        ratio = 1.5
+        empty = None
+        owner = SlotOwner
+        foreign_member = SlotOwner.hidden
+
+        def __init__(self):
+            self.manifest = ControlledScenario.manifest
+
+        @staticmethod
+        def label():
+            return "offline-class-metadata"
+
+        @classmethod
+        def kind(cls):
+            return cls.scene_id
+
+        @property
+        def title(self):
+            return self.note
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    scenario = OfflineClassMetadata()
+    registry = {"runtime_check": {"1": scenario}}
+    custom = wire_offline_replay(settings, scenario_registry=registry)
+    assert custom.run_service is not None
+    assert custom.run_service.offline_replay is True
+    if custom.run_pool is not None:
+        await custom.run_pool.close()
+    with pytest.raises(Exception, match="run store unavailable"):
+        await run_offline_replay(
+            settings,
+            tenant_id="default",
+            run_id="queued",
+            scenario_registry=registry,
+        )
+
+
+async def test_offline_replay_rejects_worker_runtime_check_writable_checkpoint(tmp_path):
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import run_offline_replay, wire_offline_replay
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+    worker = build_container("worker", settings)
+    assert worker.run_service is not None
+    runtime_check = worker.run_service.scenario_registry["runtime_check"]["1"]
+    registry = {"runtime_check": {"1": runtime_check}}
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(settings, scenario_registry=registry)
+    with pytest.raises(ReplayBlocked, match="live write"):
+        await run_offline_replay(
+            settings,
+            tenant_id="default",
+            run_id="queued",
+            scenario_registry=registry,
+        )
+    default = wire_offline_replay(settings)
+    assert default.run_service is not None
+    assert default.run_pool is not None
+    assert "default_transaction_read_only=on" in default.run_pool.kwargs["options"]
+    await default.run_pool.close()
+
+
 def test_api_placeholder_write_lookup_uses_shared_status_enum():
     async def run():
         result = await build_container("api").biz_write.lookup(None, "op")

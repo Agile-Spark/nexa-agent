@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import sys
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
@@ -9,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -319,6 +321,18 @@ _LIVE_WALK_SKIP_MODULES = (
 )
 _MISSING = object()
 _SKIP_SLOT_NAMES = frozenset({"__dict__", "__weakref__"})
+_READ_ONLY_TX_OPTION = "default_transaction_read_only=on"
+_PURE_CLASS_METADATA = (str, bytes, int, float, bool, type(None), type)
+_SKIP_CLASS_DESCRIPTORS = (
+    types.MemberDescriptorType,
+    types.GetSetDescriptorType,
+    types.WrapperDescriptorType,
+    types.MethodDescriptorType,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.ClassMethodDescriptorType,
+    types.MethodWrapperType,
+)
 
 
 def _slot_values(obj: Any) -> tuple[Any, ...]:
@@ -340,33 +354,50 @@ def _slot_values(obj: Any) -> tuple[Any, ...]:
     return tuple(values)
 
 
-def _closed_over_class_functions(cls: type) -> tuple[Any, ...]:
+def _skip_scanned_class(cls: type) -> bool:
+    if cls is object:
+        return True
+    module = getattr(cls, "__module__", "") or ""
+    if not isinstance(module, str) or not module:
+        return True
+    if module.startswith(_LIVE_WALK_SKIP_MODULES):
+        return True
+    root = module.split(".", 1)[0]
+    return root == "builtins" or root in sys.stdlib_module_names
+
+
+def _class_value_targets(value: Any) -> tuple[Any, ...]:
+    if value is None or isinstance(value, _PURE_CLASS_METADATA):
+        return ()
+    if isinstance(value, _SKIP_CLASS_DESCRIPTORS):
+        return ()
+    if isinstance(value, staticmethod):
+        return (value.__func__,) if value.__func__ is not None else ()
+    if isinstance(value, classmethod):
+        return (value.__func__,) if value.__func__ is not None else ()
+    if isinstance(value, property):
+        return tuple(fn for fn in (value.fget, value.fset, value.fdel) if fn is not None)
+    if isinstance(value, types.FunctionType):
+        return (value,) if value.__closure__ else ()
+    return (value,)
+
+
+def _class_bound_dependencies(cls: type) -> tuple[Any, ...]:
     found: list[Any] = []
     seen: set[int] = set()
     for base in getattr(cls, "__mro__", ()):
-        if base is object:
-            continue
-        module = getattr(base, "__module__", "") or ""
-        if isinstance(module, str) and module.startswith(_LIVE_WALK_SKIP_MODULES):
+        if _skip_scanned_class(base):
             continue
         mapping = getattr(base, "__dict__", None)
         if mapping is None:
             continue
         for value in tuple(mapping.values()):
-            func = None
-            if isinstance(value, (staticmethod, classmethod)):
-                func = value.__func__
-            elif isinstance(value, property):
-                func = value.fget
-            elif callable(value):
-                func = value
-            if func is None or not getattr(func, "__closure__", None):
-                continue
-            ident = id(func)
-            if ident in seen:
-                continue
-            seen.add(ident)
-            found.append(func)
+            for item in _class_value_targets(value):
+                ident = id(item)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                found.append(item)
     return tuple(found)
 
 
@@ -398,8 +429,51 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
     if isinstance(data, dict):
         children.extend(data.values())
     children.extend(_slot_values(obj))
-    children.extend(_closed_over_class_functions(type(obj)))
+    children.extend(_class_bound_dependencies(type(obj)))
     return tuple(children)
+
+
+def _option_blob(obj: Any) -> str:
+    parts: list[str] = []
+    kwargs = getattr(obj, "kwargs", None)
+    if isinstance(kwargs, Mapping):
+        parts.append(str(kwargs.get("options") or ""))
+        parts.append(str(kwargs.get("conninfo") or ""))
+    conninfo = getattr(obj, "conninfo", None)
+    if isinstance(conninfo, str):
+        parts.append(conninfo)
+    options = getattr(obj, "options", None)
+    if isinstance(options, str):
+        parts.append(options)
+    info = getattr(obj, "info", None)
+    info_options = getattr(info, "options", None) if info is not None else None
+    if isinstance(info_options, str):
+        parts.append(info_options)
+    return " ".join(parts)
+
+
+def _has_read_only_transaction(obj: Any) -> bool:
+    blob = _option_blob(obj).replace(" ", "")
+    return _READ_ONLY_TX_OPTION in blob
+
+
+def _writable_checkpoint_backend(obj: Any, seen: set[int] | None = None) -> bool:
+    if obj is None or isinstance(obj, (str, bytes)):
+        if isinstance(obj, str):
+            return _READ_ONLY_TX_OPTION not in obj.replace(" ", "")
+        return False
+    seen = seen if seen is not None else set()
+    ident = id(obj)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    if isinstance(obj, DeferredPostgresSaver):
+        return _writable_checkpoint_backend(obj._backing, seen)
+    if isinstance(obj, AsyncPostgresSaver):
+        return _writable_checkpoint_backend(obj.conn, seen)
+    if isinstance(obj, AsyncConnectionPool):
+        return not _has_read_only_transaction(obj)
+    return not _has_read_only_transaction(obj)
 
 
 def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
@@ -410,6 +484,11 @@ def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
     if ident in seen:
         return False
     seen.add(ident)
+    if isinstance(obj, (DeferredPostgresSaver, AsyncConnectionPool, AsyncPostgresSaver)):
+        if _writable_checkpoint_backend(obj):
+            return True
+        if isinstance(obj, (AsyncConnectionPool, AsyncPostgresSaver)):
+            return False
     module = getattr(type(obj), "__module__", "") or ""
     if module.startswith(_LIVE_WALK_SKIP_MODULES):
         return False
