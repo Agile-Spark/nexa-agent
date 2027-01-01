@@ -291,6 +291,37 @@ async def test_create_run_idempotent_replay_skips_version_gates(security_context
     service.run_store.create_run_with_snapshot.assert_not_awaited()
 
 
+async def test_create_run_replays_committed_run_after_locked_version_conflict(security_context):
+    service, control = _gated_service()
+    replay = Mock(created=False)
+    service.run_store.replay_run.side_effect = [None, None, replay]
+    control.get_scene_release.side_effect = [_release("1", "active"), _release("1", "retiring")]
+    result = await service.create_run(
+        security_context,
+        scene_id="scene",
+        scene_version="1",
+        input_payload={},
+        idempotency_key="idem-1",
+    )
+    assert result is replay
+    assert service.run_store.replay_run.await_count == 3
+    service.run_store.create_run_with_snapshot.assert_not_awaited()
+
+
+async def test_create_run_keeps_version_conflict_when_new_key_loses_race(security_context):
+    service, control = _gated_service()
+    control.get_scene_release.side_effect = [_release("1", "active"), _release("1", "retiring")]
+    with pytest.raises(VersionConflict):
+        await service.create_run(
+            security_context,
+            scene_id="scene",
+            scene_version="1",
+            input_payload={},
+            idempotency_key="fresh-key",
+        )
+    service.run_store.create_run_with_snapshot.assert_not_awaited()
+
+
 def _transition_fixture(*, index_versions=None, default_kb_id=None, release_status=None):
     service, control = _gated_service(index_versions=index_versions, default_kb_id=default_kb_id)
     scenario = service.scenario_registry["scene"]["1"]

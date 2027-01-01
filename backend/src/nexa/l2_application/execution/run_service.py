@@ -258,56 +258,72 @@ class RunService:
             )
             if replay is not None:
                 return replay
-        scenario = await self._resolve_scenario_for_create(ctx.tenant_id, scene_id, scene_version)
-        await self._assert_index_versions_available(ctx.tenant_id, scenario)
-        if chat_compat and session_id is not None:
-            # The repository checks ownership and can attach a visible legacy session atomically.
-            session = ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
-        else:
-            session = await self.session_service.ensure_session(ctx, session_id)
-        run_id = f"run_{uuid4().hex}"
-        manifest = scenario.manifest.document(scene_id, scenario.scene_version)
-        snapshot = RunSnapshot(
-            snapshot_id=f"snap_{uuid4().hex}",
-            tenant_id=ctx.tenant_id,
-            run_id=run_id,
-            **manifest,
-            manifest_digest=canonical_digest(manifest),
-            request_digest=request_digest,
-            input_payload=frozen_payload,
-            snapshot_refs=scenario.manifest.references(scene_id, scenario.scene_version),
-        )
 
-        async def persist() -> CreateRunResult:
-            return await self.run_store.create_run_with_snapshot(
-                snapshot=snapshot,
-                session=session,
-                create_session=session_id is None,
-                idempotency_key=idempotency_key,
-                next_job=_advance_job(ctx.tenant_id, run_id, 0),
-                chat_compat=chat_compat,
-                legacy_chat_history=legacy_chat_history,
+        async def replay_committed_run() -> CreateRunResult | None:
+            if idempotency_key is None:
+                return None
+            return await self.run_store.replay_run(
+                ctx.tenant_id, ctx.principal_id, idempotency_key, request_digest
             )
 
-        if self.control_store is None:
-            result = await persist()
-        else:
+        try:
+            scenario = await self._resolve_scenario_for_create(
+                ctx.tenant_id, scene_id, scene_version
+            )
+            await self._assert_index_versions_available(ctx.tenant_id, scenario)
+            if chat_compat and session_id is not None:
+                # Repository checks ownership and can attach a visible legacy session atomically.
+                session = ChatSessionRecord(ctx.tenant_id, session_id, ctx.principal_id)
+            else:
+                session = await self.session_service.ensure_session(ctx, session_id)
+            run_id = f"run_{uuid4().hex}"
+            manifest = scenario.manifest.document(scene_id, scenario.scene_version)
+            snapshot = RunSnapshot(
+                snapshot_id=f"snap_{uuid4().hex}",
+                tenant_id=ctx.tenant_id,
+                run_id=run_id,
+                **manifest,
+                manifest_digest=canonical_digest(manifest),
+                request_digest=request_digest,
+                input_payload=frozen_payload,
+                snapshot_refs=scenario.manifest.references(scene_id, scenario.scene_version),
+            )
 
-            async def persist_under_version_locks(store: ControlStorePort) -> CreateRunResult:
-                if idempotency_key is not None:
-                    replay = await self.run_store.replay_run(
-                        ctx.tenant_id, ctx.principal_id, idempotency_key, request_digest
-                    )
+            async def persist() -> CreateRunResult:
+                return await self.run_store.create_run_with_snapshot(
+                    snapshot=snapshot,
+                    session=session,
+                    create_session=session_id is None,
+                    idempotency_key=idempotency_key,
+                    next_job=_advance_job(ctx.tenant_id, run_id, 0),
+                    chat_compat=chat_compat,
+                    legacy_chat_history=legacy_chat_history,
+                )
+
+            if self.control_store is None:
+                result = await persist()
+            else:
+
+                async def persist_under_version_locks(store: ControlStorePort) -> CreateRunResult:
+                    replay = await replay_committed_run()
                     if replay is not None:
                         return replay
-                # Recheck while holding the same write locks retire uses, and
-                # keep them until snapshot refs are committed on the runtime txn.
-                await self._recheck_create_versions(store, ctx.tenant_id, scene_id, scenario)
-                return await persist()
+                    # Recheck while holding the same write locks retire uses, and
+                    # keep them until snapshot refs are committed on the runtime txn.
+                    await self._recheck_create_versions(store, ctx.tenant_id, scene_id, scenario)
+                    return await persist()
 
-            result = await self.control_store.run_in_control_write(
-                ctx.tenant_id, persist_under_version_locks
-            )
+                result = await self.control_store.run_in_control_write(
+                    ctx.tenant_id, persist_under_version_locks
+                )
+        except VersionConflict:
+            # A concurrent same-key create may commit before forced retirement.
+            # Recheck the committed Run before surfacing the version conflict so
+            # the retry still returns the original idempotent result.
+            replay = await replay_committed_run()
+            if replay is not None:
+                return replay
+            raise
         if result.created:
             await self.event_relay.notify_committed(result.events)
         return result
