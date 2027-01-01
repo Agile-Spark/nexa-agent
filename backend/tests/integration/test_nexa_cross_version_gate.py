@@ -13,6 +13,7 @@ from tests.integration.test_nexa_admin_services import _wait_for_lock_waiters
 from nexa.composition import NexaSettings
 from nexa.composition.wiring import wire_worker
 from nexa.contracts.errors import AuthorizationError, VersionConflict
+from nexa.contracts.model import ChatResponse, ModelDeploymentSpec, ModelRouterConfig, Usage
 from nexa.contracts.run import (
     ApprovalDraft,
     CandidateEvent,
@@ -21,6 +22,8 @@ from nexa.contracts.run import (
     ScenarioOutcome,
 )
 from nexa.contracts.security import SecurityContext
+from nexa.l3_scenarios.catalog.general_chat import GeneralChatScenario
+from nexa.l5_model_gateway import ModelGateway, ModelRouter
 from nexa.l6_adapters.checkpointer import DeferredPostgresSaver
 
 pytestmark = pytest.mark.asyncio
@@ -598,3 +601,258 @@ async def test_retire_index_race_blocks_new_run_before_scenario(migrated_temp_db
         assert event is not None
         assert event[0]["reason"] == "kb_index_version_retired"
         assert scenario.advanced == 0
+
+
+class _CountingChat:
+    def __init__(self):
+        self.calls = 0
+
+    async def acomplete(self, request, *, deployment):
+        del request, deployment
+        self.calls += 1
+        return ChatResponse(content="ok", usage=Usage(total_tokens=1))
+
+
+def _pause_after_first_security(run_service):
+    original = run_service._scenario_security
+    loaded = asyncio.Event()
+    proceed = asyncio.Event()
+    seen = {"done": False}
+
+    async def wrapped(run):
+        security = await original(run)
+        if not seen["done"]:
+            seen["done"] = True
+            loaded.set()
+            await proceed.wait()
+        return security
+
+    run_service._scenario_security = wrapped
+    return loaded, proceed, original
+
+
+def _rendezvous_after_first_kb_lock(store):
+    original = store.get_kb_index_version
+    first_seen = set()
+    both_locked = asyncio.Event()
+    gate = asyncio.Lock()
+
+    async def wrapped(tenant_id, kb_id, index_version):
+        record = await original(tenant_id, kb_id, index_version)
+        task = asyncio.current_task()
+        first = False
+        async with gate:
+            if task not in first_seen:
+                first_seen.add(task)
+                first = True
+                if len(first_seen) >= 2:
+                    both_locked.set()
+        if first:
+            await asyncio.wait_for(both_locked.wait(), timeout=5)
+        return record
+
+    store.get_kb_index_version = wrapped
+    return original
+
+
+async def _advance_while_retire_holds_second_check(
+    worker, created, start_retire, paused, resume, mutate
+):
+    loaded, proceed, original_security = _pause_after_first_security(worker.run_service)
+    advance_task = asyncio.create_task(
+        worker.run_service.advance_run(TN, created.run.run_id, owner_id="wait-owner")
+    )
+    retire_task = None
+    try:
+        await asyncio.wait_for(loaded.wait(), timeout=5)
+        retire_task = start_retire()
+        await paused.wait()
+        proceed.set()
+        waiter = asyncio.create_task(
+            _wait_for_lock_waiters(
+                worker.settings.database_url, query_contains="pg_advisory_xact_lock"
+            )
+        )
+        done, _pending = await asyncio.wait(
+            {advance_task, waiter}, return_when=asyncio.FIRST_COMPLETED, timeout=5
+        )
+        if advance_task in done:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            result = advance_task.result()
+            raise AssertionError(f"worker finished before retire committed: status={result.status}")
+        await waiter
+        mutate()
+        resume.set()
+        retired = await retire_task
+        result = await advance_task
+        return retired, result
+    finally:
+        worker.run_service._scenario_security = original_security
+        proceed.set()
+        resume.set()
+        if not advance_task.done():
+            advance_task.cancel()
+            await asyncio.gather(advance_task, return_exceptions=True)
+        if retire_task is not None and not retire_task.done():
+            retire_task.cancel()
+            await asyncio.gather(retire_task, return_exceptions=True)
+
+
+async def test_second_version_check_wait_fails_when_principal_disabled(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    admin = _seed_admin(url)
+    worker = _worker(url, {})
+    provider = _CountingChat()
+    route = ModelDeploymentSpec("offline", "chat-default", "fake", "chat-test")
+    gateway = ModelGateway(provider, ModelRouter(ModelRouterConfig((route,))))
+    paused, resume, original = _pause_ref_count(worker.run_store)
+    async with worker.worker_runtime.open():
+        saver = DeferredPostgresSaver(worker.run_pool)
+        scenario = GeneralChatScenario(gateway, saver)
+        worker.run_service.scenario_registry = {"general_chat": {"1": scenario}}
+        _insert_release(url, "general_chat", "1", "active")
+        created = await worker.run_service.create_run(
+            ctx,
+            scene_id="general_chat",
+            scene_version="1",
+            input_payload={"question": "你好"},
+        )
+
+        def start_retire():
+            return asyncio.create_task(
+                worker.release_service.retire_release(
+                    admin, scene_id="general_chat", scene_version="1", force=True
+                )
+            )
+
+        def disable():
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    "UPDATE control.principals SET status='disabled' WHERE principal_id=%s",
+                    (OWNER,),
+                )
+
+        try:
+            retired, result = await _advance_while_retire_holds_second_check(
+                worker, created, start_retire, paused, resume, disable
+            )
+        finally:
+            worker.run_store.count_active_snapshot_refs = original
+        completed = await worker.run_store.get_run(TN, created.run.run_id)
+        assert retired.status == "retiring"
+        assert result.status is RunStatus.FAILED
+        assert completed.status is RunStatus.FAILED
+        assert provider.calls == 0
+
+
+async def test_resume_wait_reloads_revoked_kb_allowlist(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed(url, allowed_kb_ids=(KB,))
+    admin = _seed_admin(url)
+    _grant_kb_read(url)
+    scenario = VersionedScenario("1", pause=True, kb_id=KB)
+    worker = _worker(url, {scenario.scene_id: {scenario.scene_version: scenario}})
+    scenario.pool = worker.run_pool
+    paused, resume, original = _pause_ref_count(worker.run_store)
+    async with worker.worker_runtime.open():
+        scenario.policy = worker.policy_engine
+        _insert_release(url, scenario.scene_id, "1", "active")
+        created, waiting = await _pause_run(worker, ctx, scenario.scene_id, "1")
+        await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=created.run.run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+
+        def start_retire():
+            return asyncio.create_task(
+                worker.release_service.retire_release(
+                    admin, scene_id=scenario.scene_id, scene_version="1", force=True
+                )
+            )
+
+        def revoke():
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    "UPDATE control.principals SET allowed_kb_ids='{}' WHERE principal_id=%s",
+                    (OWNER,),
+                )
+
+        try:
+            retired, result = await _advance_while_retire_holds_second_check(
+                worker, created, start_retire, paused, resume, revoke
+            )
+        finally:
+            worker.run_store.count_active_snapshot_refs = original
+        completed = await worker.run_store.get_run(TN, created.run.run_id)
+        assert retired.status == "retiring"
+        assert result.status is RunStatus.FAILED
+        assert completed.status is RunStatus.FAILED
+        assert scenario.advanced == 2
+
+
+async def _advance_two_scenes_after_first_kb_lock(worker, first_id, second_id):
+    original = _rendezvous_after_first_kb_lock(worker.control_store)
+    first = asyncio.create_task(worker.run_service.advance_run(TN, first_id, owner_id="lock-a"))
+    second = asyncio.create_task(worker.run_service.advance_run(TN, second_id, owner_id="lock-b"))
+    try:
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    finally:
+        worker.control_store.get_kb_index_version = original
+        for task in (first, second):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+    return results
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_concurrent_multi_index_advances_share_kb_lock_order(migrated_temp_db, fallback):
+    url = migrated_temp_db
+    ctx = _seed(url)
+    default_kb = "policies"
+    scene_a = VersionedScenario(
+        "1", scene_id="lock-a", index_versions={"default": "v1", "finance": "v1"}
+    )
+    scene_b_indexes = {"finance": "v1", "policies": "v1"}
+    scene_b = VersionedScenario("1", scene_id="lock-b", index_versions=scene_b_indexes)
+    worker = _worker(
+        url,
+        {
+            scene_a.scene_id: {scene_a.scene_version: scene_a},
+            scene_b.scene_id: {scene_b.scene_version: scene_b},
+        },
+        default_kb_id=default_kb,
+    )
+    async with worker.worker_runtime.open():
+        _insert_release(url, scene_a.scene_id, "1", "active")
+        _insert_release(url, scene_b.scene_id, "1", "active")
+        _insert_index(url, "finance", "v1", "active")
+        if fallback:
+            _insert_index(url, "default", "v1", "active")
+        else:
+            _insert_index(url, default_kb, "v1", "active")
+        first = await worker.run_service.create_run(
+            ctx, scene_id=scene_a.scene_id, scene_version="1", input_payload={"a": True}
+        )
+        second = await worker.run_service.create_run(
+            ctx, scene_id=scene_b.scene_id, scene_version="1", input_payload={"b": True}
+        )
+        results = await _advance_two_scenes_after_first_kb_lock(
+            worker, first.run.run_id, second.run.run_id
+        )
+        assert all(not isinstance(item, BaseException) for item in results), results
+        assert [item.status for item in results] == [
+            RunStatus.SUCCEEDED,
+            RunStatus.SUCCEEDED,
+        ]
+        first_run = await worker.run_store.get_run(TN, first.run.run_id)
+        second_run = await worker.run_store.get_run(TN, second.run.run_id)
+        assert first_run.status is RunStatus.SUCCEEDED
+        assert second_run.status is RunStatus.SUCCEEDED
+        assert scene_a.advanced == 1 and scene_b.advanced == 1

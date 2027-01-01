@@ -79,6 +79,19 @@ class RunService:
         self.control_store = control_store
         self.default_kb_id = default_kb_id
 
+    def _index_lock_keys(self, snapshot: RunSnapshot) -> tuple[tuple[str, str], ...]:
+        keys: set[tuple[str, str]] = set()
+        for ref_key, index_version in snapshot.index_versions.items():
+            if ref_key == "default" and self.default_kb_id is not None:
+                keys.add((self.default_kb_id, index_version))
+                if self.default_kb_id != "default":
+                    # Configured KB miss falls back to the literal default row,
+                    # so both lock resources must follow the same global order.
+                    keys.add(("default", index_version))
+            else:
+                keys.add((ref_key, index_version))
+        return tuple(sorted(keys))
+
     async def _lookup_kb_index_version(
         self,
         tenant_id: str,
@@ -167,6 +180,11 @@ class RunService:
         )
         if release is not None and release.status == "retired":
             return None, "scene_release_retired"
+        # Acquire every mapped KB lock in actual resource order before reads.
+        # default maps to default_kb_id (and may fall back to literal default),
+        # so sorting by the original ref_key can invert lock order across scenes.
+        for kb_id, index_version in self._index_lock_keys(snapshot):
+            await store.get_kb_index_version(snapshot.tenant_id, kb_id, index_version)
         for ref_key, index_version in sorted(snapshot.index_versions.items()):
             record = await self._lookup_kb_index_version(
                 snapshot.tenant_id, ref_key, index_version, store=store
@@ -337,6 +355,12 @@ class RunService:
                 # Re-check after principal load so an in-flight retire that
                 # started after the first read still serializes before advance.
                 scenario, blocked_reason = await self._check_snapshot_compatibility(snapshot)
+                if blocked_reason is None:
+                    # The final version check may wait on a retire transaction.
+                    # Reload the live principal after those locks are released
+                    # so a disable or allowlist revoke committed in that window
+                    # is visible before scenario.advance.
+                    security = await self._scenario_security(run)
         if blocked_reason is not None:
             outcome = ScenarioOutcome(
                 "blocked_version",

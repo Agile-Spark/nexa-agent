@@ -142,7 +142,9 @@ async def test_resume_loads_current_principal_before_entering_scenario(run_servi
             scenario.advance.assert_not_awaited()
             assert command.next_status is RunStatus.FAILED
             assert command.candidate_events[0].payload == {"error_code": "authorization_error"}
-    control.get_principal.assert_awaited_once_with("tenant", "principal")
+    expected_loads = 2 if state == "active" else 1
+    assert control.get_principal.await_count == expected_loads
+    control.get_principal.assert_awaited_with("tenant", "principal")
 
 
 def _now():
@@ -396,3 +398,58 @@ async def test_prepare_transition_maps_default_index_to_configured_kb():
     control.get_kb_index_version.assert_awaited_with("tenant", "company-policy", "v1")
     assert command.next_status is RunStatus.BLOCKED_VERSION
     assert command.candidate_events[0].payload["reason"] == "kb_index_version_retired"
+
+
+async def test_prepare_transition_locks_mapped_kb_ids_in_resource_order():
+    service, control, scenario, _snapshot, run = _transition_fixture(
+        index_versions={"default": "v1", "finance": "v1"}, default_kb_id="policies"
+    )
+    control.get_kb_index_version.return_value = _index("active", kb_id="policies")
+    command = await service._prepare_transition(run, "owner")
+    scenario.advance.assert_awaited()
+    assert command.next_status is RunStatus.SUCCEEDED
+    locked = [call.args[1] for call in control.get_kb_index_version.await_args_list]
+    # Each compatibility check pre-locks mapped kb_ids in sorted resource order.
+    assert locked[0:3] == ["default", "finance", "policies"]
+    assert locked[5:8] == ["default", "finance", "policies"]
+
+
+async def test_prepare_transition_locks_literal_default_fallback_in_resource_order():
+    service, control, scenario, _snapshot, run = _transition_fixture(
+        index_versions={"finance": "v1", "default": "v1"}, default_kb_id="policies"
+    )
+
+    async def lookup(_tenant, kb_id, _version):
+        if kb_id == "policies":
+            return None
+        return _index("active", kb_id=kb_id)
+
+    control.get_kb_index_version.side_effect = lookup
+    command = await service._prepare_transition(run, "owner")
+    scenario.advance.assert_awaited()
+    assert command.next_status is RunStatus.SUCCEEDED
+    locked = [call.args[1] for call in control.get_kb_index_version.await_args_list]
+    assert locked[0:3] == ["default", "finance", "policies"]
+
+
+async def test_prepare_transition_reloads_principal_after_final_version_check():
+    service, control, scenario, _snapshot, run = _transition_fixture()
+    loads = {"count": 0}
+
+    async def principal(_tenant_id, _principal_id):
+        loads["count"] += 1
+        status = "active" if loads["count"] == 1 else "disabled"
+        return Mock(
+            status=status,
+            principal_kind=PrincipalKind.USER,
+            roles=frozenset({"employee"}),
+            scopes=frozenset(),
+            allowed_kb_ids=frozenset(),
+        )
+
+    control.get_principal.side_effect = principal
+    command = await service._prepare_transition(run, "owner")
+    scenario.advance.assert_not_awaited()
+    assert loads["count"] == 2
+    assert command.next_status is RunStatus.FAILED
+    assert command.candidate_events[0].payload == {"error_code": "authorization_error"}
