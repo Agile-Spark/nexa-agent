@@ -28,6 +28,46 @@ def test_offline_replay_blocks_writes():
     asyncio.run(run())
 
 
+def test_offline_replay_container_disables_writes_and_ledger(tmp_path):
+    from nexa.composition.container import NoOpAuditLogPort, ReplayBlockedWritePort
+    from nexa.composition.settings import NexaSettings
+    from nexa.l5_model_gateway import ModelGateway
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "model_list:\n  - model_name: chat\n    litellm_params: {model: openai/gpt-4o-mini}\n"
+    )
+    settings = NexaSettings(
+        database_url="postgresql://nexa-offline-replay.invalid/db",
+        model_config_path=str(path),
+        embedding_provider="litellm",
+    )
+    container = build_container("offline_replay", settings)
+    assert isinstance(container.biz_write, ReplayBlockedWritePort)
+    assert isinstance(container.model_gateway, ModelGateway)
+    assert container.model_gateway._ledger._hook is None
+    assert isinstance(container.audit_log, NoOpAuditLogPort)
+    assert container.run_pool is not None
+    assert "default_transaction_read_only=on" in container.run_pool.kwargs["options"]
+    assert container.control_store is not None
+    assert container.control_store._read_only is True
+    assert container.release_service is None
+    assert container.kb_service is None
+    assert container.job_queue is None
+    assert container.lease_sweeper is None
+    assert container.worker_runtime is None
+    live = build_container(
+        "api",
+        NexaSettings(
+            database_url="postgresql://nexa-offline-replay.invalid/db",
+            model_config_path=str(path),
+            embedding_provider="litellm",
+        ),
+    )
+    assert live.model_gateway is not None
+    assert live.model_gateway._ledger._hook is not None
+
+
 def test_api_placeholder_write_lookup_uses_shared_status_enum():
     async def run():
         result = await build_container("api").biz_write.lookup(None, "op")

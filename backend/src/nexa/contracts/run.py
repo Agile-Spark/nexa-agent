@@ -432,6 +432,31 @@ class ScenarioOutcome:
     finalize_success: FinalizeSuccess | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OfflineReplayResult:
+    tenant_id: str
+    run_id: str
+    snapshot_id: str
+    scene_id: str
+    scene_version: str
+    manifest_digest: str
+    mode: Literal["offline_replay"]
+    source_status: RunStatus
+    outcome_kind: Literal[
+        "continue",
+        "wait_approval",
+        "reconcile",
+        "manual_review",
+        "succeeded",
+        "failed",
+        "blocked_version",
+    ]
+    result_payload: Mapping[str, Any] | None = None
+    error_code: str | None = None
+    candidate_events: tuple[CandidateEvent | Mapping[str, Any], ...] = ()
+    blocked_reason: str | None = None
+
+
 class Scenario(Protocol):
     scene_id: str
     scene_version: str

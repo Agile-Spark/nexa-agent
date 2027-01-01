@@ -100,14 +100,21 @@ class PostgresControlRepository:
         *,
         legacy_schema: str | None = None,
         default_tenant_id: str = "default",
+        read_only: bool = False,
     ) -> None:
         self._database_url = database_url
         self._legacy_schema = legacy_schema
         self._default_tenant_id = default_tenant_id
+        self._read_only = read_only
         # The audit port shares this connection when a caller holds the account lock.
         self._transaction: ContextVar[psycopg.AsyncConnection[DictRow] | None] = ContextVar(
             "control_transaction", default=None
         )
+
+    def _connect_kwargs(self) -> dict[str, Any]:
+        if self._read_only:
+            return {"options": "-c default_transaction_read_only=on"}
+        return {}
 
     def _shared_connection(self) -> psycopg.AsyncConnection[DictRow] | None:
         return (
@@ -124,7 +131,7 @@ class PostgresControlRepository:
                 yield transaction
             else:
                 async with await psycopg.AsyncConnection.connect(
-                    self._database_url, row_factory=dict_row
+                    self._database_url, row_factory=dict_row, **self._connect_kwargs()
                 ) as conn:
                     yield conn
         except psycopg.errors.UniqueViolation as exc:
@@ -144,13 +151,13 @@ class PostgresControlRepository:
         return self._shared_connection() is not None
 
     def _lock_share(self) -> str:
-        return " FOR SHARE" if self._in_write_transaction() else ""
+        return " FOR SHARE" if self._in_write_transaction() and not self._read_only else ""
 
     def _lock_update(self) -> str:
-        return " FOR UPDATE" if self._in_write_transaction() else ""
+        return " FOR UPDATE" if self._in_write_transaction() and not self._read_only else ""
 
     def _lock_share_row(self) -> str:
-        return " FOR SHARE" if self._in_write_transaction() else ""
+        return " FOR SHARE" if self._in_write_transaction() and not self._read_only else ""
 
     async def _advisory_xact_lock(self, key: str) -> None:
         if not self._in_write_transaction():
@@ -165,7 +172,7 @@ class PostgresControlRepository:
         await self._advisory_xact_lock(f"nexa:release:{tenant_id}:{scene_id}:{scene_version}")
 
     async def _lock_kb_key(self, tenant_id: str, kb_id: str) -> None:
-        if not self._in_write_transaction():
+        if self._read_only or not self._in_write_transaction():
             return
         await self._advisory_xact_lock(f"nexa:kb:{tenant_id}:{kb_id}")
         async with self._connection() as conn:
@@ -926,7 +933,8 @@ class PostgresControlRepository:
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
     ) -> T:
         del tenant_id
-        if self._shared_connection() is not None:
+        # Read-only replay must keep SELECT without FOR UPDATE / write-txn locks.
+        if self._read_only or self._shared_connection() is not None:
             return await fn(self)
         async with self._connection() as conn:
             own, published = self._publish_write_connection(conn)
@@ -971,7 +979,7 @@ class PostgresControlRepository:
     async def persist_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
         try:
             async with await psycopg.AsyncConnection.connect(
-                self._database_url, row_factory=dict_row
+                self._database_url, row_factory=dict_row, **self._connect_kwargs()
             ) as conn:
                 await conn.execute(
                     """
