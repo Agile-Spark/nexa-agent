@@ -208,6 +208,7 @@ def build_container(
             scenario_registry=scenario_registry,
             lease_ttl_seconds=settings.run_lease_ttl_seconds,
             control_store=store,
+            default_kb_id=settings.knowledge_kb_id,
         )
         assert store is not None and policy is not None
         release_service = ReleaseService(store, run_store, policy, store)

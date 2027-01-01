@@ -34,6 +34,7 @@ from nexa.contracts.errors import (
     ControlStoreUnavailableError,
     IdempotencyConflictError,
     ResourceNotFoundError,
+    VersionConflict,
 )
 from nexa.contracts.ports.runstore import EventStreamPort, RunReaderPort
 from nexa.contracts.run import (
@@ -462,12 +463,15 @@ class _CompatChatResponse(Response):
             IdempotencyConflictError,
             ResourceNotFoundError,
             ControlStoreUnavailableError,
+            VersionConflict,
         ) as exc:
             release()
             if isinstance(exc, AuthorizationError):
                 code, detail = 403, "没有访问所请求资源的权限。"
             elif isinstance(exc, ResourceNotFoundError):
                 code, detail = 404, "会话或对话场景不存在。"
+            elif isinstance(exc, VersionConflict):
+                code, detail = 409, "当前版本不可用。"
             elif isinstance(exc, (IdempotencyConflictError, ConflictError)):
                 code, detail = 409, "该会话正在生成回答，请稍后再试。"
             else:

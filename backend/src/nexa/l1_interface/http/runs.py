@@ -13,6 +13,7 @@ from nexa.contracts.errors import (
     ControlStoreUnavailableError,
     IdempotencyConflictError,
     ResourceNotFoundError,
+    VersionConflict,
 )
 from nexa.contracts.run import validate_json_input, validate_persistable_string
 from nexa.l2_application.execution import RunService
@@ -113,7 +114,7 @@ async def create_run(
         )
     except ResourceNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
-    except IdempotencyConflictError as exc:
+    except (IdempotencyConflictError, VersionConflict) as exc:
         raise HTTPException(409, str(exc)) from exc
     except ControlStoreUnavailableError as exc:
         raise HTTPException(503, str(exc)) from exc
