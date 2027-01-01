@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
@@ -320,21 +321,21 @@ _MISSING = object()
 _SKIP_SLOT_NAMES = frozenset({"__dict__", "__weakref__"})
 
 
-def _slot_names(cls: type) -> tuple[str, ...]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for base in getattr(cls, "__mro__", ()):
-        slots = getattr(base, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        if not isinstance(slots, (list, tuple, set, frozenset)):
+def _slot_values(obj: Any) -> tuple[Any, ...]:
+    values: list[Any] = []
+    owner = type(obj)
+    for base in getattr(owner, "__mro__", ()):
+        mapping = getattr(base, "__dict__", None)
+        if mapping is None or "__slots__" not in mapping:
             continue
-        for name in slots:
-            if not isinstance(name, str) or name in _SKIP_SLOT_NAMES or name in seen:
+        for name, descriptor in tuple(mapping.items()):
+            if name in _SKIP_SLOT_NAMES or type(descriptor) is not types.MemberDescriptorType:
                 continue
-            seen.add(name)
-            names.append(name)
-    return tuple(names)
+            try:
+                values.append(descriptor.__get__(obj, owner))
+            except AttributeError:
+                continue
+    return tuple(values)
 
 
 def _closed_over_class_functions(cls: type) -> tuple[Any, ...]:
@@ -393,10 +394,7 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
     data = getattr(obj, "__dict__", None)
     if isinstance(data, dict):
         children.extend(data.values())
-    for name in _slot_names(type(obj)):
-        value = getattr(obj, name, _MISSING)
-        if value is not _MISSING:
-            children.append(value)
+    children.extend(_slot_values(obj))
     children.extend(_closed_over_class_functions(type(obj)))
     return tuple(children)
 
