@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from decimal import Decimal
 from hashlib import sha256
 import json
 import math
@@ -65,7 +66,10 @@ def validate_json_input(value: Any, *, max_depth: int | None = None) -> None:
             # Remove the container from the active path after visiting its children.
             stack.append((value, None))
             if isinstance(value, Mapping):
-                stack.extend((key, depth + 1) for key in value)
+                for key in value:
+                    if not isinstance(key, str):
+                        raise ValueError("JSON object keys must be strings")
+                    stack.append((key, depth + 1))
                 stack.extend((item, depth + 1) for item in value.values())
             else:
                 stack.extend((item, depth + 1) for item in value)
@@ -76,6 +80,39 @@ def canonical_digest(payload: Mapping[str, Any]) -> str:
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()
+
+
+def jsonb_canonical(value: Any) -> Any:
+    """Normalize JSON to the representation PostgreSQL JSONB returns through json.loads."""
+
+    validate_json_input(value)
+    return _jsonb_canonical(value)
+
+
+def _jsonb_canonical(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("JSON object keys must be strings")
+        return {key: _jsonb_canonical(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonb_canonical(item) for item in value]
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        token = json.dumps(value, allow_nan=False)
+        if token in {"-0.0", "-0"}:
+            return 0.0
+        number = Decimal(token)
+        if "e" in token.lower():
+            # PostgreSQL JSONB expands exponent notation, then returns integral
+            # values as ints and keeps a fractional expansion as float.
+            if number == number.to_integral_value():
+                return int(number)
+            return json.loads(format(number, "f"))
+        return json.loads(token)
+    raise ValueError("JSON values must be objects, arrays, strings, numbers, booleans, or null")
 
 
 @dataclass(frozen=True, slots=True)

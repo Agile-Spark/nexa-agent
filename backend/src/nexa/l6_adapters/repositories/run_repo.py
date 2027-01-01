@@ -25,6 +25,7 @@ from nexa.contracts.errors import (
     VersionConflict,
 )
 from nexa.contracts.run import (
+    TERMINAL_RUN_STATUSES,
     ApprovalDecisionCommand,
     CandidateEvent,
     ChatSessionRecord,
@@ -316,6 +317,40 @@ class PostgresRunRepository:
             )
             job = await self._defer(conn, next_job)
             return CreateRunResult(self._run_from_row(row), snapshot, True, events, job.job_id)
+
+    async def count_active_snapshot_refs(
+        self,
+        tenant_id: str,
+        ref_kind: str,
+        ref_key: str,
+        ref_version: str,
+        *,
+        alias_ref_keys: Sequence[str] = (),
+    ) -> int:
+        keys = list(dict.fromkeys((ref_key, *(key for key in alias_ref_keys if key))))
+        terminal = [status.value for status in TERMINAL_RUN_STATUSES]
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    SELECT count(DISTINCT r.run_id) AS active_count
+                    FROM runtime.snapshot_refs sr
+                    JOIN runtime.run_snapshots rs
+                      ON rs.tenant_id = sr.tenant_id AND rs.snapshot_id = sr.snapshot_id
+                    JOIN runtime.runs r
+                      ON r.tenant_id = rs.tenant_id
+                     AND r.run_id = rs.run_id
+                     AND r.snapshot_id = rs.snapshot_id
+                    WHERE sr.tenant_id = %s
+                      AND sr.ref_kind = %s
+                      AND sr.ref_key = ANY(%s)
+                      AND sr.ref_version = %s
+                      AND r.status <> ALL(%s)
+                    """,
+                    (tenant_id, ref_kind, keys, ref_version, terminal),
+                )
+            ).fetchone()
+        return int(row["active_count"] if row is not None else 0)
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self._conn() as conn:

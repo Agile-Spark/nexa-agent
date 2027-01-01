@@ -8,7 +8,7 @@ from psycopg import Connection
 
 _CONFIG = Path(__file__).resolve().parents[4] / "alembic.ini"
 # The deployed API image ships src/ only. Keep this in sync with the migration head.
-_EMBEDDED_CONTROL_REVISION = "0004"
+_EMBEDDED_CONTROL_REVISION = "0005"
 
 
 def alembic_config() -> Config:

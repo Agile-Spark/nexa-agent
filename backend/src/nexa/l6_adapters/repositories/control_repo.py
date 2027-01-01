@@ -12,8 +12,14 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
-from nexa.contracts.errors import AccountConflictError, ControlStoreUnavailableError
+from nexa.contracts.control import KBIndexVersionRecord, KBRecord, SceneReleaseRecord
+from nexa.contracts.errors import (
+    AccountConflictError,
+    ControlStoreUnavailableError,
+    VersionConflict,
+)
 from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.run import jsonb_canonical
 from nexa.contracts.security import (
     LEGACY_USER_ID_PATTERN,
     AuthSessionRecord,
@@ -23,6 +29,56 @@ from nexa.contracts.security import (
     SecurityContext,
 )
 from nexa.l6_adapters.db.transition_transaction import transition_connection
+
+control_write_transaction: ContextVar[tuple[str, psycopg.AsyncConnection[DictRow]] | None] = (
+    ContextVar("control_write_transaction", default=None)
+)
+
+
+def control_write_connection(database_url: str) -> psycopg.AsyncConnection[DictRow] | None:
+    transaction = control_write_transaction.get()
+    if transaction is None:
+        return None
+    url, conn = transaction
+    if database_url != url:
+        raise ValueError("control write participants must use the same database")
+    return conn
+
+
+def _scene_release(row: DictRow) -> SceneReleaseRecord:
+    return SceneReleaseRecord(
+        tenant_id=row["tenant_id"],
+        scene_id=row["scene_id"],
+        scene_version=row["scene_version"],
+        manifest=jsonb_canonical(dict(row["manifest_jsonb"] or {})),
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _kb(row: DictRow) -> KBRecord:
+    return KBRecord(
+        tenant_id=row["tenant_id"],
+        kb_id=row["kb_id"],
+        name=row["name"],
+        active_index_version=row["active_index_version"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _kb_index(row: DictRow) -> KBIndexVersionRecord:
+    return KBIndexVersionRecord(
+        tenant_id=row["tenant_id"],
+        kb_id=row["kb_id"],
+        index_version=row["index_version"],
+        embedding_model=row["embedding_model"],
+        dim=row["dim"],
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _principal(row: DictRow) -> PrincipalRecord:
@@ -53,10 +109,17 @@ class PostgresControlRepository:
             "control_transaction", default=None
         )
 
+    def _shared_connection(self) -> psycopg.AsyncConnection[DictRow] | None:
+        return (
+            self._transaction.get()
+            or control_write_connection(self._database_url)
+            or transition_connection(self._database_url)
+        )
+
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
         try:
-            transaction = self._transaction.get() or transition_connection(self._database_url)
+            transaction = self._shared_connection()
             if transaction is not None:
                 yield transaction
             else:
@@ -76,6 +139,55 @@ class PostgresControlRepository:
     async def _write(self, statement: str, params: tuple) -> None:
         async with self._connection() as conn:
             await conn.execute(statement, params)
+
+    def _in_write_transaction(self) -> bool:
+        return self._shared_connection() is not None
+
+    def _lock_share(self) -> str:
+        return " FOR SHARE" if self._in_write_transaction() else ""
+
+    def _lock_update(self) -> str:
+        return " FOR UPDATE" if self._in_write_transaction() else ""
+
+    def _lock_share_row(self) -> str:
+        return " FOR SHARE" if self._in_write_transaction() else ""
+
+    async def _advisory_xact_lock(self, key: str) -> None:
+        if not self._in_write_transaction():
+            return
+        async with self._connection() as conn:
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (key,),
+            )
+
+    async def _lock_release_key(self, tenant_id: str, scene_id: str, scene_version: str) -> None:
+        await self._advisory_xact_lock(f"nexa:release:{tenant_id}:{scene_id}:{scene_version}")
+
+    async def _lock_kb_key(self, tenant_id: str, kb_id: str) -> None:
+        if not self._in_write_transaction():
+            return
+        await self._advisory_xact_lock(f"nexa:kb:{tenant_id}:{kb_id}")
+        async with self._connection() as conn:
+            await conn.execute(
+                """
+                SELECT kb_id FROM control.kbs
+                WHERE tenant_id = %s AND kb_id = %s
+                FOR UPDATE
+                """,
+                (tenant_id, kb_id),
+            )
+
+    async def _with_kb_write_boundary[T](
+        self, tenant_id: str, kb_id: str, fn: Callable[[], Awaitable[T]]
+    ) -> T:
+        async def body() -> T:
+            await self._lock_kb_key(tenant_id, kb_id)
+            return await fn()
+
+        if self._in_write_transaction():
+            return await body()
+        return await self.run_in_control_write(tenant_id, lambda _store: body())
 
     async def get_tenant(self, tenant_id: str) -> Mapping[str, Any] | None:
         return await self._one("SELECT * FROM control.tenants WHERE tenant_id = %s", (tenant_id,))
@@ -101,9 +213,10 @@ class PostgresControlRepository:
         return tuple(_principal(row) for row in rows)
 
     async def get_principal(self, tenant_id: str, principal_id: str) -> PrincipalRecord | None:
-        statement = "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
-        if transition_connection(self._database_url) is not None:
-            statement += " FOR SHARE"
+        statement = (
+            "SELECT * FROM control.principals WHERE tenant_id = %s AND principal_id = %s"
+            + self._lock_share()
+        )
         row = await self._one(statement, (tenant_id, principal_id))
         return _principal(row) if row is not None else None
 
@@ -397,15 +510,403 @@ class PostgresControlRepository:
             (revoked_at, tenant_id, principal_id),
         )
 
+    async def get_scene_release(
+        self, tenant_id: str, scene_id: str, scene_version: str
+    ) -> SceneReleaseRecord | None:
+        await self._lock_release_key(tenant_id, scene_id, scene_version)
+        row = await self._one(
+            """
+            SELECT * FROM control.scene_releases
+            WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+            """
+            + self._lock_update(),
+            (tenant_id, scene_id, scene_version),
+        )
+        return _scene_release(row) if row is not None else None
+
+    async def list_scene_releases(
+        self,
+        tenant_id: str,
+        scene_id: str | None = None,
+        *,
+        status: str | None = None,
+    ) -> tuple[SceneReleaseRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.scene_releases
+                    WHERE tenant_id = %s
+                      AND (%s::text IS NULL OR scene_id = %s)
+                      AND (%s::text IS NULL OR status = %s)
+                    ORDER BY updated_at DESC, created_at DESC, scene_version DESC
+                    """,
+                    (tenant_id, scene_id, scene_id, status, status),
+                )
+            ).fetchall()
+        return tuple(_scene_release(row) for row in rows)
+
+    async def upsert_scene_release(self, record: SceneReleaseRecord) -> SceneReleaseRecord:
+        await self._lock_release_key(record.tenant_id, record.scene_id, record.scene_version)
+        manifest = jsonb_canonical(dict(record.manifest))
+        created_at = record.created_at
+        updated_at = record.updated_at if record.updated_at >= created_at else created_at
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO control.scene_releases (
+                        tenant_id, scene_id, scene_version, manifest_jsonb, status,
+                        created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, scene_id, scene_version) DO UPDATE SET
+                        manifest_jsonb = excluded.manifest_jsonb,
+                        status = excluded.status,
+                        updated_at = GREATEST(
+                            excluded.updated_at,
+                            control.scene_releases.created_at,
+                            control.scene_releases.updated_at
+                        )
+                    WHERE control.scene_releases.status = 'draft'
+                       OR (
+                            control.scene_releases.status IN ('active', 'retiring')
+                            AND control.scene_releases.manifest_jsonb = excluded.manifest_jsonb
+                            AND excluded.status <> 'draft'
+                            AND NOT (
+                                control.scene_releases.status = 'retiring'
+                                AND excluded.status = 'draft'
+                            )
+                       )
+                    RETURNING *
+                    """,
+                    (
+                        record.tenant_id,
+                        record.scene_id,
+                        record.scene_version,
+                        Jsonb(manifest),
+                        record.status,
+                        created_at,
+                        updated_at,
+                    ),
+                )
+            ).fetchone()
+        if row is None:
+            raise VersionConflict("scene release write rejected by current status or manifest")
+        return _scene_release(row)
+
+    async def update_scene_release_status(
+        self,
+        tenant_id: str,
+        scene_id: str,
+        scene_version: str,
+        status: str,
+        *,
+        updated_at: datetime,
+    ) -> SceneReleaseRecord | None:
+        await self._lock_release_key(tenant_id, scene_id, scene_version)
+        async with self._connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    UPDATE control.scene_releases
+                    SET status = %s, updated_at = GREATEST(%s, created_at, updated_at)
+                    WHERE tenant_id = %s AND scene_id = %s AND scene_version = %s
+                      AND (
+                        (%s = 'active' AND status IN ('draft', 'active', 'retiring'))
+                        OR (%s = 'retiring' AND status IN ('draft', 'active', 'retiring'))
+                        OR (%s = 'retired' AND status IN ('draft', 'active', 'retiring', 'retired'))
+                        OR (%s = 'draft' AND status = 'draft')
+                      )
+                    RETURNING *
+                    """,
+                    (
+                        status,
+                        updated_at,
+                        tenant_id,
+                        scene_id,
+                        scene_version,
+                        status,
+                        status,
+                        status,
+                        status,
+                    ),
+                )
+            ).fetchone()
+        return _scene_release(row) if row is not None else None
+
+    async def get_kb(self, tenant_id: str, kb_id: str) -> KBRecord | None:
+        await self._lock_kb_key(tenant_id, kb_id)
+        row = await self._one(
+            "SELECT * FROM control.kbs WHERE tenant_id = %s AND kb_id = %s" + self._lock_update(),
+            (tenant_id, kb_id),
+        )
+        return _kb(row) if row is not None else None
+
+    async def upsert_kb(self, record: KBRecord) -> KBRecord:
+        async def write() -> KBRecord:
+            created_at = record.created_at
+            updated_at = record.updated_at if record.updated_at >= created_at else created_at
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO control.kbs (
+                            tenant_id, kb_id, name, active_index_version, created_at, updated_at
+                        )
+                        SELECT %s, %s, %s, %s, %s, %s
+                        WHERE %s::text IS NULL
+                           OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = %s
+                                  AND version.kb_id = %s
+                                  AND version.index_version = %s
+                                  AND version.status = 'active'
+                           )
+                        ON CONFLICT (tenant_id, kb_id) DO UPDATE SET
+                            name = excluded.name,
+                            active_index_version = CASE
+                                WHEN excluded.active_index_version IS NULL
+                                THEN control.kbs.active_index_version
+                                ELSE excluded.active_index_version
+                            END,
+                            updated_at = GREATEST(
+                                excluded.updated_at,
+                                control.kbs.created_at,
+                                control.kbs.updated_at
+                            )
+                        WHERE excluded.active_index_version IS NULL
+                           OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = excluded.tenant_id
+                                  AND version.kb_id = excluded.kb_id
+                                  AND version.index_version = excluded.active_index_version
+                                  AND version.status = 'active'
+                           )
+                        RETURNING *
+                        """,
+                        (
+                            record.tenant_id,
+                            record.kb_id,
+                            record.name,
+                            record.active_index_version,
+                            created_at,
+                            updated_at,
+                            record.active_index_version,
+                            record.tenant_id,
+                            record.kb_id,
+                            record.active_index_version,
+                        ),
+                    )
+                ).fetchone()
+            if row is None:
+                raise VersionConflict("kb pointer write rejected by current index status")
+            return _kb(row)
+
+        return await self._with_kb_write_boundary(record.tenant_id, record.kb_id, write)
+
+    async def set_kb_active_index_version(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        active_index_version: str | None,
+        *,
+        updated_at: datetime,
+    ) -> KBRecord | None:
+        async def write() -> KBRecord | None:
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        UPDATE control.kbs
+                        SET active_index_version = %s,
+                            updated_at = GREATEST(%s, created_at, updated_at)
+                        WHERE tenant_id = %s AND kb_id = %s
+                          AND (
+                            %s::text IS NULL
+                            OR EXISTS (
+                                SELECT 1 FROM control.kb_index_versions AS version
+                                WHERE version.tenant_id = control.kbs.tenant_id
+                                  AND version.kb_id = control.kbs.kb_id
+                                  AND version.index_version = %s
+                                  AND version.status = 'active'
+                            )
+                          )
+                        RETURNING *
+                        """,
+                        (
+                            active_index_version,
+                            updated_at,
+                            tenant_id,
+                            kb_id,
+                            active_index_version,
+                            active_index_version,
+                        ),
+                    )
+                ).fetchone()
+            return _kb(row) if row is not None else None
+
+        return await self._with_kb_write_boundary(tenant_id, kb_id, write)
+
+    async def get_kb_index_version(
+        self, tenant_id: str, kb_id: str, index_version: str
+    ) -> KBIndexVersionRecord | None:
+        await self._lock_kb_key(tenant_id, kb_id)
+        row = await self._one(
+            """
+            SELECT * FROM control.kb_index_versions
+            WHERE tenant_id = %s AND kb_id = %s AND index_version = %s
+            """
+            + self._lock_update(),
+            (tenant_id, kb_id, index_version),
+        )
+        return _kb_index(row) if row is not None else None
+
+    async def list_kb_index_versions(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        *,
+        status: str | None = None,
+    ) -> tuple[KBIndexVersionRecord, ...]:
+        async with self._connection() as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM control.kb_index_versions
+                    WHERE tenant_id = %s AND kb_id = %s
+                      AND (%s::text IS NULL OR status = %s)
+                    ORDER BY created_at DESC, index_version DESC
+                    """,
+                    (tenant_id, kb_id, status, status),
+                )
+            ).fetchall()
+        return tuple(_kb_index(row) for row in rows)
+
+    async def upsert_kb_index_version(self, record: KBIndexVersionRecord) -> KBIndexVersionRecord:
+        async def write() -> KBIndexVersionRecord:
+            created_at = record.created_at
+            updated_at = record.updated_at if record.updated_at >= created_at else created_at
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO control.kb_index_versions (
+                            tenant_id, kb_id, index_version, embedding_model, dim, status,
+                            created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (tenant_id, kb_id, index_version) DO UPDATE SET
+                            embedding_model = excluded.embedding_model,
+                            dim = excluded.dim,
+                            status = excluded.status,
+                            updated_at = GREATEST(
+                                excluded.updated_at,
+                                control.kb_index_versions.created_at,
+                                control.kb_index_versions.updated_at
+                            )
+                        WHERE control.kb_index_versions.status = 'building'
+                           OR (
+                                control.kb_index_versions.status = 'active'
+                                AND excluded.status = 'active'
+                                AND control.kb_index_versions.embedding_model
+                                    = excluded.embedding_model
+                                AND control.kb_index_versions.dim = excluded.dim
+                           )
+                        RETURNING *
+                        """,
+                        (
+                            record.tenant_id,
+                            record.kb_id,
+                            record.index_version,
+                            record.embedding_model,
+                            record.dim,
+                            record.status,
+                            created_at,
+                            updated_at,
+                        ),
+                    )
+                ).fetchone()
+            if row is None:
+                raise VersionConflict("kb index version write rejected by current status")
+            return _kb_index(row)
+
+        return await self._with_kb_write_boundary(record.tenant_id, record.kb_id, write)
+
+    async def update_kb_index_version_status(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        index_version: str,
+        status: str,
+        *,
+        updated_at: datetime,
+    ) -> KBIndexVersionRecord | None:
+        async def write() -> KBIndexVersionRecord | None:
+            async with self._connection() as conn:
+                row = await (
+                    await conn.execute(
+                        """
+                        UPDATE control.kb_index_versions AS version
+                        SET status = %s,
+                            updated_at = GREATEST(%s, version.created_at, version.updated_at)
+                        WHERE version.tenant_id = %s
+                          AND version.kb_id = %s
+                          AND version.index_version = %s
+                          AND (
+                            (%s = 'active' AND version.status IN ('building', 'active'))
+                            OR (
+                                %s IN ('retiring', 'retired')
+                                AND version.status IN ('building', 'active', 'retiring', 'retired')
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM control.kbs AS kb
+                                    WHERE kb.tenant_id = version.tenant_id
+                                      AND kb.kb_id = version.kb_id
+                                      AND kb.active_index_version = version.index_version
+                                )
+                            )
+                            OR (%s = 'building' AND version.status = 'building')
+                          )
+                        RETURNING *
+                        """,
+                        (
+                            status,
+                            updated_at,
+                            tenant_id,
+                            kb_id,
+                            index_version,
+                            status,
+                            status,
+                            status,
+                        ),
+                    )
+                ).fetchone()
+            return _kb_index(row) if row is not None else None
+
+        return await self._with_kb_write_boundary(tenant_id, kb_id, write)
+
     async def get_active_policy(self, tenant_id: str) -> PolicyRecord | None:
         row = await self._one(
             """
             SELECT tenant_id, policy_version, rules_jsonb AS rules, active, created_at, updated_at
             FROM control.policies WHERE tenant_id = %s AND active
-            """,
+            """
+            + self._lock_share_row(),
             (tenant_id,),
         )
         return PolicyRecord(**row) if row is not None else None
+
+    def _publish_write_connection(
+        self, conn: psycopg.AsyncConnection[DictRow]
+    ) -> tuple[object, object | None]:
+        own = self._transaction.set(conn)
+        published = None
+        if control_write_transaction.get() is None:
+            published = control_write_transaction.set((self._database_url, conn))
+        return own, published
+
+    def _reset_write_connection(self, own: object, published: object | None) -> None:
+        if published is not None:
+            control_write_transaction.reset(published)
+        self._transaction.reset(own)
 
     async def run_in_account_lock[T](
         self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
@@ -415,14 +916,42 @@ class PostgresControlRepository:
                 "SELECT pg_advisory_xact_lock(hashtextextended('nexa:accounts:' || %s, 0))",
                 (tenant_id,),
             )
-            transaction = self._transaction.set(conn)
+            own, published = self._publish_write_connection(conn)
             try:
                 return await fn(self)
             finally:
-                self._transaction.reset(transaction)
+                self._reset_write_connection(own, published)
+
+    async def run_in_control_write[T](
+        self, tenant_id: str, fn: Callable[[ControlStorePort], Awaitable[T]]
+    ) -> T:
+        del tenant_id
+        if self._shared_connection() is not None:
+            return await fn(self)
+        async with self._connection() as conn:
+            own, published = self._publish_write_connection(conn)
+            try:
+                return await fn(self)
+            finally:
+                self._reset_write_connection(own, published)
+
+    def _audit_params(
+        self, ctx: SecurityContext | None, event: Mapping[str, Any]
+    ) -> tuple[Any, ...]:
+        tenant_id = ctx.tenant_id if ctx is not None else event["tenant_id"]
+        return (
+            tenant_id,
+            event["audit_id"],
+            event.get("principal_id"),
+            event.get("actor_id"),
+            event["action"],
+            event["target"],
+            event["result"],
+            event.get("request_id"),
+            Jsonb(event.get("payload_jsonb", {})),
+        )
 
     async def append(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
-        tenant_id = ctx.tenant_id if ctx is not None else event["tenant_id"]
         await self._write(
             """
             INSERT INTO control.audit_logs (
@@ -430,15 +959,28 @@ class PostgresControlRepository:
                 result, request_id, payload_jsonb
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (
-                tenant_id,
-                event["audit_id"],
-                event.get("principal_id"),
-                event.get("actor_id"),
-                event["action"],
-                event["target"],
-                event["result"],
-                event.get("request_id"),
-                Jsonb(event.get("payload_jsonb", {})),
-            ),
+            self._audit_params(ctx, event),
         )
+
+    async def persist(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        await self.persist_audit(ctx, event)
+
+    async def append_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        await self.append(ctx, event)
+
+    async def persist_audit(self, ctx: SecurityContext | None, event: Mapping[str, Any]) -> None:
+        try:
+            async with await psycopg.AsyncConnection.connect(
+                self._database_url, row_factory=dict_row
+            ) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO control.audit_logs (
+                        tenant_id, audit_id, principal_id, actor_id, action, target,
+                        result, request_id, payload_jsonb
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    self._audit_params(ctx, event),
+                )
+        except psycopg.Error as exc:
+            raise ControlStoreUnavailableError("认证存储不可用。") from exc
