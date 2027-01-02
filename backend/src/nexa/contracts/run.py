@@ -325,6 +325,7 @@ class ApprovalDecisionCommand:
     interrupt_id: str
     payload: Mapping[str, Any] = field(default_factory=dict)
     next_job: EnqueueSpec | None = None
+    ok_audit: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

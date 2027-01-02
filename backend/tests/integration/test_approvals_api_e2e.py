@@ -267,6 +267,45 @@ def test_approvals_http_e2e_covers_authz_and_business_ops(kb_settings: Settings)
             )
         admin_two = _login(inner, "admin-two", EMPLOYEE_PASSWORD)
         assert admin_two.get("/approvals/approval-other").status_code == 404
+        missing_decision = {
+            "decision": "approved",
+            "expected_state_version": version,
+            "interrupt_id": item["interrupt_id"],
+        }
+        other_decision = admin_two.post("/approvals/approval-other/decision", json=missing_decision)
+        assert other_decision.status_code == 404
+        missing_post = admin_two.post(
+            "/approvals/approval-does-not-exist/decision", json=missing_decision
+        )
+        assert missing_post.status_code == 404
+
+        bad_version = admin_two.post(
+            f"/approvals/{approval_id}/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": version + 9,
+                "interrupt_id": item["interrupt_id"],
+            },
+        )
+        assert bad_version.status_code == 409
+        assert "state version mismatch" in bad_version.text
+        bad_interrupt = admin_two.post(
+            f"/approvals/{approval_id}/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": version,
+                "interrupt_id": "wrong-interrupt",
+            },
+        )
+        assert bad_interrupt.status_code == 409
+        assert "interrupt mismatch" in bad_interrupt.text
+        with psycopg.connect(url) as conn:
+            pending = conn.execute(
+                "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+                (TENANT, approval_id),
+            ).fetchone()
+        assert pending == ("pending",)
+        assert _run_status(url, run_id) == (RunStatus.WAITING_APPROVAL.value, version)
 
         decided = admin_two.post(
             f"/api/approvals/{approval_id}/decision",
@@ -295,24 +334,6 @@ def test_approvals_http_e2e_covers_authz_and_business_ops(kb_settings: Settings)
             },
         )
         assert replay.status_code == 409
-        bad_version = admin_two.post(
-            f"/approvals/{approval_id}/decision",
-            json={
-                "decision": "approved",
-                "expected_state_version": version + 9,
-                "interrupt_id": item["interrupt_id"],
-            },
-        )
-        assert bad_version.status_code == 409
-        bad_interrupt = admin_two.post(
-            f"/approvals/{approval_id}/decision",
-            json={
-                "decision": "approved",
-                "expected_state_version": version + 1,
-                "interrupt_id": "wrong-interrupt",
-            },
-        )
-        assert bad_interrupt.status_code == 409
 
         asyncio.run(_drain(url))
         final_status, _ = _run_status(url, run_id)
@@ -366,3 +387,241 @@ def test_approvals_http_e2e_covers_authz_and_business_ops(kb_settings: Settings)
             assert employee.get("/approvals").status_code == 503
         finally:
             app.state.run_service = saved
+
+
+def _update_policy(url: str, mutator) -> None:
+    with psycopg.connect(url) as conn:
+        rules = conn.execute(
+            "SELECT rules_jsonb FROM control.policies WHERE tenant_id=%s AND active",
+            (TENANT,),
+        ).fetchone()[0]
+        mutator(rules)
+        conn.execute(
+            "UPDATE control.policies SET rules_jsonb=%s WHERE tenant_id=%s AND active",
+            (Jsonb(rules), TENANT),
+        )
+
+
+def _pending_business_ops(kb_settings: Settings):
+    url = kb_settings.database_url
+    bootstrap_admin(url, kb_settings.schema, username=ADMIN_USER, password=ADMIN_PASSWORD)
+    app = create_app(kb_settings, embedder_factory=lambda _s: FakeEmbedder())
+    inner_cm = TestClient(app)
+    inner = inner_cm.__enter__()
+    admin = _login(inner, ADMIN_USER, ADMIN_PASSWORD)
+    for username, role in (
+        ("staff-one", "employee"),
+        ("staff-two", "employee"),
+        ("admin-two", "admin"),
+    ):
+        created = admin.post(
+            "/users",
+            json={"username": username, "role": role, "password": EMPLOYEE_PASSWORD},
+        )
+        assert created.status_code == 201, created.text
+    admin.post("/auth/logout")
+    inner.cookies.clear()
+    owner_id = _principal_id(url, "staff-one")
+    admin_id = _principal_id(url, ADMIN_USER)
+    admin_two_id = _principal_id(url, "admin-two")
+    _grant_write_tool(url, owner_id, admin_id, admin_two_id)
+    employee = _login(inner, "staff-one", EMPLOYEE_PASSWORD)
+    created = employee.post("/runs", json={"scene_id": "business_ops", "input": RUN_INPUT})
+    assert created.status_code == 202, created.text
+    run_id = created.json()["run_id"]
+    asyncio.run(_drain(url))
+    status, version = _run_status(url, run_id)
+    assert status == RunStatus.WAITING_APPROVAL.value
+    employee = _login(inner, "staff-one", EMPLOYEE_PASSWORD)
+    listed = employee.get("/approvals", params={"run_id": run_id})
+    assert listed.status_code == 200, listed.text
+    item = listed.json()["items"][0]
+    return {
+        "url": url,
+        "app": app,
+        "inner": inner,
+        "inner_cm": inner_cm,
+        "run_id": run_id,
+        "version": version,
+        "item": item,
+        "owner_id": owner_id,
+    }
+
+
+def test_approvals_list_enforces_item_deny_and_non_admin_scope(kb_settings: Settings) -> None:
+    ctx = _pending_business_ops(kb_settings)
+    try:
+        url = ctx["url"]
+        inner = ctx["inner"]
+        approval_id = ctx["item"]["approval_id"]
+        run_id = ctx["run_id"]
+
+        def deny_one(rules: dict) -> None:
+            rules["rules"].insert(
+                0,
+                {
+                    "effect": "deny",
+                    "roles": ["*"],
+                    "actions": ["approvals:read"],
+                    "resources": [f"approval:{approval_id}"],
+                },
+            )
+
+        _update_policy(url, deny_one)
+        admin = _login(inner, ADMIN_USER, ADMIN_PASSWORD)
+        assert admin.get(f"/approvals/{approval_id}").status_code == 403
+        listed = admin.get("/approvals")
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["total"] == 0
+        assert listed.json()["items"] == []
+        filtered = admin.get("/approvals", params={"run_id": run_id})
+        assert filtered.status_code == 200, filtered.text
+        assert filtered.json()["total"] == 0
+        assert all(entry["approval_id"] != approval_id for entry in filtered.json()["items"])
+
+        def widen_employee(rules: dict) -> None:
+            rules["rules"] = [
+                rule
+                for rule in rules["rules"]
+                if rule.get("resources") != [f"approval:{approval_id}"]
+            ]
+            rules["rules"].append(
+                {
+                    "effect": "allow",
+                    "roles": ["employee"],
+                    "scopes": ["approvals:read"],
+                    "actions": ["approvals:read"],
+                    "resources": ["*"],
+                }
+            )
+
+        _update_policy(url, widen_employee)
+        other = _login(inner, "staff-two", EMPLOYEE_PASSWORD)
+        assert other.get(f"/approvals/{approval_id}").status_code == 403
+        other_list = other.get("/approvals")
+        assert other_list.status_code == 200, other_list.text
+        assert other_list.json()["items"] == []
+        assert other_list.json()["total"] == 0
+        other_run = other.get("/approvals", params={"run_id": run_id})
+        assert other_run.status_code == 403
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)
+
+
+def test_approvals_http_auth_precedes_validation_and_strict_types(kb_settings: Settings) -> None:
+    ctx = _pending_business_ops(kb_settings)
+    try:
+        inner = ctx["inner"]
+        approval_id = ctx["item"]["approval_id"]
+        version = ctx["version"]
+        interrupt_id = ctx["item"]["interrupt_id"]
+        inner.cookies.clear()
+        assert inner.get("/approvals", params={"limit": 0}).status_code == 401
+        assert inner.get("/approvals", params={"unknown": "1"}).status_code == 401
+        unauth_decision = inner.post(
+            f"/approvals/{approval_id}/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": True,
+                "interrupt_id": interrupt_id,
+            },
+        )
+        assert unauth_decision.status_code == 401
+
+        admin = _login(inner, "admin-two", EMPLOYEE_PASSWORD)
+        unknown = admin.get("/approvals", params={"foo": "bar"})
+        assert unknown.status_code == 422
+        huge = admin.get("/approvals", params={"offset": str(2**63)})
+        assert huge.status_code == 422
+        overflow_ok = admin.get("/approvals", params={"offset": str(2**63 - 1)})
+        assert overflow_ok.status_code == 200, overflow_ok.text
+        assert overflow_ok.json()["items"] == []
+        assert overflow_ok.json()["total"] >= 1
+        for bad_version in (True, False, "1"):
+            response = admin.post(
+                f"/approvals/{approval_id}/decision",
+                json={
+                    "decision": "approved",
+                    "expected_state_version": bad_version,
+                    "interrupt_id": interrupt_id,
+                },
+            )
+            assert response.status_code == 422, response.text
+        still = admin.get(f"/approvals/{approval_id}")
+        assert still.status_code == 200
+        assert still.json()["status"] == "pending"
+        assert still.json()["run_state_version"] == version
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)
+
+
+def test_approval_decision_rolls_back_when_ok_audit_fails(kb_settings: Settings) -> None:
+    from nexa.contracts.errors import ControlStoreUnavailableError
+
+    ctx = _pending_business_ops(kb_settings)
+    try:
+        url = ctx["url"]
+        inner = ctx["inner"]
+        app = ctx["app"]
+        approval_id = ctx["item"]["approval_id"]
+        run_id = ctx["run_id"]
+        version = ctx["version"]
+        interrupt_id = ctx["item"]["interrupt_id"]
+        repo = app.state.run_service.run_store
+        original = repo._insert_ok_audit
+
+        async def boom(*_args, **_kwargs):
+            raise ControlStoreUnavailableError("audit store unavailable")
+
+        repo._insert_ok_audit = boom
+        admin = _login(inner, "admin-two", EMPLOYEE_PASSWORD)
+        failed = admin.post(
+            f"/approvals/{approval_id}/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": version,
+                "interrupt_id": interrupt_id,
+            },
+        )
+        assert failed.status_code == 503, failed.text
+        assert _run_status(url, run_id)[0] == RunStatus.WAITING_APPROVAL.value
+        with psycopg.connect(url) as conn:
+            approval = conn.execute(
+                "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+                (TENANT, approval_id),
+            ).fetchone()
+            ok_count = conn.execute(
+                """SELECT count(*) FROM control.audit_logs
+                    WHERE action='approvals:decide' AND target=%s AND result='ok'""",
+                (f"approval:{approval_id}",),
+            ).fetchone()[0]
+        assert approval == ("pending",)
+        assert ok_count == 0
+
+        repo._insert_ok_audit = original
+        admin = _login(inner, "admin-two", EMPLOYEE_PASSWORD)
+        retried = admin.post(
+            f"/approvals/{approval_id}/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": version,
+                "interrupt_id": interrupt_id,
+            },
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["run_status"] == "queued"
+        with psycopg.connect(url) as conn:
+            ok_count = conn.execute(
+                """SELECT count(*) FROM control.audit_logs
+                    WHERE action='approvals:decide' AND target=%s AND result='ok'""",
+                (f"approval:{approval_id}",),
+            ).fetchone()[0]
+            approval = conn.execute(
+                "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+                (TENANT, approval_id),
+            ).fetchone()
+        assert ok_count == 1
+        assert approval == ("approved",)
+        assert _run_status(url, run_id)[0] == RunStatus.QUEUED.value
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)

@@ -379,12 +379,7 @@ class PostgresRunRepository:
             updated_at=row["updated_at"],
         )
 
-    _APPROVAL_SELECT = """
-        SELECT a.*, r.status AS run_status, r.state_version AS run_state_version,
-               ev.interrupt_id, ev.reason
-          FROM runtime.approvals a
-          JOIN runtime.runs r
-            ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+    _APPROVAL_EVENT_LATERAL = """
           LEFT JOIN LATERAL (
             SELECT payload_jsonb->>'interrupt_id' AS interrupt_id,
                    payload_jsonb->>'reason' AS reason
@@ -396,6 +391,15 @@ class PostgresRunRepository:
              ORDER BY e.seq DESC
              LIMIT 1
           ) ev ON TRUE
+    """
+
+    _APPROVAL_SELECT = f"""
+        SELECT a.*, r.status AS run_status, r.state_version AS run_state_version,
+               ev.interrupt_id, ev.reason
+          FROM runtime.approvals a
+          JOIN runtime.runs r
+            ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+        {_APPROVAL_EVENT_LATERAL}
     """
 
     @staticmethod
@@ -423,6 +427,27 @@ class PostgresRunRepository:
             params.append(status)
         return " AND ".join(clauses), params
 
+    @classmethod
+    def _approval_page_sql(cls, where: str) -> str:
+        return f"""
+        WITH page AS (
+          SELECT a.tenant_id, a.approval_id
+            FROM runtime.approvals a
+           WHERE {where}
+           ORDER BY a.created_at DESC, a.approval_id DESC
+           LIMIT %s OFFSET %s
+        )
+        SELECT a.*, r.status AS run_status, r.state_version AS run_state_version,
+               ev.interrupt_id, ev.reason
+          FROM page
+          JOIN runtime.approvals a
+            ON a.tenant_id = page.tenant_id AND a.approval_id = page.approval_id
+          JOIN runtime.runs r
+            ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+        {cls._APPROVAL_EVENT_LATERAL}
+         ORDER BY a.created_at DESC, a.approval_id DESC
+        """
+
     async def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalView | None:
         where, params = self._approval_filters(
             tenant_id, run_id=None, principal_id=None, status=None, approval_id=approval_id
@@ -447,25 +472,24 @@ class PostgresRunRepository:
             tenant_id, run_id=run_id, principal_id=principal_id, status=status
         )
         async with self._conn() as conn:
-            total_row = await (
-                await conn.execute(
-                    f"SELECT count(*) AS total FROM runtime.approvals a WHERE {where}",
-                    params,
+            async with conn.transaction():
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                total_row = await (
+                    await conn.execute(
+                        f"SELECT count(*) AS total FROM runtime.approvals a WHERE {where}",
+                        params,
+                    )
+                ).fetchone()
+                rows = await (
+                    await conn.execute(
+                        self._approval_page_sql(where),
+                        [*params, limit, offset],
+                    )
+                ).fetchall()
+                return (
+                    tuple(self._approval_view_from_row(row) for row in rows),
+                    int(total_row["total"] if total_row is not None else 0),
                 )
-            ).fetchone()
-            rows = await (
-                await conn.execute(
-                    f"""{self._APPROVAL_SELECT}
-                      WHERE {where}
-                      ORDER BY a.created_at DESC, a.approval_id DESC
-                      LIMIT %s OFFSET %s""",
-                    [*params, limit, offset],
-                )
-            ).fetchall()
-            return (
-                tuple(self._approval_view_from_row(row) for row in rows),
-                int(total_row["total"] if total_row is not None else 0),
-            )
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self._conn() as conn:
@@ -936,6 +960,7 @@ class PostgresRunRepository:
                 if cmd.next_job is None:
                     raise ControlStoreUnavailableError("approval resume job missing")
                 job = await self._defer(conn, cmd.next_job)
+                await self._insert_ok_audit(conn, cmd)
                 return TransitionResult(
                     next_version,
                     RunStatus.QUEUED,
@@ -944,6 +969,32 @@ class PostgresRunRepository:
                     events=events,
                     enqueued_job_id=job.job_id,
                 )
+
+    async def _insert_ok_audit(
+        self, conn: AsyncConnection[DictRow], cmd: ApprovalDecisionCommand
+    ) -> None:
+        event = cmd.ok_audit
+        if event is None:
+            return
+        await conn.execute(
+            """
+            INSERT INTO control.audit_logs (
+                tenant_id, audit_id, principal_id, actor_id, action, target,
+                result, request_id, payload_jsonb
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                event.get("tenant_id", cmd.tenant_id),
+                event["audit_id"],
+                event.get("principal_id"),
+                event.get("actor_id", cmd.actor_id),
+                event.get("action", "approvals:decide"),
+                event.get("target", f"approval:{cmd.approval_id}"),
+                event.get("result", "ok"),
+                event.get("request_id"),
+                Jsonb(dict(event.get("payload_jsonb") or {})),
+            ),
+        )
 
     async def list_unconsumed_signals(
         self,

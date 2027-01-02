@@ -666,6 +666,9 @@ async def test_submit_approval_decision_writes_ok_audit():
         interrupt_id="interrupt-1",
     )
     assert result.status is RunStatus.QUEUED
-    event = audit.append.await_args.args[1]
-    assert event["result"] == "ok"
+    command = store.record_approval_decision.await_args.args[0]
+    assert command.ok_audit is not None
+    assert command.ok_audit["result"] == "ok"
+    assert command.ok_audit["action"] == "approvals:decide"
+    audit.append.assert_not_awaited()
     relay.notify_committed.assert_awaited_once()

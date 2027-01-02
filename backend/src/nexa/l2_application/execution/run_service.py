@@ -784,6 +784,19 @@ class RunService:
                 {"reason": "self_approval", "run_id": run_id},
             )
             raise AuthorizationError("approver cannot decide own run")
+        ok_audit = None
+        if self.audit_log is not None:
+            ok_audit = {
+                "audit_id": uuid4().hex,
+                "tenant_id": ctx.tenant_id,
+                "principal_id": ctx.principal_id,
+                "actor_id": ctx.actor_id,
+                "action": "approvals:decide",
+                "target": f"approval:{approval_id}",
+                "result": "ok",
+                "request_id": ctx.request_id,
+                "payload_jsonb": {"run_id": run_id, "decision": decision},
+            }
         result = await self.run_store.record_approval_decision(
             ApprovalDecisionCommand(
                 tenant_id=ctx.tenant_id,
@@ -795,13 +808,8 @@ class RunService:
                 interrupt_id=interrupt_id,
                 payload=payload or {},
                 next_job=_advance_job(ctx.tenant_id, run_id, expected_state_version + 1),
+                ok_audit=ok_audit,
             )
         )
         await self.event_relay.notify_committed(result.events)
-        await self._audit_approval(
-            ctx,
-            approval_id,
-            "ok",
-            {"run_id": run_id, "decision": decision},
-        )
         return result
