@@ -816,6 +816,16 @@ def test_configure_operation_requires_tenant_id():
         connector.configure_operation("op-1", "failed")  # type: ignore[call-arg]
 
 
+async def test_non_authoritative_connector_missing_record_is_indeterminate():
+    connector = FaultInjectableTicketConnector(missing_as_not_accepted=False)
+    lookup = await connector.lookup(_security(), "op-missing")
+    assert lookup.status is WriteLookupStatus.INDETERMINATE
+    accepted = await connector.send(_security(), "op-missing", TARGET, ARGS)
+    assert accepted["operation_id"] == "op-missing"
+    found = await connector.lookup(_security(), "op-missing")
+    assert found.status is WriteLookupStatus.SUCCEEDED
+
+
 async def test_configure_operation_does_not_cross_tenants():
     connector = FaultInjectableTicketConnector()
     tenant_a = _security(tenant_id="tenant-a")

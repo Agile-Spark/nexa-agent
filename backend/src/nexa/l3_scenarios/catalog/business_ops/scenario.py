@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
-from nexa.contracts.errors import ApprovalMismatch, DomainError
+from nexa.contracts.errors import ApprovalMismatch, DomainError, ReplayBlocked
 from nexa.contracts.run import (
     CandidateEvent,
     CheckpointBatchPort,
@@ -31,7 +31,6 @@ _PROJECT_KEY = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _PRIORITIES = frozenset({"low", "medium", "high", "urgent"})
 _TOOL_NAME = "biz_create_ticket"
 _TOOL_VERSION = "1"
-_MAX_EXPIRES_IN_SECONDS = 30 * 24 * 60 * 60
 _TERMINAL_OUTCOMES = frozenset({"succeeded", "failed", "manual_review"})
 
 
@@ -80,11 +79,14 @@ def _valid_priority(value: Any) -> bool:
 
 
 def _valid_expires_in_seconds(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 1 <= value <= _MAX_EXPIRES_IN_SECONDS
-    )
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _approval_expires_at(seconds: int) -> datetime:
+    try:
+        return datetime.now(UTC) + timedelta(seconds=seconds)
+    except OverflowError as exc:
+        raise DomainError("invalid business ops input", code="invalid_scenario_input") from exc
 
 
 def _plan_from_state(state: BusinessOpsState, run_id: str) -> WritePlan:
@@ -194,6 +196,8 @@ class BusinessOpsScenario:
             )
         ):
             raise DomainError("invalid business ops input", code="invalid_scenario_input")
+        if expires_in_seconds is not None:
+            _approval_expires_at(expires_in_seconds)
         try:
             for value in (tool_name, project_key, title, description, priority, reason):
                 if value is not None:
@@ -256,13 +260,10 @@ class BusinessOpsScenario:
             "reason": state.get("reason"),
         }
         expires_in_seconds = state.get("expires_in_seconds")
-        if _valid_expires_in_seconds(expires_in_seconds):
-            try:
-                payload["expires_at"] = datetime.now(UTC) + timedelta(seconds=expires_in_seconds)
-            except OverflowError as exc:
-                raise DomainError(
-                    "invalid business ops input", code="invalid_scenario_input"
-                ) from exc
+        if expires_in_seconds is not None:
+            if not _valid_expires_in_seconds(expires_in_seconds):
+                raise DomainError("invalid business ops input", code="invalid_scenario_input")
+            payload["expires_at"] = _approval_expires_at(expires_in_seconds)
         if state.get("needs_reapproval") and state.get("supersedes_approval_id"):
             payload["supersedes_approval_id"] = state["supersedes_approval_id"]
             payload["supersedes_status"] = state.get("supersedes_status") or "invalidated"
@@ -305,6 +306,8 @@ class BusinessOpsScenario:
             raise DomainError("write executor is not assembled", code="write_executor_missing")
         pending = state.get("pending_reconcile_operation_id")
         if pending and state.get("outcome_kind") not in _TERMINAL_OUTCOMES:
+            if run.mode == "offline_replay":
+                return await self._replay_pending(state, runtime, pending)
             result = await executor.reconcile(
                 run.security,
                 state["tool_name"],
@@ -352,6 +355,15 @@ class BusinessOpsScenario:
             )
         except ApprovalMismatch as exc:
             reason = (exc.detail or {}).get("reason")
+            if reason == "operation_id_payload_conflict":
+                # The original approval is already consumed and the ledger row
+                # exists. Never invalidate a consumed approval or send again.
+                return {
+                    "pending_reconcile_operation_id": plan.operation_id,
+                    "outcome_kind": "reconcile",
+                    "candidate_events": [{"event_type": "run.reconciling"}],
+                    "needs_reapproval": False,
+                }
             revision = int(state.get("revision") or 1) + 1
             next_plan = _revised_plan(state, run.run_id, revision)
             return {
@@ -395,6 +407,67 @@ class BusinessOpsScenario:
             "error_code": written.reason or "manual_review_required",
         }
 
+    async def _replay_pending(
+        self,
+        state: BusinessOpsState,
+        runtime: Runtime[_ExecutionContext],
+        pending: str,
+    ) -> dict[str, Any]:
+        run = runtime.context["run"]
+        executor = runtime.context["tool_executor"]
+        if executor is None:
+            raise DomainError("write executor is not assembled", code="write_executor_missing")
+        plan = _plan_from_state(state, run.run_id)
+        replay_plan = WritePlan(
+            operation_id=pending,
+            logical_step=plan.logical_step,
+            tool_name=plan.tool_name,
+            tool_version=plan.tool_version,
+            target_resource=plan.target_resource,
+            arguments=dict(plan.arguments),
+        )
+        try:
+            written = await executor.execute(
+                run.security,
+                replay_plan.tool_name,
+                replay_plan.arguments,
+                target_resource=replay_plan.target_resource,
+                mode="offline_replay",
+                write_plan=replay_plan,
+                approval_id=state.get("approval_id"),
+                lease=run.lease,
+            )
+        except ReplayBlocked:
+            # Committed terminals may still carry a reconciling checkpoint.
+            # Replay must not look up or rewrite the ledger. Do not reuse
+            # control_store_unavailable: replay_offline treats that code as a
+            # live store fault rather than a committed business terminal.
+            return {
+                "pending_reconcile_operation_id": pending,
+                "outcome_kind": "failed",
+                "error_code": "write_failed",
+            }
+        if getattr(written, "status", None) is ToolWriteStatus.REUSED:
+            payload = self._success_payload(
+                state,
+                result_payload=written.result_payload,
+                reused=True,
+                reconciled=False,
+                operation_id=pending,
+            )
+            return {
+                "pending_reconcile_operation_id": None,
+                "outcome_kind": "succeeded",
+                "result_payload": payload,
+                "reused": True,
+                "reconciled": False,
+            }
+        return {
+            "pending_reconcile_operation_id": pending,
+            "outcome_kind": "failed",
+            "error_code": "write_failed",
+        }
+
     def _success_payload(
         self,
         state: BusinessOpsState,
@@ -415,15 +488,23 @@ class BusinessOpsScenario:
             "result": dict(result_payload) if result_payload is not None else None,
         }
 
-    def _resume_input(self, values: Mapping[str, Any]) -> Mapping[str, Any] | None:
-        if values.get("outcome_kind") != "reconcile":
+    def _resume_input(
+        self, values: Mapping[str, Any], *, mode: str | None = None
+    ) -> Mapping[str, Any] | None:
+        if values.get("outcome_kind") in _TERMINAL_OUTCOMES:
             return None
         pending = values.get("pending_reconcile_operation_id")
         if not pending:
             return None
+        # A committed terminal may still have a reconciling checkpoint whose
+        # outcome_kind was cleared when the failed round restarted.
+        if values.get("outcome_kind") not in (None, "reconcile"):
+            return None
         restarted = dict(values)
         restarted["outcome_kind"] = None
         restarted["candidate_events"] = []
+        if mode == "offline_replay":
+            restarted["pending_reconcile_operation_id"] = pending
         return restarted
 
     def _result_payload(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -488,7 +569,7 @@ class BusinessOpsScenario:
             initial_input=lambda: self._initial_state(ctx.snapshot.input_payload, ctx.run_id),
             result_payload=self._result_payload,
             graph_context={"run": ctx, "tool_executor": self._tool_executor},
-            resume_input=self._resume_input,
+            resume_input=lambda values: self._resume_input(values, mode=ctx.mode),
             outcome_from_state=self._outcome_from_state,
         )
 

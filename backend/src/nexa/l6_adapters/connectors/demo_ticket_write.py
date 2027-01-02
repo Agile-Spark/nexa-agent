@@ -17,8 +17,11 @@ OperationKey = tuple[str, str]
 class FaultInjectableTicketConnector:
     is_production = False
 
-    def __init__(self, *, default_mode: FaultMode = "succeed") -> None:
+    def __init__(
+        self, *, default_mode: FaultMode = "succeed", missing_as_not_accepted: bool = True
+    ) -> None:
         self.default_mode = default_mode
+        self.missing_as_not_accepted = missing_as_not_accepted
         self.send_calls: list[dict[str, Any]] = []
         self.lookup_calls: list[dict[str, Any]] = []
         self._modes: dict[OperationKey, dict[str, Any]] = {}
@@ -187,6 +190,10 @@ class FaultInjectableTicketConnector:
             call["operation_id"] == operation_id and call.get("tenant_id", tenant_id) == tenant_id
             for call in self.send_calls
         ):
+            return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
+        if not self.missing_as_not_accepted:
+            # Independent default-assembled instances have no shared downstream
+            # record. Missing local state is not authoritative proof of rejection.
             return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
         # No in-flight send and no accepted result: fence late arrivals so a
         # delayed request cannot succeed after this lookup reports not accepted.

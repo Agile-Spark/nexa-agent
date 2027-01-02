@@ -4,7 +4,7 @@ from __future__ import annotations
 import functools
 import sys
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -145,7 +145,7 @@ def build_container(
     if legacy_schema is not None:
         settings = replace(settings, default_tenant_id=_LEGACY_DATA_TENANT_ID)
     replay = role == "offline_replay"
-    if replay and biz_write is not None and not isinstance(biz_write, ReplayBlockedWritePort):
+    if replay and biz_write is not None and type(biz_write) is not ReplayBlockedWritePort:
         raise ReplayBlocked("offline replay refuses live write connectors")
     # Existing tests monkeypatch build_model_gateway(settings); only replay needs the extra flag.
     model_gateway = (
@@ -182,7 +182,11 @@ def build_container(
     write_port = (
         ReplayBlockedWritePort()
         if replay
-        else (biz_write if biz_write is not None else FaultInjectableTicketConnector())
+        else (
+            biz_write
+            if biz_write is not None
+            else FaultInjectableTicketConnector(missing_as_not_accepted=False)
+        )
     )
     tool_registry = ToolRegistry()
     register_knowledge_tools(tool_registry, None)
@@ -364,7 +368,8 @@ _LIVE_WALK_SKIP_MODULES = (
 _MISSING = object()
 _SKIP_SLOT_NAMES = frozenset({"__dict__", "__weakref__"})
 _READ_ONLY_TX_OPTION = "default_transaction_read_only=on"
-_PURE_CLASS_METADATA = (str, bytes, int, float, bool, type(None), type)
+_PURE_CLASS_METADATA = (str, bytes, bytearray, int, float, bool, type(None), type)
+_ATOMIC_CONTAINERS = (str, bytes, bytearray, memoryview)
 _SKIP_CLASS_DESCRIPTORS = (
     types.MemberDescriptorType,
     types.GetSetDescriptorType,
@@ -420,10 +425,34 @@ def _class_value_targets(value: Any) -> tuple[Any, ...]:
     if isinstance(value, property):
         return tuple(fn for fn in (value.fget, value.fset, value.fdel) if fn is not None)
     if isinstance(value, types.FunctionType):
-        if value.__closure__ or value.__defaults__ or value.__kwdefaults__:
+        if _callable_needs_scan(value):
             return (value,)
         return ()
+    if callable(value) and (
+        getattr(value, "__wrapped__", None) is not None
+        or getattr(value, "__func__", None) is not None
+    ):
+        return (value,)
     return (value,)
+
+
+def _callable_needs_scan(value: Any) -> bool:
+    seen: set[int] = set()
+    current = value
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            getattr(current, "__closure__", None)
+            or getattr(current, "__defaults__", None)
+            or getattr(current, "__kwdefaults__", None)
+            or getattr(current, "__wrapped__", _MISSING) is not _MISSING
+        ):
+            return True
+        nxt = getattr(current, "__wrapped__", None)
+        if nxt is None:
+            nxt = getattr(current, "__func__", None)
+        current = nxt if nxt is not None else None
+    return False
 
 
 def _class_bound_dependencies(cls: type) -> tuple[Any, ...]:
@@ -450,7 +479,7 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
     if isinstance(obj, Mapping):
         children.extend(tuple(obj.keys()))
         children.extend(tuple(obj.values()))
-    if isinstance(obj, (list, tuple, set, frozenset)):
+    elif isinstance(obj, (Sequence, AbstractSet)) and not isinstance(obj, _ATOMIC_CONTAINERS):
         children.extend(tuple(obj))
     if isinstance(obj, functools.partial):
         children.append(obj.func)
@@ -542,15 +571,17 @@ def _is_live_write_adapter(obj: Any) -> bool:
         ),
     ):
         return False
-    if isinstance(obj, ReplayBlockedWritePort):
+    if type(obj) is ReplayBlockedWritePort:
         return False
+    if isinstance(obj, ReplayBlockedWritePort):
+        return True
     send = getattr(obj, "send", None)
     lookup = getattr(obj, "lookup", None)
     return callable(send) and callable(lookup)
 
 
 def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
-    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+    if obj is None or isinstance(obj, (str, bytes, bytearray, int, float, bool)):
         return False
     seen = seen if seen is not None else set()
     ident = id(obj)

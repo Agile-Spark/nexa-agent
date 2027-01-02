@@ -371,3 +371,51 @@ async def test_default_wire_worker_executes_business_ops_write(migrated_temp_db)
         assert ticket.get("project_key") == "ops"
         assert ticket.get("status") == "created"
         assert worker.biz_write.send_count == 1
+
+
+async def test_explicit_expires_in_seconds_keeps_thirty_one_days(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    payload = {**ARGS, "expires_in_seconds": 2_678_400}
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=payload
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        assert waiting.status is RunStatus.WAITING_APPROVAL
+        first_approval = waiting.approval_id
+        with psycopg.connect(url) as conn:
+            first_seconds = conn.execute(
+                """SELECT EXTRACT(EPOCH FROM (expires_at - created_at))
+                   FROM runtime.approvals
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (TN, first_approval),
+            ).fetchone()[0]
+        assert 2_678_000 <= float(first_seconds) <= 2_679_000
+        queued = await _decide(worker, run_id, waiting)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.approvals
+                   SET expires_at=clock_timestamp()-interval '1 second'
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (TN, first_approval),
+            )
+        reapproval = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert _approval_status(url, first_approval) == "expired"
+        with psycopg.connect(url) as conn:
+            second_seconds = conn.execute(
+                """SELECT EXTRACT(EPOCH FROM (expires_at - created_at))
+                   FROM runtime.approvals
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (TN, reapproval.approval_id),
+            ).fetchone()[0]
+        assert 2_678_000 <= float(second_seconds) <= 2_679_000
+        assert connector.send_count == 0

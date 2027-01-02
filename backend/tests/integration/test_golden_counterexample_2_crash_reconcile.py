@@ -6,8 +6,13 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from nexa.composition import NexaSettings
-from nexa.composition.wiring import build_container, run_offline_replay, wire_offline_replay
-from nexa.contracts.errors import ReplayBlocked, StaleLease
+from nexa.composition.wiring import (
+    build_container,
+    run_offline_replay,
+    wire_offline_replay,
+    wire_worker,
+)
+from nexa.contracts.errors import ControlStoreUnavailableError, ReplayBlocked, StaleLease
 from nexa.contracts.run import RunStatus, TransitionCommand
 from nexa.contracts.security import SecurityContext
 from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
@@ -271,3 +276,224 @@ async def test_offline_replay_rejects_live_connector_and_does_not_write(migrated
     with psycopg.connect(url) as conn:
         after = conn.execute("SELECT count(*) FROM runtime.operation_ledger").fetchone()[0]
     assert after == before
+
+
+async def test_default_worker_takeover_without_shared_connector_is_manual_review(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    worker1 = wire_worker(NexaSettings(database_url=url))
+    assert isinstance(worker1.biz_write, FaultInjectableTicketConnector)
+    assert worker1.biz_write.missing_as_not_accepted is False
+    async with worker1.worker_runtime.open():
+        created = await worker1.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        worker1.biz_write.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=WorkerCrash(),
+        )
+        waiting = await worker1.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker1.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker1.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        assert worker1.biz_write.send_count == 1
+        original = await worker1.biz_write.lookup(_ctx(), operation_id)
+        assert original.status.value == "succeeded"
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        _expire(url, run_id)
+
+    worker2 = wire_worker(NexaSettings(database_url=url))
+    assert worker2.biz_write is not worker1.biz_write
+    async with worker2.worker_runtime.open():
+        reconciling = await worker2.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert worker2.biz_write.send_count == 0
+        done = await worker2.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.MANUAL_REVIEW
+        assert worker2.biz_write.send_count == 0
+        assert worker2.biz_write.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "manual_review"
+
+
+async def test_payload_conflict_after_accepted_write_reconciles_without_reapproval(
+    migrated_temp_db,
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=WorkerCrash(),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        approval_id = waiting.approval_id
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        assert connector.send_count == 1
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        with psycopg.connect(url) as conn:
+            assert (
+                conn.execute(
+                    "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+                    (TN, approval_id),
+                ).fetchone()[0]
+                == "consumed"
+            )
+        _expire(url, run_id)
+        executor = worker.tool_executor
+        original_execute = executor.execute
+
+        async def execute_with_replanned_payload(ctx, tool_name, arguments, **kwargs):
+            plan = kwargs.get("write_plan")
+            changed = {**dict(arguments), "title": "Changed"}
+            if plan is not None:
+                kwargs["write_plan"] = replace(plan, arguments=changed)
+            return await original_execute(ctx, tool_name, changed, **kwargs)
+
+        executor.execute = execute_with_replanned_payload
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        executor.execute = original_execute
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        with psycopg.connect(url) as conn:
+            assert (
+                conn.execute(
+                    "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+                    (TN, approval_id),
+                ).fetchone()[0]
+                == "consumed"
+            )
+            run_status = conn.execute(
+                "SELECT status FROM runtime.runs WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert run_status == "reconciling"
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+
+
+async def test_reconcile_store_failure_terminal_offline_replay_skips_lookup(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=WorkerCrash(),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        ledger = worker.operation_ledger
+        original_get = ledger.get_operation
+        calls = {"n": 0}
+
+        async def fail_once(tenant_id, op_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ControlStoreUnavailableError("operation ledger unavailable")
+            return await original_get(tenant_id, op_id)
+
+        monkeypatch.setattr(ledger, "get_operation", fail_once)
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert failed.status is RunStatus.FAILED
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        send_before = connector.send_count
+        lookup_before = connector.lookup_count
+        before = _runtime_snapshot(url)
+        report = await run_offline_replay(
+            NexaSettings(database_url=url), tenant_id=TN, run_id=run_id
+        )
+        assert report["outcome_kind"] == "failed"
+        assert connector.send_count == send_before
+        assert connector.lookup_count == lookup_before
+        assert _runtime_snapshot(url) == before
+        assert _ledger_row(url, operation_id)[0] == "in_flight"

@@ -532,7 +532,7 @@ def test_api_placeholder_write_lookup_uses_shared_status_enum():
     async def run():
         result = await build_container("api").biz_write.lookup(None, "op")
         assert isinstance(result.status, WriteLookupStatus)
-        assert result.status.value == "definitely_not_accepted"
+        assert result.status.value == "indeterminate"
 
     import asyncio
 
@@ -879,3 +879,103 @@ def test_offline_replay_rejects_custom_write_adapters_and_default_arguments():
                 settings,
                 scenario_registry={"runtime_check": {"1": wrapped}},
             )
+
+
+def test_offline_replay_rejects_deque_wrapped_defaults_and_blocked_port_subclass():
+    import functools
+    from collections import deque
+
+    from nexa.composition.container import ReplayBlockedWritePort
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import wire_offline_replay
+    from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
+    from nexa.l3_scenarios.controlled import ControlledScenario
+    from nexa.l6_adapters.repositories.operation_ledger_repo import (
+        PostgresOperationLedgerRepository,
+    )
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+
+    class CustomWriteAdapter:
+        is_production = False
+
+        async def send(self, ctx, operation_id, target_resource, payload):
+            return {"ticket_id": "custom"}
+
+        async def lookup(self, ctx, operation_id):
+            return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
+
+    class DequeFieldWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, write):
+            self.write = deque([write])
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    writable = PostgresOperationLedgerRepository(
+        "postgresql://nexa-offline-replay.invalid/db", read_only=False
+    )
+
+    def original_bound(self, *, ledger=writable):
+        return ledger
+
+    def wrapped_bound(self, *args, **kwargs):
+        return original_bound(self, *args, **kwargs)
+
+    functools.update_wrapper(wrapped_bound, original_bound)
+
+    class WrappedMethodWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+        bound = wrapped_bound
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    class OverrideReplay(ReplayBlockedWritePort):
+        async def send(self, *args, **kwargs):
+            return {"ticket_id": "subclass"}
+
+        async def lookup(self, *args, **kwargs):
+            return WriteLookupResult(WriteLookupStatus.SUCCEEDED)
+
+    class SubclassPortWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self):
+            self.write = OverrideReplay()
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    for wrapped in (
+        DequeFieldWrap(CustomWriteAdapter()),
+        WrappedMethodWrap(),
+        SubclassPortWrap(),
+    ):
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(
+                settings,
+                scenario_registry={"runtime_check": {"1": wrapped}},
+            )
+        with pytest.raises(ReplayBlocked, match="live write"):
+            build_container(
+                "offline_replay",
+                settings,
+                scenario_registry={"runtime_check": {"1": wrapped}},
+            )
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(settings, biz_write=OverrideReplay())
