@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -230,6 +232,149 @@ async def test_occupied_foreign_operation_id_before_consume_reapproves(migrated_
                    WHERE tenant_id=%s AND operation_id=%s""",
                 (TN, occupied_id),
             ).fetchone()[0]
+        assert ledger_b == 0
+        assert occupied_status == "succeeded"
+
+
+def _hold_ledger_row(
+    url: str, operation_id: str, held: threading.Event, release: threading.Event
+) -> None:
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """SELECT 1 FROM runtime.operation_ledger
+               WHERE tenant_id=%s AND operation_id=%s FOR UPDATE""",
+            (TN, operation_id),
+        )
+        held.set()
+        release.wait(timeout=30)
+        conn.rollback()
+
+
+def _waiting_lock_count(url: str) -> int:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT count(*) FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND wait_event_type = 'Lock'
+                 AND pid <> pg_backend_pid()"""
+        ).fetchone()[0]
+
+
+async def _wait_for_lock(url: str, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if await asyncio.to_thread(_waiting_lock_count, url):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("timed out waiting for a blocked lock")
+
+
+async def _wait_until_pg_time(url: str, sql: str, params: tuple, timeout: float = 8.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        with psycopg.connect(url) as conn:
+            if conn.execute(sql, params).fetchone()[0]:
+                return
+        await asyncio.sleep(0.05)
+    raise AssertionError("timed out waiting for PostgreSQL clock")
+
+
+async def test_occupied_foreign_id_ledger_lock_wait_expires_old_approval(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created_a = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_a = created_a.run.run_id
+        waiting_a = await worker.run_service.advance_run(
+            TN, run_a, owner_id="worker-a", expected_state_version=0
+        )
+        queued_a = await _decide(worker, run_a, waiting_a)
+        done_a = await worker.run_service.advance_run(
+            TN, run_a, owner_id="worker-a", expected_state_version=queued_a.new_state_version
+        )
+        assert done_a.status is RunStatus.SUCCEEDED
+        occupied_id = f"op:{run_a}:biz_create_ticket:rev1"
+        assert connector.send_count == 1
+
+        created_b = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_b = created_b.run.run_id
+        waiting_b = await worker.run_service.advance_run(
+            TN, run_b, owner_id="worker-b", expected_state_version=0
+        )
+        first_approval = waiting_b.approval_id
+        queued_b = await _decide(worker, run_b, waiting_b)
+        expires_at = datetime.now(UTC) + timedelta(seconds=2)
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute(
+                """UPDATE runtime.approvals SET expires_at=%s
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (expires_at, TN, first_approval),
+            )
+        worker.run_service.scenario_registry["business_ops"]["1"]._replan_hook = lambda plan, rev: (
+            replace(plan, operation_id=occupied_id) if rev == 1 else plan
+        )
+        held, release = threading.Event(), threading.Event()
+        holder = threading.Thread(
+            target=_hold_ledger_row,
+            args=(url, occupied_id, held, release),
+        )
+        holder.start()
+        assert held.wait(timeout=5)
+        task = asyncio.create_task(
+            worker.run_service.advance_run(
+                TN, run_b, owner_id="worker-b", expected_state_version=queued_b.new_state_version
+            )
+        )
+        await _wait_for_lock(url)
+        await _wait_until_pg_time(
+            url,
+            """SELECT expires_at <= clock_timestamp()
+                 FROM runtime.approvals
+                WHERE tenant_id=%s AND approval_id=%s""",
+            (TN, first_approval),
+        )
+        with psycopg.connect(url) as conn:
+            lease_valid = conn.execute(
+                """SELECT lease_until > clock_timestamp()
+                     FROM runtime.runs
+                    WHERE tenant_id=%s AND run_id=%s""",
+                (TN, run_b),
+            ).fetchone()[0]
+        assert lease_valid
+        release.set()
+        holder.join(timeout=5)
+        reapproval = await task
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 1
+        assert _approval_status(url, first_approval) == "expired"
+        assert _latest_operation_id(url, run_b).endswith(":rev2")
+        with psycopg.connect(url) as conn:
+            events = [
+                row[0]
+                for row in conn.execute(
+                    """SELECT event_type FROM runtime.run_events
+                       WHERE tenant_id=%s AND run_id=%s
+                         AND event_type IN ('approval.expired', 'approval.invalidated')
+                       ORDER BY seq""",
+                    (TN, run_b),
+                )
+            ]
+            ledger_b = conn.execute(
+                "SELECT count(*) FROM runtime.operation_ledger WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_b),
+            ).fetchone()[0]
+            occupied_status = conn.execute(
+                """SELECT status FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (TN, occupied_id),
+            ).fetchone()[0]
+        assert events == ["approval.expired"]
         assert ledger_b == 0
         assert occupied_status == "succeeded"
 

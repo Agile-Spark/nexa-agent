@@ -271,6 +271,8 @@ async def test_reuse_and_reconcile_skip_external_write():
     assert reused_from_ledger.logical_step == "biz_create_ticket:other"
     loaded = await executor.committed_operation("tenant", "op-1")
     assert loaded is not None and loaded.logical_step == "biz_create_ticket:other"
+    reconciled = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert reconciled.logical_step == "biz_create_ticket:other"
 
     ledger.rows[("tenant", "op-1")] = replace(succeeded, status="in_flight", result_payload=None)
     pending = await _execute(executor)
@@ -307,6 +309,10 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
     succeeded = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert succeeded.decision is ReconcileDecision.SUCCEEDED
     assert succeeded.result_payload["ticket_id"] == "TKT-op-1"
+    assert succeeded.logical_step == PLAN.logical_step
+    assert succeeded.tool_name == "biz_create_ticket"
+    assert succeeded.tool_version == "1"
+    assert succeeded.target_resource == TARGET
     assert connector.lookup_count == 1
     again = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert again.reason == "already_succeeded"

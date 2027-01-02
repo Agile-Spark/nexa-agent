@@ -194,6 +194,27 @@ class ToolExecutor:
             return None
         return await self._operation_ledger.get_operation(tenant_id, operation_id)
 
+    @staticmethod
+    def _reconcile_result(
+        decision: ReconcileDecision,
+        operation: OperationRecord,
+        *,
+        reason: str | None = None,
+        provider_ref: str | None = None,
+        result_payload: Mapping[str, Any] | None = None,
+    ) -> ToolReconcileResult:
+        return ToolReconcileResult(
+            decision,
+            operation.operation_id,
+            provider_ref=operation.provider_ref if provider_ref is None else provider_ref,
+            result_payload=(operation.result_payload if result_payload is None else result_payload),
+            reason=reason,
+            logical_step=operation.logical_step,
+            tool_name=operation.tool_name,
+            tool_version=operation.tool_version,
+            target_resource=operation.target_resource,
+        )
+
     async def _safe_audit(
         self,
         ctx: SecurityContext,
@@ -600,25 +621,21 @@ class ToolExecutor:
                 detail={"operation_id": operation_id},
             )
         if op.status == "succeeded":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.SUCCEEDED,
-                operation_id,
-                provider_ref=op.provider_ref,
-                result_payload=op.result_payload,
+                op,
                 reason="already_succeeded",
             )
         if op.status == "failed":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.FAILED,
-                operation_id,
-                provider_ref=op.provider_ref,
-                result_payload=op.result_payload,
+                op,
                 reason="already_failed",
             )
         if op.status == "manual_review":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
+                op,
                 reason="already_manual_review",
             )
         action = f"tool:reconcile:{tool_name}"
@@ -630,7 +647,7 @@ class ToolExecutor:
         }
         await self._assert_active_lease(ctx, lease)
         if not spec.supports_lookup:
-            await self._operation_ledger.update_status(
+            updated = await self._operation_ledger.update_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -641,9 +658,9 @@ class ToolExecutor:
             await self._safe_audit(
                 ctx, action, resource, "ok", {**audit_fields, "reason": "lookup_unsupported"}
             )
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
+                updated,
                 reason="lookup_unsupported",
             )
         if tool.write_command is None:
@@ -653,7 +670,7 @@ class ToolExecutor:
         except asyncio.CancelledError:
             raise
         except Exception:
-            await self._operation_ledger.update_status(
+            updated = await self._operation_ledger.update_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -664,9 +681,9 @@ class ToolExecutor:
             await self._safe_audit(
                 ctx, action, resource, "error", {**audit_fields, "reason": "lookup_error"}
             )
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
+                updated,
                 reason="lookup_error",
             )
         if lookup.status == "succeeded":
@@ -681,11 +698,9 @@ class ToolExecutor:
                 result_payload=lookup.result_payload,
             )
             await self._safe_audit(ctx, action, resource, "ok", audit_fields)
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.SUCCEEDED,
-                operation_id,
-                provider_ref=updated.provider_ref,
-                result_payload=updated.result_payload,
+                updated,
             )
         if lookup.status in {"failed", "definitely_not_accepted"}:
             reason = (
@@ -704,14 +719,12 @@ class ToolExecutor:
                 result_payload=lookup.result_payload,
             )
             await self._safe_audit(ctx, action, resource, "ok", {**audit_fields, "reason": reason})
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.FAILED,
-                operation_id,
-                provider_ref=updated.provider_ref,
-                result_payload=updated.result_payload,
+                updated,
                 reason=reason,
             )
-        await self._operation_ledger.update_status(
+        updated = await self._operation_ledger.update_status(
             tenant_id=ctx.tenant_id,
             operation_id=operation_id,
             lease_owner=lease.owner_id,
@@ -722,8 +735,8 @@ class ToolExecutor:
         await self._safe_audit(
             ctx, action, resource, "ok", {**audit_fields, "reason": "manual_review_required"}
         )
-        return ToolReconcileResult(
+        return self._reconcile_result(
             ReconcileDecision.MANUAL_REVIEW,
-            operation_id,
+            updated,
             reason="manual_review_required",
         )

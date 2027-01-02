@@ -924,6 +924,100 @@ async def test_logical_step_only_replan_publishes_ledger_metadata(migrated_temp_
         assert event["logical_step"] == ledger_step
 
 
+async def test_reconcile_success_uses_ledger_metadata_when_followup_read_fails(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    worker.run_service.scenario_registry["business_ops"]["1"]._replan_hook = lambda plan, rev: (
+        replace(plan, logical_step="biz_create_ticket:other") if rev == 1 else plan
+    )
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=TimeoutError("accepted then timed out"),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        assert connector.lookup_count == 0
+        ledger = worker.operation_ledger
+        original_get = ledger.get_operation
+        original_update = ledger.update_status
+        reads = {"n": 0}
+
+        async def count_reads(tenant_id, op_id):
+            reads["n"] += 1
+            return await original_get(tenant_id, op_id)
+
+        async def succeed_then_break_followup_reads(**kwargs):
+            updated = await original_update(**kwargs)
+            if kwargs.get("next_status") == "succeeded":
+
+                async def fail_followup(tenant_id, op_id):
+                    del tenant_id, op_id
+                    raise ControlStoreUnavailableError("operation ledger unavailable")
+
+                monkeypatch.setattr(ledger, "get_operation", fail_followup)
+            return updated
+
+        monkeypatch.setattr(ledger, "get_operation", count_reads)
+        monkeypatch.setattr(ledger, "update_status", succeed_then_break_followup_reads)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert reads["n"] == 1
+        with psycopg.connect(url) as conn:
+            ledger_step = conn.execute(
+                """SELECT logical_step FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (TN, operation_id),
+            ).fetchone()[0]
+            result = conn.execute(
+                "SELECT result_payload FROM runtime.runs WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+            event = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.succeeded'
+                   ORDER BY seq DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert ledger_step == "biz_create_ticket:other"
+        assert result["logical_step"] == ledger_step
+        assert event["logical_step"] == ledger_step
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+
+
 async def test_reconcile_succeeded_then_crash_replay_stays_blocked(migrated_temp_db, monkeypatch):
     url = migrated_temp_db
     _seed(url)

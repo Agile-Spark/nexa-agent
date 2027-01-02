@@ -8,7 +8,6 @@ from langgraph.types import interrupt
 
 from nexa.contracts.errors import (
     ApprovalMismatch,
-    ControlStoreUnavailableError,
     DomainError,
     ReplayBlocked,
 )
@@ -333,13 +332,13 @@ class BusinessOpsScenario:
                 mode=run.mode,
             )
             if result.decision is ReconcileDecision.SUCCEEDED:
-                payload = await self._success_payload(
-                    runtime,
+                payload = self._success_payload(
                     state,
                     result_payload=result.result_payload,
                     reused=True,
                     reconciled=True,
                     operation_id=pending,
+                    reconciled_result=result,
                 )
                 return {
                     "pending_reconcile_operation_id": None,
@@ -412,8 +411,7 @@ class BusinessOpsScenario:
             raise DomainError("write executor returned an unexpected result", code="write_failed")
         if written.status in (ToolWriteStatus.EXECUTED, ToolWriteStatus.REUSED):
             reused = written.status is ToolWriteStatus.REUSED
-            payload = await self._success_payload(
-                runtime,
+            payload = self._success_payload(
                 state,
                 result_payload=written.result_payload,
                 reused=reused,
@@ -451,21 +449,8 @@ class BusinessOpsScenario:
         # row is not a committed Run success and must not be synthesized here.
         raise ReplayBlocked("offline replay forbids external write execution")
 
-    async def _owned_ledger_record(
-        self, runtime: Runtime[_ExecutionContext], operation_id: str
-    ) -> Any:
-        run = runtime.context["run"]
-        executor = runtime.context["tool_executor"]
-        if executor is None or not operation_id:
-            return None
-        record = await executor.committed_operation(run.security.tenant_id, operation_id)
-        if record is None or record.run_id != run.run_id:
-            return None
-        return record
-
-    async def _success_payload(
+    def _success_payload(
         self,
-        runtime: Runtime[_ExecutionContext],
         state: BusinessOpsState,
         *,
         result_payload: Mapping[str, Any] | None,
@@ -473,41 +458,29 @@ class BusinessOpsScenario:
         reconciled: bool,
         operation_id: str,
         written: Any = None,
+        reconciled_result: Any = None,
     ) -> dict[str, Any]:
         committed = self._committed_metadata(state)
-        # Prefer fields already returned by reserve_once / update_status via
-        # ToolWriteResult. Extra ledger reads after a committed write must not
-        # discard a successful result or block RECONCILING.
-        if written is not None:
+        # Prefer fields already returned by reserve_once / update_status /
+        # reconcile. Extra ledger reads after a committed write must not
+        # discard a successful result or publish stale approval metadata.
+        source = written if written is not None else reconciled_result
+        if source is not None and getattr(source, "logical_step", None):
             metadata = {
-                "operation_id": written.operation_id,
-                "logical_step": written.logical_step,
-                "tool_name": written.tool_name,
-                "tool_version": written.tool_version,
-                "target_resource": written.target_resource,
+                "operation_id": source.operation_id,
+                "logical_step": source.logical_step,
+                "tool_name": source.tool_name or committed["tool_name"],
+                "tool_version": source.tool_version or committed["tool_version"],
+                "target_resource": source.target_resource or committed["target_resource"],
             }
         else:
-            record = None
-            try:
-                record = await self._owned_ledger_record(runtime, operation_id)
-            except ControlStoreUnavailableError:
-                record = None
-            if record is not None:
-                metadata = {
-                    "operation_id": record.operation_id,
-                    "logical_step": record.logical_step,
-                    "tool_name": record.tool_name,
-                    "tool_version": record.tool_version,
-                    "target_resource": record.target_resource,
-                }
-            else:
-                metadata = {
-                    "operation_id": committed["operation_id"] or operation_id,
-                    "logical_step": committed["logical_step"],
-                    "tool_name": committed["tool_name"],
-                    "tool_version": committed["tool_version"],
-                    "target_resource": committed["target_resource"],
-                }
+            metadata = {
+                "operation_id": committed["operation_id"] or operation_id,
+                "logical_step": committed["logical_step"],
+                "tool_name": committed["tool_name"],
+                "tool_version": committed["tool_version"],
+                "target_resource": committed["target_resource"],
+            }
         return {
             **metadata,
             "reused": reused,

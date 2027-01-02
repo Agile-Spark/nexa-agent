@@ -831,8 +831,15 @@ async def test_unique_conflict_requery_wait_live_lease_same_operation_reconciles
     assert _ledger_count(ledger_db) == 1
 
 
-def _seed_second_run(url: str, *, lease_until: datetime | None = None) -> None:
+def _seed_second_run(
+    url: str,
+    *,
+    lease_until: datetime | None = None,
+    operation_id: str = "op-2",
+    expires_at: datetime | None = None,
+) -> None:
     until = lease_until or (datetime.now(UTC) + timedelta(minutes=5))
+    expiry = expires_at or (datetime.now(UTC) + timedelta(hours=1))
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(
             """INSERT INTO runtime.runs(
@@ -848,11 +855,11 @@ def _seed_second_run(url: str, *, lease_until: datetime | None = None) -> None:
                    tenant_id, approval_id, run_id, principal_id, tool_name, tool_version,
                    target_resource, canonical_args_hash, operation_id, status, expires_at
                ) VALUES (%s, 'appr-2', 'run-2', %s, 'biz_create_ticket', '1',
-                         'ticket:ops', %s, 'op-2', 'approved', %s)
+                         'ticket:ops', %s, %s, 'approved', %s)
                ON CONFLICT (tenant_id, approval_id) DO UPDATE
                  SET status='approved', expires_at=EXCLUDED.expires_at,
-                     operation_id='op-2', run_id='run-2'""",
-            (TENANT, PRINCIPAL, HASH, datetime.now(UTC) + timedelta(hours=1)),
+                     operation_id=EXCLUDED.operation_id, run_id='run-2'""",
+            (TENANT, PRINCIPAL, HASH, operation_id, expiry),
         )
 
 
@@ -963,6 +970,159 @@ async def test_occupied_foreign_id_concurrent_reserves_do_not_deadlock(ledger_db
     assert _approval_status(ledger_db, "appr-2") == "approved"
     occupied = await repo.get_operation(TENANT, "op-1")
     assert occupied is not None and occupied.run_id == "run-1"
+
+
+async def test_occupied_foreign_id_approval_expiry_after_ledger_lock_reports_expired(ledger_db):
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    await repo.reserve_once(_request())
+    expires_at = datetime.now(UTC) + timedelta(seconds=2)
+    _seed_second_run(ledger_db, expires_at=expires_at)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_row,
+        args=(
+            ledger_db,
+            """SELECT 1 FROM runtime.operation_ledger
+               WHERE tenant_id=%s AND operation_id=%s FOR UPDATE""",
+            (TENANT, "op-1"),
+            held,
+            release,
+        ),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    task = asyncio.create_task(
+        repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    )
+    await _wait_for_lock(ledger_db)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT expires_at <= clock_timestamp()
+             FROM runtime.approvals
+            WHERE tenant_id=%s AND approval_id='appr-2'""",
+        (TENANT,),
+    )
+    with psycopg.connect(ledger_db) as conn:
+        lease_valid = conn.execute(
+            """SELECT lease_until > clock_timestamp()
+                 FROM runtime.runs
+                WHERE tenant_id=%s AND run_id='run-2'""",
+            (TENANT,),
+        ).fetchone()[0]
+    assert lease_valid
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(ApprovalMismatch) as exc:
+        await task
+    assert exc.value.detail["reason"] == "approval_expired"
+    assert _approval_status(ledger_db, "appr-2") == "approved"
+    occupied = await repo.get_operation(TENANT, "op-1")
+    assert occupied is not None and occupied.run_id == "run-1"
+
+
+def _hold_approvals_access_exclusive(
+    url: str,
+    queued: threading.Event,
+    acquired: threading.Event,
+    release: threading.Event,
+) -> None:
+    conn = psycopg.connect(url)
+    try:
+        queued.set()
+        conn.execute("LOCK TABLE runtime.approvals IN ACCESS EXCLUSIVE MODE")
+        acquired.set()
+        release.wait(timeout=30)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def _approvals_lock_count(url: str, mode: str, *, granted: bool) -> int:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT count(*) FROM pg_locks l
+               JOIN pg_class c ON c.oid = l.relation
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'runtime'
+                AND c.relname = 'approvals'
+                AND l.mode = %s
+                AND l.granted = %s""",
+            (mode, granted),
+        ).fetchone()[0]
+
+
+async def _wait_for_approvals_lock(
+    url: str, mode: str, *, granted: bool, timeout: float = 5.0
+) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if await asyncio.to_thread(_approvals_lock_count, url, mode, granted=granted):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timed out waiting for approvals {mode} granted={granted}")
+
+
+async def test_unique_conflict_approval_wait_expired_lease_raises_stale(ledger_db):
+    lease_until = datetime.now(UTC) + timedelta(seconds=4)
+    _seed_second_run(ledger_db, lease_until=lease_until, operation_id="op-1")
+    held, holder_release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_uncommitted_operation,
+        args=(ledger_db, held, holder_release),
+        kwargs={"operation_id": "op-1", "commit": True},
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(
+        repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    )
+    await _wait_for_lock(ledger_db)
+
+    exclusive_queued, exclusive_acquired, exclusive_release = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    locker = threading.Thread(
+        target=_hold_approvals_access_exclusive,
+        args=(ledger_db, exclusive_queued, exclusive_acquired, exclusive_release),
+    )
+    locker.start()
+    assert exclusive_queued.wait(timeout=5)
+    await _wait_for_approvals_lock(ledger_db, "AccessExclusiveLock", granted=False)
+    holder_release.set()
+    await asyncio.to_thread(holder.join, 5)
+    await _wait_for_approvals_lock(ledger_db, "AccessExclusiveLock", granted=True)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT lease_until <= clock_timestamp()
+             FROM runtime.runs
+            WHERE tenant_id=%s AND run_id='run-2'""",
+        (TENANT,),
+    )
+    exclusive_release.set()
+    await asyncio.to_thread(locker.join, 5)
+    with pytest.raises(StaleLease):
+        await task
+    assert _approval_status(ledger_db, "appr-2") == "approved"
+    occupied = await repo.get_operation(TENANT, "op-1")
+    assert occupied is not None and occupied.run_id == "run-1"
+    assert _ledger_count(ledger_db) == 1
 
 
 async def test_occupied_foreign_id_lease_expiry_after_approval_wait_is_stale(ledger_db):

@@ -134,6 +134,10 @@ class ToolReconcileResult:
     provider_ref: str | None = None
     result_payload: Mapping[str, Any] | None = None
     reason: str | None = None
+    logical_step: str | None = None
+    tool_name: str | None = None
+    tool_version: str | None = None
+    target_resource: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
