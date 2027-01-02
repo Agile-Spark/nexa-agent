@@ -31,6 +31,8 @@ _PROJECT_KEY = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _PRIORITIES = frozenset({"low", "medium", "high", "urgent"})
 _TOOL_NAME = "biz_create_ticket"
 _TOOL_VERSION = "1"
+_MAX_EXPIRES_IN_SECONDS = 30 * 24 * 60 * 60
+_TERMINAL_OUTCOMES = frozenset({"succeeded", "failed", "manual_review"})
 
 
 class BusinessOpsState(TypedDict):
@@ -70,6 +72,18 @@ def _valid_project_key(value: str) -> bool:
         and value[0] in "abcdefghijklmnopqrstuvwxyz0123456789"
         and len(value) <= 64
         and all(char in _PROJECT_KEY for char in value)
+    )
+
+
+def _valid_priority(value: Any) -> bool:
+    return isinstance(value, str) and value in _PRIORITIES
+
+
+def _valid_expires_in_seconds(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= _MAX_EXPIRES_IN_SECONDS
     )
 
 
@@ -173,11 +187,10 @@ class BusinessOpsScenario:
             or len(title) > 200
             or not isinstance(description, str)
             or len(description) > 2000
-            or priority not in _PRIORITIES
+            or not _valid_priority(priority)
             or (reason is not None and not isinstance(reason, str))
             or (
-                expires_in_seconds is not None
-                and (not isinstance(expires_in_seconds, int) or expires_in_seconds <= 0)
+                expires_in_seconds is not None and not _valid_expires_in_seconds(expires_in_seconds)
             )
         ):
             raise DomainError("invalid business ops input", code="invalid_scenario_input")
@@ -212,6 +225,8 @@ class BusinessOpsScenario:
         }
 
     def _route_start(self, state: BusinessOpsState) -> str:
+        if state.get("outcome_kind") in _TERMINAL_OUTCOMES:
+            return "plan_write"
         if state.get("pending_reconcile_operation_id"):
             return "execute_write"
         return "plan_write"
@@ -241,8 +256,13 @@ class BusinessOpsScenario:
             "reason": state.get("reason"),
         }
         expires_in_seconds = state.get("expires_in_seconds")
-        if isinstance(expires_in_seconds, int) and expires_in_seconds > 0:
-            payload["expires_at"] = datetime.now(UTC) + timedelta(seconds=expires_in_seconds)
+        if _valid_expires_in_seconds(expires_in_seconds):
+            try:
+                payload["expires_at"] = datetime.now(UTC) + timedelta(seconds=expires_in_seconds)
+            except OverflowError as exc:
+                raise DomainError(
+                    "invalid business ops input", code="invalid_scenario_input"
+                ) from exc
         if state.get("needs_reapproval") and state.get("supersedes_approval_id"):
             payload["supersedes_approval_id"] = state["supersedes_approval_id"]
             payload["supersedes_status"] = state.get("supersedes_status") or "invalidated"
@@ -284,7 +304,7 @@ class BusinessOpsScenario:
         if executor is None:
             raise DomainError("write executor is not assembled", code="write_executor_missing")
         pending = state.get("pending_reconcile_operation_id")
-        if pending:
+        if pending and state.get("outcome_kind") not in _TERMINAL_OUTCOMES:
             result = await executor.reconcile(
                 run.security,
                 state["tool_name"],
@@ -309,10 +329,12 @@ class BusinessOpsScenario:
                 }
             if result.decision is ReconcileDecision.FAILED:
                 return {
+                    "pending_reconcile_operation_id": None,
                     "outcome_kind": "failed",
                     "error_code": result.reason or "write_operation_failed",
                 }
             return {
+                "pending_reconcile_operation_id": None,
                 "outcome_kind": "manual_review",
                 "error_code": result.reason or "manual_review_required",
             }
@@ -355,6 +377,7 @@ class BusinessOpsScenario:
                 operation_id=plan.operation_id,
             )
             return {
+                "pending_reconcile_operation_id": None,
                 "outcome_kind": "succeeded",
                 "result_payload": payload,
                 "reused": reused,
@@ -367,6 +390,7 @@ class BusinessOpsScenario:
                 "candidate_events": [{"event_type": "run.reconciling"}],
             }
         return {
+            "pending_reconcile_operation_id": None,
             "outcome_kind": "manual_review",
             "error_code": written.reason or "manual_review_required",
         }
@@ -392,6 +416,8 @@ class BusinessOpsScenario:
         }
 
     def _resume_input(self, values: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        if values.get("outcome_kind") != "reconcile":
+            return None
         pending = values.get("pending_reconcile_operation_id")
         if not pending:
             return None

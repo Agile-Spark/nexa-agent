@@ -6,7 +6,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from nexa.composition import NexaSettings
-from nexa.composition.wiring import build_container
+from nexa.composition.wiring import build_container, wire_worker
 from nexa.contracts.run import RunStatus
 from nexa.contracts.security import SecurityContext
 from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
@@ -238,3 +238,136 @@ async def test_interrupt_mismatch_and_rejection_fail_without_writes(migrated_tem
                 (TN, run_id),
             ).fetchone()[0]
         assert payload["error_code"] == "approval_mismatch"
+
+
+async def test_approval_target_resource_mismatch_requires_reapproval(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        first_approval = waiting.approval_id
+        queued = await _decide(worker, run_id, waiting)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.approvals SET target_resource=%s
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                ("ticket:other", TN, first_approval),
+            )
+        reapproval = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 0
+        assert _approval_status(url, first_approval) == "invalidated"
+        with psycopg.connect(url) as conn:
+            reasons = [
+                row[0]
+                for row in conn.execute(
+                    """SELECT payload_jsonb->>'reason' FROM control.audit_logs
+                       WHERE tenant_id=%s AND result='denied'""",
+                    (TN,),
+                )
+            ]
+            new_approval = conn.execute(
+                """SELECT target_resource, operation_id FROM runtime.approvals
+                   WHERE tenant_id=%s AND run_id=%s
+                   ORDER BY created_at DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()
+        assert "target_resource_mismatch" in reasons
+        assert new_approval[0] == "ticket:ops"
+        assert new_approval[1].endswith(":rev2")
+        queued_b = await _decide(worker, run_id, reapproval)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-3", expected_state_version=queued_b.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {**ARGS, "priority": []},
+        {**ARGS, "expires_in_seconds": 1_000_000_000_000},
+        {**ARGS, "expires_in_seconds": True},
+        {**ARGS, "priority": 1},
+        {**ARGS, "expires_in_seconds": 0},
+    ],
+    ids=["priority-list", "expires-overflow", "expires-bool", "priority-int", "expires-zero"],
+)
+async def test_invalid_business_ops_input_fails_without_writes(migrated_temp_db, payload):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=payload
+        )
+        run_id = created.run.run_id
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        assert failed.status is RunStatus.FAILED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.status is RunStatus.FAILED
+        assert connector.send_count == 0
+        with psycopg.connect(url) as conn:
+            error_code = conn.execute(
+                """SELECT payload_jsonb->>'error_code' FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.failed'""",
+                (TN, run_id),
+            ).fetchone()[0]
+            approvals = conn.execute(
+                "SELECT count(*) FROM runtime.approvals WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+            ledger = conn.execute(
+                "SELECT count(*) FROM runtime.operation_ledger WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert error_code == "invalid_scenario_input"
+        assert approvals == 0
+        assert ledger == 0
+        swept = await worker.lease_sweeper.sweep_once()
+        assert swept.expired_requeued == 0
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.status is RunStatus.FAILED
+
+
+async def test_default_wire_worker_executes_business_ops_write(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    worker = wire_worker(NexaSettings(database_url=url))
+    assert isinstance(worker.biz_write, FaultInjectableTicketConnector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await _decide(worker, run_id, waiting)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None
+        result = run.result_payload or {}
+        ticket = result.get("result") or {}
+        assert ticket.get("ticket_id")
+        assert ticket.get("operation_id") == f"op:{run_id}:biz_create_ticket:rev1"
+        assert ticket.get("project_key") == "ops"
+        assert ticket.get("status") == "created"
+        assert worker.biz_write.send_count == 1

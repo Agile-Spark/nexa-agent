@@ -759,3 +759,123 @@ def test_composition_assembles_write_ledger_tools_and_business_ops():
             settings,
             scenario_registry={"bound": {"1": _Bound()}},
         )
+    assert isinstance(live.biz_write, FaultInjectableTicketConnector)
+
+
+def test_offline_replay_rejects_custom_write_adapters_and_default_arguments():
+    import functools
+
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import wire_offline_replay
+    from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
+    from nexa.l3_scenarios.controlled import ControlledScenario
+    from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
+    from nexa.l6_adapters.repositories.operation_ledger_repo import (
+        PostgresOperationLedgerRepository,
+    )
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+
+    class CustomWriteAdapter:
+        is_production = False
+
+        async def send(self, ctx, operation_id, target_resource, payload):
+            return {"ticket_id": "custom"}
+
+        async def lookup(self, ctx, operation_id):
+            return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
+
+    with pytest.raises(ReplayBlocked, match="live write"):
+        build_container(
+            "offline_replay",
+            settings,
+            biz_write=CustomWriteAdapter(),
+        )
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(settings, biz_write=CustomWriteAdapter())
+
+    class FieldWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, write):
+            self.write = write
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(
+            settings,
+            scenario_registry={"runtime_check": {"1": FieldWrap(CustomWriteAdapter())}},
+        )
+
+    connector = FaultInjectableTicketConnector()
+    writable = PostgresOperationLedgerRepository(
+        "postgresql://nexa-offline-replay.invalid/db", read_only=False
+    )
+
+    class DefaultsWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal, connector=connector):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+        def bound_ledger(self, *, ledger=writable):
+            return ledger
+
+    class KwDefaultsWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        async def advance(self, ctx, checkpoint_id, signal, *, connector=connector):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    def _advance_with_default(ctx, checkpoint_id, signal, connector=connector):
+        from nexa.contracts.run import ScenarioOutcome
+
+        return ScenarioOutcome("succeeded")
+
+    class PartialWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self):
+            self.advance = functools.partial(_advance_with_default, connector=connector)
+
+    class BoundMethodWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, wrapped):
+            self.advance = wrapped.advance
+
+    for wrapped in (
+        DefaultsWrap(),
+        KwDefaultsWrap(),
+        PartialWrap(),
+        BoundMethodWrap(DefaultsWrap()),
+    ):
+        with pytest.raises(ReplayBlocked, match="live write"):
+            wire_offline_replay(
+                settings,
+                scenario_registry={"runtime_check": {"1": wrapped}},
+            )
+        with pytest.raises(ReplayBlocked, match="live write"):
+            build_container(
+                "offline_replay",
+                settings,
+                scenario_registry={"runtime_check": {"1": wrapped}},
+            )

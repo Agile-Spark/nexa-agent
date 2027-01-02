@@ -182,7 +182,7 @@ def build_container(
     write_port = (
         ReplayBlockedWritePort()
         if replay
-        else (biz_write if biz_write is not None else PlaceholderWritePort())
+        else (biz_write if biz_write is not None else FaultInjectableTicketConnector())
     )
     tool_registry = ToolRegistry()
     register_knowledge_tools(tool_registry, None)
@@ -420,7 +420,9 @@ def _class_value_targets(value: Any) -> tuple[Any, ...]:
     if isinstance(value, property):
         return tuple(fn for fn in (value.fget, value.fset, value.fdel) if fn is not None)
     if isinstance(value, types.FunctionType):
-        return (value,) if value.__closure__ else ()
+        if value.__closure__ or value.__defaults__ or value.__kwdefaults__:
+            return (value,)
+        return ()
     return (value,)
 
 
@@ -460,6 +462,9 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
     if method_func is not _MISSING and method_self is not _MISSING and callable(method_func):
         children.append(method_self)
         children.append(method_func)
+    wrapped = getattr(obj, "__wrapped__", _MISSING)
+    if wrapped is not _MISSING:
+        children.append(wrapped)
     closure = getattr(obj, "__closure__", None)
     if closure:
         for cell in closure:
@@ -467,6 +472,12 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
                 children.append(cell.cell_contents)
             except ValueError:
                 continue
+    defaults = getattr(obj, "__defaults__", None)
+    if defaults:
+        children.extend(defaults)
+    kwdefaults = getattr(obj, "__kwdefaults__", None)
+    if isinstance(kwdefaults, Mapping):
+        children.extend(kwdefaults.values())
     data = getattr(obj, "__dict__", None)
     if isinstance(data, dict):
         children.extend(data.values())
@@ -518,6 +529,26 @@ def _writable_checkpoint_backend(obj: Any, seen: set[int] | None = None) -> bool
     return not _has_read_only_transaction(obj)
 
 
+def _is_live_write_adapter(obj: Any) -> bool:
+    if isinstance(
+        obj,
+        (
+            type,
+            types.ModuleType,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    if isinstance(obj, ReplayBlockedWritePort):
+        return False
+    send = getattr(obj, "send", None)
+    lookup = getattr(obj, "lookup", None)
+    return callable(send) and callable(lookup)
+
+
 def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
     if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
         return False
@@ -537,6 +568,8 @@ def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
     if isinstance(
         obj, (PostgresModelRunLedger, PlaceholderWritePort, FaultInjectableTicketConnector)
     ):
+        return True
+    if _is_live_write_adapter(obj):
         return True
     if getattr(obj, "is_production", False) is True:
         return True

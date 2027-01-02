@@ -6,7 +6,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from nexa.composition import NexaSettings
-from nexa.composition.wiring import build_container, wire_offline_replay
+from nexa.composition.wiring import build_container, run_offline_replay, wire_offline_replay
 from nexa.contracts.errors import ReplayBlocked, StaleLease
 from nexa.contracts.run import RunStatus, TransitionCommand
 from nexa.contracts.security import SecurityContext
@@ -84,6 +84,32 @@ def _ledger_row(url: str, operation_id: str):
         ).fetchone()
 
 
+def _runtime_snapshot(url: str):
+    with psycopg.connect(url) as conn:
+        return {
+            "ledger": conn.execute(
+                """SELECT operation_id, status, fencing_token, result_payload
+                   FROM runtime.operation_ledger ORDER BY operation_id"""
+            ).fetchall(),
+            "runs": conn.execute(
+                """SELECT run_id, status, state_version, checkpoint_id, result_payload
+                   FROM runtime.runs ORDER BY run_id"""
+            ).fetchall(),
+            "approvals": conn.execute(
+                """SELECT approval_id, status, target_resource, operation_id
+                   FROM runtime.approvals ORDER BY approval_id"""
+            ).fetchall(),
+            "events": conn.execute("SELECT count(*) FROM runtime.run_events").fetchone()[0],
+        }
+
+
+_LEDGER_TERMINAL = {
+    RunStatus.SUCCEEDED: "succeeded",
+    RunStatus.FAILED: "failed",
+    RunStatus.MANUAL_REVIEW: "manual_review",
+}
+
+
 def _prepare_crash(url: str, connector: FaultInjectableTicketConnector):
     return build_container("worker", NexaSettings(database_url=url), biz_write=connector)
 
@@ -150,9 +176,48 @@ async def test_golden_counterexample_2_crash_then_reconcile(
         old_fence = running.fencing_token
         old_owner = running.lease_owner
         _expire(url, run_id)
+        ledger = PostgresOperationLedgerRepository(url)
+        executor = worker.tool_executor
+        original_execute = executor.execute
+
+        async def execute_while_new_worker_holds_lease(*args, **kwargs):
+            current = await worker.run_store.get_run(TN, run_id)
+            assert current is not None
+            assert current.status is RunStatus.RUNNING
+            assert current.lease_owner == "worker-2"
+            with pytest.raises(StaleLease):
+                await ledger.update_status(
+                    tenant_id=TN,
+                    operation_id=operation_id,
+                    lease_owner=old_owner or "worker-1",
+                    fencing_token=old_fence,
+                    expected_statuses=(
+                        "in_flight",
+                        "unknown",
+                        "succeeded",
+                        "failed",
+                        "manual_review",
+                    ),
+                    next_status="succeeded",
+                )
+            with pytest.raises(StaleLease):
+                await worker.run_store.commit_transition(
+                    TransitionCommand(
+                        TN,
+                        run_id,
+                        current.state_version,
+                        old_owner or "worker-1",
+                        old_fence,
+                        RunStatus.SUCCEEDED,
+                    )
+                )
+            return await original_execute(*args, **kwargs)
+
+        executor.execute = execute_while_new_worker_holds_lease
         reconciling = await worker.run_service.advance_run(
             TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
         )
+        executor.execute = original_execute
         assert connector.send_count == 1
         assert reconciling.status is RunStatus.RECONCILING
         assert reconciling.enqueued_job_id is not None
@@ -162,31 +227,22 @@ async def test_golden_counterexample_2_crash_then_reconcile(
             TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
         )
         assert done.status is expected
+        assert connector.send_count == 1
+        assert _ledger_row(url, operation_id)[0] == _LEDGER_TERMINAL[expected]
         if supports_lookup:
             assert connector.lookup_count == 1
         else:
             assert connector.lookup_count == 0
-        ledger = PostgresOperationLedgerRepository(url)
-        with pytest.raises(StaleLease):
-            await ledger.update_status(
-                tenant_id=TN,
-                operation_id=operation_id,
-                lease_owner=old_owner or "worker-1",
-                fencing_token=old_fence,
-                expected_statuses=("in_flight", "unknown", "succeeded", "failed", "manual_review"),
-                next_status="succeeded",
-            )
-        with pytest.raises(StaleLease):
-            await worker.run_store.commit_transition(
-                TransitionCommand(
-                    TN,
-                    run_id,
-                    queued.new_state_version,
-                    old_owner or "worker-1",
-                    old_fence,
-                    RunStatus.SUCCEEDED,
-                )
-            )
+        send_before = connector.send_count
+        lookup_before = connector.lookup_count
+        before = _runtime_snapshot(url)
+        report = await run_offline_replay(
+            NexaSettings(database_url=url), tenant_id=TN, run_id=run_id
+        )
+        assert report["outcome_kind"] == expected.value
+        assert connector.send_count == send_before
+        assert connector.lookup_count == lookup_before
+        assert _runtime_snapshot(url) == before
 
 
 async def test_offline_replay_rejects_live_connector_and_does_not_write(migrated_temp_db):

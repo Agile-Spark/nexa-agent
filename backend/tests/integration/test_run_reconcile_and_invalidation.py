@@ -124,6 +124,75 @@ async def test_reconcile_outcome_enqueues_and_acquire_lease_accepts_reconciling(
         assert leased.lease_owner == "worker-2"
 
 
+async def test_sweeper_recovers_reconciling_orphan_job_and_expired_lease(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    worker = build_container(
+        "worker",
+        NexaSettings(database_url=url),
+        scenario_registry={"reconcile_probe": {"1": _ReconcileScenario()}},
+    )
+    runtime = worker.worker_runtime
+    async with runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="reconcile_probe", input_payload={"text": "saved"}
+        )
+        run_id = created.run.run_id
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert reconciling.enqueued_job_id is not None
+        worker_id = await runtime.app.job_manager.register_worker()
+        claimed = None
+        for _ in range(8):
+            job = await runtime.app.job_manager.fetch_job(["interactive"], worker_id)
+            if job is None:
+                break
+            if job.id == reconciling.enqueued_job_id:
+                claimed = job
+                break
+        assert claimed is not None
+        assert claimed.id == reconciling.enqueued_job_id
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None
+        assert run.status is RunStatus.RECONCILING
+        assert run.lease_owner is None
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.procrastinate_workers
+                   SET last_heartbeat=clock_timestamp()-interval '2 minutes' WHERE id=%s""",
+                (worker_id,),
+            )
+            job = conn.execute(
+                "SELECT status, worker_id FROM runtime.procrastinate_jobs WHERE id=%s",
+                (claimed.id,),
+            ).fetchone()
+        assert job[0] == "doing"
+        swept = await worker.lease_sweeper.sweep_once()
+        assert swept.stalled_recovered >= 1
+        with psycopg.connect(url) as conn:
+            recovered = conn.execute(
+                "SELECT status FROM runtime.procrastinate_jobs WHERE id=%s",
+                (claimed.id,),
+            ).fetchone()[0]
+        assert recovered == "todo"
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.status is RunStatus.RECONCILING
+        leased = await worker.run_store.acquire_lease(TN, run_id, "worker-2", 30, run.state_version)
+        assert leased.status is RunStatus.RUNNING
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.runs
+                   SET status='reconciling',
+                       lease_until=clock_timestamp()-interval '1 second'
+                   WHERE tenant_id=%s AND run_id=%s""",
+                (TN, run_id),
+            )
+        expired = await worker.lease_sweeper.sweep_once()
+        assert expired.expired_requeued >= 1
+
+
 async def test_invalidation_commits_with_new_approval_and_rolls_back_on_hook(migrated_temp_db):
     url = migrated_temp_db
     _seed(url)

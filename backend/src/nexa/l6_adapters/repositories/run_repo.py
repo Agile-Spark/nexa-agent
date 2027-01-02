@@ -852,7 +852,7 @@ class PostgresRunRepository:
         async with self._conn() as conn:
             rows = await (
                 await conn.execute(
-                    "SELECT tenant_id,run_id,status,state_version,fencing_token FROM runtime.runs WHERE status='running' AND lease_until < clock_timestamp()"
+                    "SELECT tenant_id,run_id,status,state_version,fencing_token FROM runtime.runs WHERE status IN ('running', 'reconciling') AND lease_until < clock_timestamp()"
                 )
             ).fetchall()
             return tuple(

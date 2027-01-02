@@ -26,7 +26,6 @@ from tests.integration.test_nexa_knowledge_qa import (
 from tests.integration.test_nexa_knowledge_qa import KB as KNOWLEDGE_KB
 
 from nexa.composition import NexaSettings
-from nexa.composition.container import PlaceholderWritePort
 from nexa.composition.wiring import run_offline_replay, wire_offline_replay, wire_worker
 from nexa.contracts.errors import (
     ActiveReferencesError,
@@ -636,8 +635,10 @@ async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_
     assert _table_snapshot(url) == before
 
     production_calls = {"send": 0, "lookup": 0}
-    original_send = PlaceholderWritePort.send
-    original_lookup = PlaceholderWritePort.lookup
+    live_preview = wire_worker(NexaSettings(database_url=url))
+    write_cls = type(live_preview.biz_write)
+    original_send = write_cls.send
+    original_lookup = write_cls.lookup
 
     async def counted_send(self, ctx, operation_id, target_resource, payload):
         production_calls["send"] += 1
@@ -647,8 +648,8 @@ async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_
         production_calls["lookup"] += 1
         return await original_lookup(self, ctx, operation_id)
 
-    monkeypatch.setattr(PlaceholderWritePort, "send", counted_send)
-    monkeypatch.setattr(PlaceholderWritePort, "lookup", counted_lookup)
+    monkeypatch.setattr(write_cls, "send", counted_send)
+    monkeypatch.setattr(write_cls, "lookup", counted_lookup)
 
     class SendProbe:
         scene_id = "runtime_check"
