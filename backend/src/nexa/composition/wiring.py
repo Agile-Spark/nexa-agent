@@ -4,7 +4,7 @@ from __future__ import annotations
 import functools
 import sys
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -19,10 +19,16 @@ from ..contracts.model import ModelDeploymentSpec
 from ..contracts.ports.model_gateway import ModelGatewayPort, RunLedgerHook
 from ..contracts.run import Scenario
 from ..l5_model_gateway import ModelGateway, ModelHook, ModelRouter
+from ..l3_scenarios.catalog.business_ops import BusinessOpsScenario
 from ..l3_scenarios.catalog.general_chat import GeneralChatScenario
 from ..l3_scenarios.catalog.knowledge_qa import KnowledgeQAScenario
 from ..l4_capabilities.knowledge.service import KnowledgeService
-from ..l4_capabilities.tools import ToolExecutor, ToolRegistry, register_knowledge_tools
+from ..l4_capabilities.tools import (
+    ToolExecutor,
+    ToolRegistry,
+    register_business_write_tools,
+    register_knowledge_tools,
+)
 from ..x1_governance.audit.service import AuditService
 from ..l3_scenarios.controlled import ControlledScenario
 from ..l6_adapters.checkpointer import DeferredPostgresSaver
@@ -33,6 +39,8 @@ from ..l6_adapters.db.alembic_runner import require_alembic_head as require_alem
 from ..l6_adapters.db.baseline import verify_db_baseline as verify_db_baseline
 from ..l6_adapters.repositories.control_repo import PostgresControlRepository
 from ..l6_adapters.repositories.model_ledger import PostgresModelRunLedger
+from ..l6_adapters.connectors import FaultInjectableTicketConnector
+from ..l6_adapters.repositories.operation_ledger_repo import PostgresOperationLedgerRepository
 from ..l6_adapters.repositories.run_repo import PostgresRunRepository
 from ..l2_application.admin import KBService, ReleaseService
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
@@ -131,10 +139,14 @@ def build_container(
     legacy_schema: str | None = None,
     chat_schema: str | None = None,
     scenario_registry: Mapping[str, Mapping[str, Scenario]] | None = None,
+    biz_write=None,
 ) -> AppContainer:
     settings = settings or NexaSettings.from_env()
     if legacy_schema is not None:
         settings = replace(settings, default_tenant_id=_LEGACY_DATA_TENANT_ID)
+    replay = role == "offline_replay"
+    if replay and biz_write is not None and type(biz_write) is not ReplayBlockedWritePort:
+        raise ReplayBlocked("offline replay refuses live write connectors")
     # Existing tests monkeypatch build_model_gateway(settings); only replay needs the extra flag.
     model_gateway = (
         build_model_gateway(settings, disable_ledger=True)
@@ -142,7 +154,6 @@ def build_container(
         else build_model_gateway(settings)
     )
     store = policy = governance = None
-    replay = role == "offline_replay"
     audit_log = NoOpAuditLogPort() if replay else None
     if settings.database_url:
         store = PostgresControlRepository(
@@ -167,6 +178,19 @@ def build_container(
     run_store = job_queue = session_service = run_service = event_relay = lease_sweeper = (
         worker_runtime
     ) = pool = None
+    operation_ledger = None
+    write_port = (
+        ReplayBlockedWritePort()
+        if replay
+        else (
+            biz_write
+            if biz_write is not None
+            else FaultInjectableTicketConnector(missing_as_not_accepted=False)
+        )
+    )
+    tool_registry = ToolRegistry()
+    register_knowledge_tools(tool_registry, None)
+    tool_executor = None
     if settings.database_url and role in {"api", "worker", "offline_replay"}:
         settings.validate_runtime()
         if not replay:
@@ -192,6 +216,9 @@ def build_container(
             chat_schema=chat_schema,
             chat_tenant_id=settings.default_tenant_id,
         )
+        operation_ledger = PostgresOperationLedgerRepository(
+            settings.database_url, pool=pool, read_only=replay
+        )
         session_service = SessionService(run_store)
         event_relay = EventRelay(run_store, max_attempts=settings.event_relay_max_attempts)
         if settings.knowledge_schema:
@@ -216,11 +243,23 @@ def build_container(
                 audit=None if replay else AuditService(store),
                 control_store=store,
             )
+        tool_registry = ToolRegistry()
+        register_knowledge_tools(tool_registry, knowledge)
+        register_business_write_tools(tool_registry, write_port)
+        tool_audit = AuditService(audit_log) if replay and audit_log is not None else None
+        if policy and store:
+            tool_executor = ToolExecutor(
+                tool_registry,
+                policy,
+                tool_audit if replay else AuditService(store),
+                operation_ledger=operation_ledger,
+            )
         if scenario_registry is None:
             scenarios = (
                 ControlledScenario(saver),
                 GeneralChatScenario(model_gateway, saver, model=settings.chat_model),
                 KnowledgeQAScenario(knowledge, model_gateway, saver, model=settings.chat_model),
+                BusinessOpsScenario(tool_executor, saver),
             )
             scenario_registry = {
                 scenario.scene_id: {scenario.scene_version: scenario} for scenario in scenarios
@@ -252,21 +291,23 @@ def build_container(
             worker_runtime = WorkerRuntime(
                 job_queue, pool, run_service, lease_sweeper, event_relay, settings
             )
-    tool_registry = ToolRegistry()
-    register_knowledge_tools(tool_registry, knowledge)
-    tool_audit = AuditService(audit_log) if replay and audit_log is not None else None
-    tool_executor = None
-    if policy and store:
-        tool_executor = ToolExecutor(
-            tool_registry,
-            policy,
-            tool_audit if replay else AuditService(store),
-        )
+    if tool_executor is None:
+        tool_registry = ToolRegistry()
+        register_knowledge_tools(tool_registry, knowledge)
+        register_business_write_tools(tool_registry, write_port)
+        tool_audit = AuditService(audit_log) if replay and audit_log is not None else None
+        if policy and store:
+            tool_executor = ToolExecutor(
+                tool_registry,
+                policy,
+                tool_audit if replay else AuditService(store),
+                operation_ledger=operation_ledger,
+            )
     return AppContainer(
         role,
         settings,
         PlaceholderReadPort(),
-        ReplayBlockedWritePort() if replay else PlaceholderWritePort(),
+        write_port,
         knowledge=knowledge,
         model_gateway=model_gateway,
         control_store=store,
@@ -285,6 +326,7 @@ def build_container(
         worker_runtime=worker_runtime,
         run_pool=pool,
         chat_compat=run_store.chat_compat if run_store else None,
+        operation_ledger=operation_ledger,
         tool_registry=tool_registry,
         tool_executor=tool_executor,
     )
@@ -296,16 +338,20 @@ def wire_api(settings=None, *, clock=None, legacy_schema=None, chat_schema=None)
     )
 
 
-def wire_worker(settings=None, *, scenario_registry=None):
-    return build_container("worker", settings, scenario_registry=scenario_registry)
+def wire_worker(settings=None, *, scenario_registry=None, biz_write=None):
+    return build_container(
+        "worker", settings, scenario_registry=scenario_registry, biz_write=biz_write
+    )
 
 
 def wire_cli(settings=None):
     return build_container("cli", settings)
 
 
-def wire_offline_replay(settings=None, *, scenario_registry=None):
-    return build_container("offline_replay", settings, scenario_registry=scenario_registry)
+def wire_offline_replay(settings=None, *, scenario_registry=None, biz_write=None):
+    return build_container(
+        "offline_replay", settings, scenario_registry=scenario_registry, biz_write=biz_write
+    )
 
 
 _LIVE_WALK_SKIP_MODULES = (
@@ -322,7 +368,8 @@ _LIVE_WALK_SKIP_MODULES = (
 _MISSING = object()
 _SKIP_SLOT_NAMES = frozenset({"__dict__", "__weakref__"})
 _READ_ONLY_TX_OPTION = "default_transaction_read_only=on"
-_PURE_CLASS_METADATA = (str, bytes, int, float, bool, type(None), type)
+_PURE_CLASS_METADATA = (str, bytes, bytearray, int, float, bool, type(None), type)
+_ATOMIC_CONTAINERS = (str, bytes, bytearray, memoryview)
 _SKIP_CLASS_DESCRIPTORS = (
     types.MemberDescriptorType,
     types.GetSetDescriptorType,
@@ -378,8 +425,34 @@ def _class_value_targets(value: Any) -> tuple[Any, ...]:
     if isinstance(value, property):
         return tuple(fn for fn in (value.fget, value.fset, value.fdel) if fn is not None)
     if isinstance(value, types.FunctionType):
-        return (value,) if value.__closure__ else ()
+        if _callable_needs_scan(value):
+            return (value,)
+        return ()
+    if callable(value) and (
+        getattr(value, "__wrapped__", None) is not None
+        or getattr(value, "__func__", None) is not None
+    ):
+        return (value,)
     return (value,)
+
+
+def _callable_needs_scan(value: Any) -> bool:
+    seen: set[int] = set()
+    current = value
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            getattr(current, "__closure__", None)
+            or getattr(current, "__defaults__", None)
+            or getattr(current, "__kwdefaults__", None)
+            or getattr(current, "__wrapped__", _MISSING) is not _MISSING
+        ):
+            return True
+        nxt = getattr(current, "__wrapped__", None)
+        if nxt is None:
+            nxt = getattr(current, "__func__", None)
+        current = nxt if nxt is not None else None
+    return False
 
 
 def _class_bound_dependencies(cls: type) -> tuple[Any, ...]:
@@ -406,18 +479,22 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
     if isinstance(obj, Mapping):
         children.extend(tuple(obj.keys()))
         children.extend(tuple(obj.values()))
-    if isinstance(obj, (list, tuple, set, frozenset)):
+    elif isinstance(obj, (Sequence, AbstractSet)) and not isinstance(obj, _ATOMIC_CONTAINERS):
         children.extend(tuple(obj))
     if isinstance(obj, functools.partial):
         children.append(obj.func)
         children.extend(obj.args)
         if obj.keywords:
             children.extend(obj.keywords.values())
-    method_func = getattr(obj, "__func__", _MISSING)
     method_self = getattr(obj, "__self__", _MISSING)
-    if method_func is not _MISSING and method_self is not _MISSING and callable(method_func):
+    if method_self is not _MISSING and method_self is not None:
         children.append(method_self)
+    method_func = getattr(obj, "__func__", _MISSING)
+    if method_func is not _MISSING and method_func is not None:
         children.append(method_func)
+    wrapped = getattr(obj, "__wrapped__", _MISSING)
+    if wrapped is not _MISSING:
+        children.append(wrapped)
     closure = getattr(obj, "__closure__", None)
     if closure:
         for cell in closure:
@@ -425,6 +502,12 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
                 children.append(cell.cell_contents)
             except ValueError:
                 continue
+    defaults = getattr(obj, "__defaults__", None)
+    if defaults:
+        children.extend(defaults)
+    kwdefaults = getattr(obj, "__kwdefaults__", None)
+    if isinstance(kwdefaults, Mapping):
+        children.extend(kwdefaults.values())
     data = getattr(obj, "__dict__", None)
     if isinstance(data, dict):
         children.extend(data.values())
@@ -476,8 +559,62 @@ def _writable_checkpoint_backend(obj: Any, seen: set[int] | None = None) -> bool
     return not _has_read_only_transaction(obj)
 
 
+def _is_explicit_read_only_ledger(obj: Any) -> bool:
+    if isinstance(obj, PostgresOperationLedgerRepository):
+        return bool(obj._read_only)
+    if getattr(obj, "_read_only", None) is True or getattr(obj, "read_only", None) is True:
+        return True
+    return False
+
+
+def _is_writable_operation_ledger(obj: Any) -> bool:
+    if isinstance(
+        obj,
+        (
+            type,
+            types.ModuleType,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    if _is_explicit_read_only_ledger(obj):
+        return False
+    module = getattr(type(obj), "__module__", "") or ""
+    if module.startswith("unittest.mock"):
+        return False
+    return all(
+        callable(getattr(obj, name, None))
+        for name in ("get_operation", "reserve_once", "update_status")
+    )
+
+
+def _is_live_write_adapter(obj: Any) -> bool:
+    if isinstance(
+        obj,
+        (
+            type,
+            types.ModuleType,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    if type(obj) is ReplayBlockedWritePort:
+        return False
+    if isinstance(obj, ReplayBlockedWritePort):
+        return True
+    send = getattr(obj, "send", None)
+    lookup = getattr(obj, "lookup", None)
+    return callable(send) and callable(lookup)
+
+
 def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
-    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+    if obj is None or isinstance(obj, (str, bytes, bytearray, int, float, bool)):
         return False
     seen = seen if seen is not None else set()
     ident = id(obj)
@@ -492,7 +629,15 @@ def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
     module = getattr(type(obj), "__module__", "") or ""
     if module.startswith(_LIVE_WALK_SKIP_MODULES):
         return False
-    if isinstance(obj, (PostgresModelRunLedger, PlaceholderWritePort)):
+    if isinstance(
+        obj, (PostgresModelRunLedger, PlaceholderWritePort, FaultInjectableTicketConnector)
+    ):
+        return True
+    if _is_live_write_adapter(obj):
+        return True
+    if getattr(obj, "is_production", False) is True:
+        return True
+    if _is_writable_operation_ledger(obj):
         return True
     if isinstance(obj, ModelGateway) and obj._ledger._hook is not None:
         return True

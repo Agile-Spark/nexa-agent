@@ -31,6 +31,8 @@ class ApprovalHook:
                 "arguments": payload.arguments,
                 "reason": payload.reason,
                 "expires_at": payload.expires_at,
+                "supersedes_approval_id": payload.supersedes_approval_id,
+                "supersedes_status": payload.supersedes_status,
             }
         if (
             not isinstance(payload, Mapping)
@@ -42,14 +44,24 @@ class ApprovalHook:
         fields = {key: payload.get(key) for key in keys}
         arguments, reason = payload.get("arguments"), payload.get("reason")
         expires_at = payload.get("expires_at")
+        supersedes_approval_id = payload.get("supersedes_approval_id")
+        supersedes_status = payload.get("supersedes_status", "invalidated")
         if (
             not all(isinstance(value, str) and value.strip() for value in fields.values())
             or not isinstance(arguments, Mapping)
             or (reason is not None and not isinstance(reason, str))
+            or (
+                supersedes_approval_id is not None
+                and (
+                    not isinstance(supersedes_approval_id, str)
+                    or not supersedes_approval_id.strip()
+                )
+            )
+            or supersedes_status not in ("invalidated", "expired")
         ):
             raise ApprovalMismatch("invalid approval interrupt")
         try:
-            for value in (*fields.values(), interrupt_id, reason):
+            for value in (*fields.values(), interrupt_id, reason, supersedes_approval_id):
                 if value is not None:
                     validate_persistable_string(value)
             arguments = dict(arguments)
@@ -67,6 +79,8 @@ class ApprovalHook:
             reason=reason,
             expires_at=expires_at,
             interrupt_id=interrupt_id,
+            supersedes_approval_id=supersedes_approval_id,
+            supersedes_status=supersedes_status,
         )
 
     def resume_payload(

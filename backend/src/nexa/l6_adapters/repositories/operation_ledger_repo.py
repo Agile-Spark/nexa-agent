@@ -89,8 +89,12 @@ class PostgresOperationLedgerRepository:
             raise ReplayBlocked("operation ledger is read-only")
 
     @staticmethod
-    def _assert_payload(existing: OperationRecord, req: ReserveOperationRequest) -> None:
-        if any(getattr(existing, field) != getattr(req, field) for field in _PAYLOAD_FIELDS):
+    def _payload_matches(existing: OperationRecord, req: ReserveOperationRequest) -> bool:
+        return all(getattr(existing, field) == getattr(req, field) for field in _PAYLOAD_FIELDS)
+
+    @classmethod
+    def _assert_payload(cls, existing: OperationRecord, req: ReserveOperationRequest) -> None:
+        if not cls._payload_matches(existing, req):
             raise ApprovalMismatch(
                 "operation id payload conflict",
                 detail={
@@ -128,6 +132,22 @@ class PostgresOperationLedgerRepository:
                 )
             ).fetchone()
             return self._record_from_row(row) if row else None
+
+    async def get_approval_binding(
+        self, tenant_id: str, approval_id: str
+    ) -> tuple[str, bool] | None:
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(
+                    """SELECT status, (expires_at <= clock_timestamp()) AS expired
+                       FROM runtime.approvals
+                       WHERE tenant_id=%s AND approval_id=%s""",
+                    (tenant_id, approval_id),
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            return str(row["status"]), bool(row["expired"])
 
     async def _peek_operation(
         self, conn: AsyncConnection[DictRow], tenant_id: str, operation_id: str
@@ -260,15 +280,23 @@ class PostgresOperationLedgerRepository:
             return None
         # Evaluate expiry only after the row lock is held. Expressions in the
         # locking SELECT can retain the pre-wait clock_timestamp() snapshot.
+        return await self._with_approval_expiry(conn, req.tenant_id, row)
+
+    async def _with_approval_expiry(
+        self,
+        conn: AsyncConnection[DictRow],
+        tenant_id: str,
+        approval: Mapping[str, Any],
+    ) -> dict[str, Any]:
         expiry = await (
             await conn.execute(
                 """SELECT (expires_at > clock_timestamp()) AS not_expired
                    FROM runtime.approvals
                    WHERE tenant_id=%s AND approval_id=%s""",
-                (req.tenant_id, row["approval_id"]),
+                (tenant_id, approval["approval_id"]),
             )
         ).fetchone()
-        locked = dict(row)
+        locked = dict(approval)
         locked["not_expired"] = bool(expiry["not_expired"]) if expiry is not None else False
         return locked
 
@@ -308,6 +336,60 @@ class PostgresOperationLedgerRepository:
         if approval["operation_id"] != req.operation_id:
             raise self._approval_mismatch("operation_id_mismatch", approval["approval_id"])
         return approval["approval_id"]
+
+    async def _remap_occupied_foreign_operation(
+        self,
+        conn: AsyncConnection[DictRow] | None,
+        existing: OperationRecord,
+        req: ReserveOperationRequest,
+        run_row: Mapping[str, Any],
+        *,
+        approval: Mapping[str, Any] | None = None,
+        approval_loaded: bool = False,
+    ) -> ApprovalMismatch | None:
+        # A foreign row occupying this operation_id must not outrank the current
+        # run's approval binding. Consumed approvals stay consumed and the
+        # original operation is reconciled; unconsumed approvals reapprove.
+        if existing.run_id == req.run_id or not req.require_approval:
+            return None
+        if not approval_loaded:
+            if conn is None:
+                approval = await self._read_approval(req)
+            else:
+                approval = await self._lock_approval(conn, req)
+        if approval is None or approval["run_id"] != req.run_id:
+            return None
+        if approval["status"] != "approved":
+            return self._approval_mismatch("approval_not_approved", approval["approval_id"])
+        try:
+            self._validate_approval(approval, req, run_row)
+        except ApprovalMismatch as exc:
+            return exc
+        return None
+
+    async def _read_approval(self, req: ReserveOperationRequest) -> Mapping[str, Any] | None:
+        async with self._conn() as conn:
+            if req.approval_id:
+                row = await (
+                    await conn.execute(
+                        """SELECT * FROM runtime.approvals
+                           WHERE tenant_id=%s AND approval_id=%s""",
+                        (req.tenant_id, req.approval_id),
+                    )
+                ).fetchone()
+            else:
+                row = await (
+                    await conn.execute(
+                        """SELECT * FROM runtime.approvals
+                           WHERE tenant_id=%s AND run_id=%s AND operation_id=%s
+                           ORDER BY created_at DESC
+                           LIMIT 1""",
+                        (req.tenant_id, req.run_id, req.operation_id),
+                    )
+                ).fetchone()
+            if row is None:
+                return None
+            return await self._with_approval_expiry(conn, req.tenant_id, row)
 
     async def _consume_approval(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest, approval_id: str
@@ -369,41 +451,50 @@ class PostgresOperationLedgerRepository:
     async def _reserve_in_tx(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
     ) -> ReserveOperationResult:
-        # Lock order is always Run, then ledger, then approval. Re-check the
-        # live lease with clock_timestamp() after any wait and immediately
-        # before consuming, inserting, or returning an existing decision.
+        # Lock order is always Run, then approval (when required), then ledger.
+        # Occupied-id remap must not take the ledger row before the approval
+        # row. Re-check the live lease with clock_timestamp() after any wait
+        # and immediately before consuming, inserting, or returning a decision.
         run_row = self._raise_if_stale(
             await self._lock_run(conn, req.tenant_id, req.run_id, exclusive=False),
             req.lease_owner,
             req.fencing_token,
         )
-        existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
-        if existing is not None:
-            await self._revalidate_lease(
-                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
-            )
-            return self._existing_result(existing, req)
         consumed_approval_id = None
+        approval = None
+        approval_loaded = False
         if req.require_approval:
             approval = await self._lock_approval(conn, req)
-            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            approval_loaded = True
             run_row = await self._revalidate_lease(
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
-            if existing is not None:
-                return self._existing_result(existing, req)
+        existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+        run_row = await self._revalidate_lease(
+            conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+        )
+        # Ledger FOR UPDATE can wait until the approval expires. Re-check
+        # clock_timestamp() after that wait before remapping or validating.
+        if approval_loaded and approval is not None:
+            approval = await self._with_approval_expiry(conn, req.tenant_id, approval)
+        if existing is not None:
+            remapped = await self._remap_occupied_foreign_operation(
+                conn,
+                existing,
+                req,
+                run_row,
+                approval=approval,
+                approval_loaded=approval_loaded,
+            )
+            if remapped is not None:
+                raise remapped
+            return self._existing_result(existing, req)
+        if req.require_approval:
             consumed_approval_id = self._validate_approval(approval, req, run_row)
             await self._revalidate_lease(
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
             await self._consume_approval(conn, req, consumed_approval_id)
-        else:
-            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
-            await self._revalidate_lease(
-                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
-            )
-            if existing is not None:
-                return self._existing_result(existing, req)
         await self._revalidate_lease(
             conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
         )
@@ -434,6 +525,15 @@ class PostgresOperationLedgerRepository:
             existing = await self.get_operation(req.tenant_id, req.operation_id)
             await self._assert_request_lease(req)
             if existing is not None:
+                run_row = {"principal_id": req.principal_id}
+                remapped = await self._remap_occupied_foreign_operation(
+                    None, existing, req, run_row
+                )
+                # Approval read can wait on a table lock until the lease
+                # expires. Recheck after that wait on every conflict path.
+                await self._assert_request_lease(req)
+                if remapped is not None:
+                    raise remapped
                 return self._existing_result(existing, req)
             raise VersionConflict(
                 "logical_step already reserved",

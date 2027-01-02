@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from nexa.contracts.errors import (
     ApprovalMismatch,
     AuthorizationError,
+    ControlStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
@@ -24,6 +25,7 @@ from nexa.contracts.ports.runstore import OperationLedgerPort
 from nexa.contracts.run import LeaseToken, canonical_digest
 from nexa.contracts.security import SecurityContext
 from nexa.contracts.tool import (
+    OperationRecord,
     ReconcileDecision,
     ReserveDecision,
     ReserveOperationRequest,
@@ -40,6 +42,16 @@ logger = logging.getLogger(__name__)
 
 _WRITE_MODES = Literal["live", "resume", "offline_replay"]
 _RECONCILE_STATUSES = ("intent", "in_flight", "unknown")
+RECONCILE_REASON_KEY = "_nexa_reconcile_reason"
+RECONCILE_RESULT_UNCONFIRMED = "reconcile_result_unconfirmed"
+_CANONICAL_RECONCILE_REASONS = frozenset(
+    {
+        "manual_review_required",
+        "lookup_unsupported",
+        "write_operation_failed",
+        "write_not_accepted",
+    }
+)
 
 
 class ToolExecutor:
@@ -67,6 +79,7 @@ class ToolExecutor:
         write_plan: WritePlan | None = None,
         approval_id: str | None = None,
         lease: LeaseToken | None = None,
+        run_id: str | None = None,
     ) -> Mapping[str, Any] | ToolWriteResult:
         action = f"tool:execute:{tool_name}"
         resource = target_resource or f"tool:{tool_name}"
@@ -90,6 +103,7 @@ class ToolExecutor:
                 write_plan=write_plan,
                 approval_id=approval_id,
                 lease=lease,
+                run_id=run_id,
                 action=action,
                 audit_fields=audit_fields,
             )
@@ -165,20 +179,100 @@ class ToolExecutor:
         spec_name: str,
         spec_version: str,
         *,
+        operation: OperationRecord | None = None,
         result_payload: Mapping[str, Any] | None = None,
         provider_ref: str | None = None,
         reason: str | None = None,
     ) -> ToolWriteResult:
         return ToolWriteResult(
             status=status,
-            operation_id=write_plan.operation_id,
-            logical_step=write_plan.logical_step,
-            tool_name=spec_name,
-            tool_version=spec_version,
-            target_resource=write_plan.target_resource,
+            operation_id=write_plan.operation_id if operation is None else operation.operation_id,
+            logical_step=write_plan.logical_step if operation is None else operation.logical_step,
+            tool_name=spec_name if operation is None else operation.tool_name,
+            tool_version=spec_version if operation is None else operation.tool_version,
+            target_resource=(
+                write_plan.target_resource if operation is None else operation.target_resource
+            ),
             result_payload=result_payload,
             provider_ref=provider_ref,
             reason=reason,
+        )
+
+    async def committed_operation(
+        self, tenant_id: str, operation_id: str
+    ) -> OperationRecord | None:
+        if self._operation_ledger is None:
+            return None
+        return await self._operation_ledger.get_operation(tenant_id, operation_id)
+
+    async def approval_binding(
+        self, tenant_id: str, approval_id: str | None
+    ) -> tuple[str, bool] | None:
+        if not approval_id or self._operation_ledger is None:
+            return None
+        reader = getattr(self._operation_ledger, "get_approval_binding", None)
+        if not callable(reader):
+            return None
+        return await reader(tenant_id, approval_id)
+
+    @staticmethod
+    def stored_reconcile_reason(payload: Mapping[str, Any] | None) -> str | None:
+        if not isinstance(payload, Mapping):
+            return None
+        reason = payload.get(RECONCILE_REASON_KEY)
+        if isinstance(reason, str) and reason in _CANONICAL_RECONCILE_REASONS:
+            return reason
+        return None
+
+    @staticmethod
+    def payload_with_reconcile_reason(
+        payload: Mapping[str, Any] | None, reason: str
+    ) -> dict[str, Any]:
+        data = dict(payload) if payload is not None else {}
+        data[RECONCILE_REASON_KEY] = reason
+        return data
+
+    async def _persist_reconcile_status(self, **kwargs: Any) -> OperationRecord:
+        if self._operation_ledger is None:
+            raise ToolExecutionForbiddenError("Write tools are not assembled for execution.")
+        try:
+            return await self._operation_ledger.update_status(**kwargs)
+        except StaleLease:
+            raise
+        except ControlStoreUnavailableError as exc:
+            current = None
+            try:
+                current = await self._operation_ledger.get_operation(
+                    kwargs["tenant_id"], kwargs["operation_id"]
+                )
+            except Exception:
+                current = None
+            if current is not None and current.status == kwargs.get("next_status"):
+                raise
+            raise ControlStoreUnavailableError(
+                "operation ledger unavailable",
+                detail={"reason": RECONCILE_RESULT_UNCONFIRMED},
+            ) from exc
+
+    @staticmethod
+    def _reconcile_result(
+        decision: ReconcileDecision,
+        operation: OperationRecord,
+        *,
+        reason: str | None = None,
+        provider_ref: str | None = None,
+        result_payload: Mapping[str, Any] | None = None,
+    ) -> ToolReconcileResult:
+        return ToolReconcileResult(
+            decision,
+            operation.operation_id,
+            provider_ref=operation.provider_ref if provider_ref is None else provider_ref,
+            result_payload=(operation.result_payload if result_payload is None else result_payload),
+            reason=reason,
+            logical_step=operation.logical_step,
+            tool_name=operation.tool_name,
+            tool_version=operation.tool_version,
+            target_resource=operation.target_resource,
         )
 
     async def _safe_audit(
@@ -201,6 +295,13 @@ class ToolExecutor:
     def _assert_lease_tenant(self, ctx: SecurityContext, lease: LeaseToken) -> None:
         if lease.tenant_id != ctx.tenant_id:
             raise StaleLease("stale lease or fencing token")
+
+    @staticmethod
+    def _replay_owns_record(
+        record_run_id: str, *, lease: LeaseToken | None, run_id: str | None
+    ) -> bool:
+        expected = {value for value in (run_id, None if lease is None else lease.run_id) if value}
+        return len(expected) == 1 and record_run_id in expected
 
     async def _assert_active_lease(self, ctx: SecurityContext, lease: LeaseToken) -> None:
         self._assert_lease_tenant(ctx, lease)
@@ -256,6 +357,7 @@ class ToolExecutor:
         write_plan: WritePlan | None,
         approval_id: str | None,
         lease: LeaseToken | None,
+        run_id: str | None,
         action: str,
         audit_fields: dict[str, Any],
     ) -> ToolWriteResult:
@@ -277,6 +379,7 @@ class ToolExecutor:
                     audit_fields,
                     target_resource=target_resource,
                     lease=lease,
+                    run_id=run_id,
                 )
             if (
                 self._operation_ledger is None
@@ -360,6 +463,7 @@ class ToolExecutor:
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=reserved.operation,
                     result_payload=reserved.operation.result_payload,
                     provider_ref=reserved.operation.provider_ref,
                 )
@@ -370,6 +474,8 @@ class ToolExecutor:
                         write_plan,
                         spec.name,
                         spec.version,
+                        operation=reserved.operation,
+                        result_payload=reserved.operation.result_payload,
                         reason="already_manual_review",
                     )
                 return self._write_result(
@@ -377,6 +483,7 @@ class ToolExecutor:
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=reserved.operation,
                     reason=f"existing_{reserved.operation.status}",
                 )
             await self._assert_active_lease(ctx, lease)
@@ -387,8 +494,9 @@ class ToolExecutor:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                unknown = None
                 try:
-                    await self._operation_ledger.update_status(
+                    unknown = await self._operation_ledger.update_status(
                         tenant_id=ctx.tenant_id,
                         operation_id=write_plan.operation_id,
                         lease_owner=lease.owner_id,
@@ -415,18 +523,57 @@ class ToolExecutor:
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=unknown,
                     reason="write_outcome_unknown",
                 )
-            updated = await self._operation_ledger.update_status(
-                tenant_id=ctx.tenant_id,
-                operation_id=write_plan.operation_id,
-                lease_owner=lease.owner_id,
-                fencing_token=lease.fencing_token,
-                expected_statuses=("in_flight",),
-                next_status="succeeded",
-                provider_ref=outcome.provider_ref,
-                result_payload=outcome.result_payload,
-            )
+            try:
+                updated = await self._operation_ledger.update_status(
+                    tenant_id=ctx.tenant_id,
+                    operation_id=write_plan.operation_id,
+                    lease_owner=lease.owner_id,
+                    fencing_token=lease.fencing_token,
+                    expected_statuses=("in_flight",),
+                    next_status="succeeded",
+                    provider_ref=outcome.provider_ref,
+                    result_payload=outcome.result_payload,
+                )
+            except StaleLease:
+                raise
+            except (ControlStoreUnavailableError, VersionConflict):
+                await self._safe_audit(
+                    ctx,
+                    action,
+                    write_plan.target_resource,
+                    "error",
+                    {**audit_fields, "operation_id": write_plan.operation_id},
+                )
+                return self._write_result(
+                    ToolWriteStatus.RECONCILE_REQUIRED,
+                    write_plan,
+                    spec.name,
+                    spec.version,
+                    reason="write_result_unconfirmed",
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to persist accepted write result",
+                    extra={"operation_id": write_plan.operation_id},
+                    exc_info=True,
+                )
+                await self._safe_audit(
+                    ctx,
+                    action,
+                    write_plan.target_resource,
+                    "error",
+                    {**audit_fields, "operation_id": write_plan.operation_id},
+                )
+                return self._write_result(
+                    ToolWriteStatus.RECONCILE_REQUIRED,
+                    write_plan,
+                    spec.name,
+                    spec.version,
+                    reason="write_result_unconfirmed",
+                )
             await self._safe_audit(
                 ctx,
                 action,
@@ -439,8 +586,13 @@ class ToolExecutor:
                 write_plan,
                 spec.name,
                 spec.version,
-                result_payload=updated.result_payload or outcome.result_payload,
-                provider_ref=updated.provider_ref or outcome.provider_ref,
+                operation=updated,
+                result_payload=updated.result_payload
+                if updated.result_payload is not None
+                else outcome.result_payload,
+                provider_ref=updated.provider_ref
+                if updated.provider_ref is not None
+                else outcome.provider_ref,
             )
         except ReplayBlocked:
             raise
@@ -490,6 +642,7 @@ class ToolExecutor:
         *,
         target_resource: str | None,
         lease: LeaseToken | None,
+        run_id: str | None,
     ) -> ToolWriteResult:
         if write_plan is None:
             raise ReplayBlocked("offline replay forbids external write execution")
@@ -519,8 +672,11 @@ class ToolExecutor:
             or record.tool_name != write_plan.tool_name
             or record.tool_version != write_plan.tool_version
             or record.target_resource != write_plan.target_resource
-            or (write_plan.logical_step and record.logical_step != write_plan.logical_step)
-            or (lease is not None and record.run_id != lease.run_id)
+            or (
+                write_plan.logical_step is not None
+                and record.logical_step != write_plan.logical_step
+            )
+            or not self._replay_owns_record(record.run_id, lease=lease, run_id=run_id)
         ):
             raise ReplayBlocked("offline replay forbids external write execution")
         await self._safe_audit(
@@ -535,6 +691,7 @@ class ToolExecutor:
             write_plan,
             tool.spec.name,
             tool.spec.version,
+            operation=record,
             result_payload=record.result_payload,
             provider_ref=record.provider_ref,
         )
@@ -570,25 +727,21 @@ class ToolExecutor:
                 detail={"operation_id": operation_id},
             )
         if op.status == "succeeded":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.SUCCEEDED,
-                operation_id,
-                provider_ref=op.provider_ref,
-                result_payload=op.result_payload,
+                op,
                 reason="already_succeeded",
             )
         if op.status == "failed":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.FAILED,
-                operation_id,
-                provider_ref=op.provider_ref,
-                result_payload=op.result_payload,
+                op,
                 reason="already_failed",
             )
         if op.status == "manual_review":
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
+                op,
                 reason="already_manual_review",
             )
         action = f"tool:reconcile:{tool_name}"
@@ -600,20 +753,21 @@ class ToolExecutor:
         }
         await self._assert_active_lease(ctx, lease)
         if not spec.supports_lookup:
-            await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
                 fencing_token=lease.fencing_token,
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
+                result_payload=self.payload_with_reconcile_reason(None, "lookup_unsupported"),
             )
             await self._safe_audit(
                 ctx, action, resource, "ok", {**audit_fields, "reason": "lookup_unsupported"}
             )
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
+                updated,
                 reason="lookup_unsupported",
             )
         if tool.write_command is None:
@@ -623,24 +777,25 @@ class ToolExecutor:
         except asyncio.CancelledError:
             raise
         except Exception:
-            await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
                 fencing_token=lease.fencing_token,
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
+                result_payload=self.payload_with_reconcile_reason(None, "manual_review_required"),
             )
             await self._safe_audit(
                 ctx, action, resource, "error", {**audit_fields, "reason": "lookup_error"}
             )
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
-                operation_id,
-                reason="lookup_error",
+                updated,
+                reason="manual_review_required",
             )
         if lookup.status == "succeeded":
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -651,11 +806,9 @@ class ToolExecutor:
                 result_payload=lookup.result_payload,
             )
             await self._safe_audit(ctx, action, resource, "ok", audit_fields)
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.SUCCEEDED,
-                operation_id,
-                provider_ref=updated.provider_ref,
-                result_payload=updated.result_payload,
+                updated,
             )
         if lookup.status in {"failed", "definitely_not_accepted"}:
             reason = (
@@ -663,7 +816,7 @@ class ToolExecutor:
                 if lookup.status == "definitely_not_accepted"
                 else "write_operation_failed"
             )
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -671,29 +824,30 @@ class ToolExecutor:
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="failed",
                 provider_ref=lookup.provider_ref,
-                result_payload=lookup.result_payload,
+                result_payload=self.payload_with_reconcile_reason(lookup.result_payload, reason),
             )
             await self._safe_audit(ctx, action, resource, "ok", {**audit_fields, "reason": reason})
-            return ToolReconcileResult(
+            return self._reconcile_result(
                 ReconcileDecision.FAILED,
-                operation_id,
-                provider_ref=updated.provider_ref,
-                result_payload=updated.result_payload,
+                updated,
                 reason=reason,
             )
-        await self._operation_ledger.update_status(
+        updated = await self._persist_reconcile_status(
             tenant_id=ctx.tenant_id,
             operation_id=operation_id,
             lease_owner=lease.owner_id,
             fencing_token=lease.fencing_token,
             expected_statuses=_RECONCILE_STATUSES,
             next_status="manual_review",
+            result_payload=self.payload_with_reconcile_reason(
+                lookup.result_payload, "manual_review_required"
+            ),
         )
         await self._safe_audit(
             ctx, action, resource, "ok", {**audit_fields, "reason": "manual_review_required"}
         )
-        return ToolReconcileResult(
+        return self._reconcile_result(
             ReconcileDecision.MANUAL_REVIEW,
-            operation_id,
+            updated,
             reason="manual_review_required",
         )

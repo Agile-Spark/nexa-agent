@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -17,6 +18,7 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.run import (
     CandidateEvent,
+    CheckpointBatchPort,
     FinalizeSuccess,
     ResumeSignal,
     ScenarioCheckpointPort,
@@ -25,6 +27,10 @@ from nexa.contracts.run import (
 )
 
 from .kernel.hitl import ApprovalHook, HitlHook
+
+
+class _UncommittedBatch:
+    latest_checkpoint_id: str | None = None
 
 
 class LangGraphScenarioBridge:
@@ -46,6 +52,9 @@ class LangGraphScenarioBridge:
         graph_context: Any = None,
         client_payload: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         finalize_success: Callable[[Any, Mapping[str, Any]], FinalizeSuccess | None] | None = None,
+        resume_input: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
+        outcome_from_state: Callable[[Any, CheckpointBatchPort], ScenarioOutcome | None]
+        | None = None,
     ) -> ScenarioOutcome:
         thread_id = f"{ctx.security.tenant_id}:{ctx.run_id}"
         session = self.checkpoints.open_session(thread_id, checkpoint_id)
@@ -74,8 +83,14 @@ class LangGraphScenarioBridge:
                 except (TypeError, ValueError, OverflowError, RecursionError) as exc:
                     raise ApprovalMismatch("approval resume cannot be serialized") from exc
                 graph_input = Command(resume=resume)
+            elif checkpoint_id is None:
+                graph_input = initial_input()
             else:
-                graph_input = initial_input() if checkpoint_id is None else None
+                graph_input = None
+                if resume_input is not None:
+                    state = await execution.aget_state(config)
+                    if not state.next:
+                        graph_input = resume_input(state.values)
             value = None
             interrupts: list[Interrupt] = []
             static_pause = False
@@ -103,12 +118,23 @@ class LangGraphScenarioBridge:
                     "wait_approval",
                     checkpoint_batch=session.take_batch(thread_id=thread_id),
                     approval_draft=draft,
+                    invalidated_approval_id=draft.supersedes_approval_id,
+                    invalidated_approval_status=draft.supersedes_status,
                 )
-            payload = result_payload(value)
-            finalizer = finalize_success(value, payload) if finalize_success else None
+            mapped = None
+            if outcome_from_state is not None:
+                mapped = outcome_from_state(value, _UncommittedBatch())
+            payload = None
+            finalizer = None
+            if mapped is None:
+                payload = result_payload(value)
+                finalizer = finalize_success(value, payload) if finalize_success else None
+            batch = session.take_batch(thread_id=thread_id)
+            if mapped is not None:
+                return replace(mapped, checkpoint_batch=batch)
             return ScenarioOutcome(
                 "succeeded",
-                checkpoint_batch=session.take_batch(thread_id=thread_id),
+                checkpoint_batch=batch,
                 candidate_events=(
                     CandidateEvent(
                         "run.succeeded", client_payload(payload) if client_payload else payload

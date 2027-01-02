@@ -7,6 +7,7 @@ import pytest
 from nexa.contracts.errors import (
     ApprovalMismatch,
     AuthorizationError,
+    ControlStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
@@ -265,6 +266,14 @@ async def test_reuse_and_reconcile_skip_external_write():
     assert reused.status is ToolWriteStatus.REUSED
     assert connector.send_count == 0
 
+    ledger.rows[("tenant", "op-1")] = replace(succeeded, logical_step="biz_create_ticket:other")
+    reused_from_ledger = await _execute(executor)
+    assert reused_from_ledger.logical_step == "biz_create_ticket:other"
+    loaded = await executor.committed_operation("tenant", "op-1")
+    assert loaded is not None and loaded.logical_step == "biz_create_ticket:other"
+    reconciled = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert reconciled.logical_step == "biz_create_ticket:other"
+
     ledger.rows[("tenant", "op-1")] = replace(succeeded, status="in_flight", result_payload=None)
     pending = await _execute(executor)
     assert pending.status is ToolWriteStatus.RECONCILE_REQUIRED
@@ -300,6 +309,10 @@ async def test_reconcile_four_states_and_terminal_short_circuit():
     succeeded = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert succeeded.decision is ReconcileDecision.SUCCEEDED
     assert succeeded.result_payload["ticket_id"] == "TKT-op-1"
+    assert succeeded.logical_step == PLAN.logical_step
+    assert succeeded.tool_name == "biz_create_ticket"
+    assert succeeded.tool_version == "1"
+    assert succeeded.target_resource == TARGET
     assert connector.lookup_count == 1
     again = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert again.reason == "already_succeeded"
@@ -403,7 +416,9 @@ async def test_offline_replay_reuses_succeeded_and_blocks_otherwise():
             "status": "created",
         },
     )
-    reused = await _execute(executor, mode="offline_replay", lease=None, approval_id=None)
+    reused = await _execute(
+        executor, mode="offline_replay", lease=None, approval_id=None, run_id="run-1"
+    )
     assert reused.status is ToolWriteStatus.REUSED
     assert connector.send_count == 0
     assert ledger.reserve_calls == 0
@@ -634,6 +649,12 @@ async def test_offline_replay_rejects_run_plan_and_target_mismatch():
         await _execute(executor, mode="offline_replay", lease=other_run, approval_id=None)
     with pytest.raises(ReplayBlocked):
         await _execute(
+            executor, mode="offline_replay", lease=None, approval_id=None, run_id="run-other"
+        )
+    with pytest.raises(ReplayBlocked):
+        await _execute(executor, mode="offline_replay", lease=None, approval_id=None)
+    with pytest.raises(ReplayBlocked):
+        await _execute(
             executor,
             mode="offline_replay",
             write_plan=replace(PLAN, tool_version="99"),
@@ -816,6 +837,16 @@ def test_configure_operation_requires_tenant_id():
         connector.configure_operation("op-1", "failed")  # type: ignore[call-arg]
 
 
+async def test_non_authoritative_connector_missing_record_is_indeterminate():
+    connector = FaultInjectableTicketConnector(missing_as_not_accepted=False)
+    lookup = await connector.lookup(_security(), "op-missing")
+    assert lookup.status is WriteLookupStatus.INDETERMINATE
+    accepted = await connector.send(_security(), "op-missing", TARGET, ARGS)
+    assert accepted["operation_id"] == "op-missing"
+    found = await connector.lookup(_security(), "op-missing")
+    assert found.status is WriteLookupStatus.SUCCEEDED
+
+
 async def test_configure_operation_does_not_cross_tenants():
     connector = FaultInjectableTicketConnector()
     tenant_a = _security(tenant_id="tenant-a")
@@ -854,6 +885,106 @@ async def test_audit_failure_does_not_mask_domain_errors_or_results():
     )
     reconciled = await executor2.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert reconciled.decision is ReconcileDecision.SUCCEEDED
+
+
+async def test_write_paths_reuse_ledger_fields_when_get_operation_fails():
+    connector = FaultInjectableTicketConnector()
+    connector.configure_operation(
+        "op-1", "accepted_then_unknown", tenant_id="tenant", error=TimeoutError("late")
+    )
+    executor, connector, ledger, *_ = _harness(connector=connector)
+
+    async def boom(tenant_id, operation_id):
+        del tenant_id, operation_id
+        raise ControlStoreUnavailableError("operation ledger unavailable")
+
+    ledger.get_operation = boom
+    unknown = await _execute(executor)
+    assert unknown.status is ToolWriteStatus.RECONCILE_REQUIRED
+    assert unknown.reason == "write_outcome_unknown"
+    assert unknown.operation_id == "op-1"
+    assert unknown.logical_step == PLAN.logical_step
+    assert ledger.rows[("tenant", "op-1")].status == "unknown"
+    assert connector.send_count == 1
+
+    executor2, connector2, ledger2, *_ = _harness()
+    ledger2.get_operation = boom
+    executed = await _execute(executor2)
+    assert executed.status is ToolWriteStatus.EXECUTED
+    assert executed.operation_id == "op-1"
+    assert executed.logical_step == PLAN.logical_step
+    assert executed.result_payload["ticket_id"] == "TKT-op-1"
+    assert connector2.send_count == 1
+    assert ledger2.rows[("tenant", "op-1")].status == "succeeded"
+
+
+async def test_accepted_write_persist_failure_requires_reconcile():
+    executor, connector, ledger, *_ = _harness()
+    original = ledger.update_status
+
+    async def fail_succeeded(**kwargs):
+        if kwargs.get("next_status") == "succeeded":
+            raise ControlStoreUnavailableError("operation ledger unavailable")
+        return await original(**kwargs)
+
+    ledger.update_status = fail_succeeded
+    result = await _execute(executor)
+    assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
+    assert result.reason == "write_result_unconfirmed"
+    assert connector.send_count == 1
+    assert connector.lookup_count == 0
+    assert ledger.rows[("tenant", "op-1")].status == "in_flight"
+
+
+async def test_lookup_exception_publishes_manual_review_required():
+    executor, connector, ledger, _, audit = _harness()
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "unknown",
+        datetime.now(UTC),
+    )
+
+    async def boom(ctx, operation_id):
+        del ctx, operation_id
+        raise TimeoutError("lookup timed out")
+
+    connector.lookup = boom
+    result = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert result.decision is ReconcileDecision.MANUAL_REVIEW
+    assert result.reason == "manual_review_required"
+    assert ledger.rows[("tenant", "op-1")].status == "manual_review"
+    payload = audit.append.await_args.args[1]["payload_jsonb"]
+    assert payload["reason"] == "lookup_error"
+
+
+async def test_reconcile_persist_failure_after_lookup_is_unconfirmed():
+    executor, connector, ledger, *_ = _harness()
+    await _execute(executor)
+    ledger.rows[("tenant", "op-1")] = replace(
+        ledger.rows[("tenant", "op-1")], status="unknown", result_payload=None
+    )
+    original = ledger.update_status
+
+    async def fail_succeeded(**kwargs):
+        if kwargs.get("next_status") == "succeeded":
+            raise ControlStoreUnavailableError("operation ledger unavailable")
+        return await original(**kwargs)
+
+    ledger.update_status = fail_succeeded
+    with pytest.raises(ControlStoreUnavailableError) as caught:
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert caught.value.detail == {"reason": "reconcile_result_unconfirmed"}
+    assert ledger.rows[("tenant", "op-1")].status == "unknown"
+    assert connector.lookup_count == 1
 
 
 async def test_denied_audit_includes_operation_and_approval_ids():

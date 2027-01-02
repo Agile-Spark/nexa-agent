@@ -21,6 +21,7 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.run import (
     OfflineReplayResult,
+    ResumeSignal,
     RunRecord,
     RunSnapshot,
     RunStatus,
@@ -182,6 +183,82 @@ async def test_replay_offline_keeps_business_failed_report(replay_service):
     _assert_zero_writes(replay_service)
 
 
+@pytest.mark.parametrize("checkpoint_id", [None, "ckpt"])
+async def test_replay_offline_failed_terminal_still_checks_scene_and_principal(
+    replay_service, checkpoint_id
+):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    replay_service.run_store.list_events_after = AsyncMock(return_value=())
+    scenario = replay_service.scenario_registry["scene"].pop("1")
+    missing = await replay_service.replay_offline("tenant", "run", checkpoint_id=checkpoint_id)
+    assert missing.outcome_kind == "blocked_version"
+    assert missing.blocked_reason == "scene_artifact_missing"
+    scenario.advance.assert_not_called()
+
+    replay_service.scenario_registry["scene"]["1"] = scenario
+    control = AsyncMock()
+
+    async def _passthrough(_tenant_id, fn):
+        return await fn(control)
+
+    control.run_in_control_write.side_effect = _passthrough
+    control.get_scene_release.return_value = None
+    control.get_kb_index_version.return_value = None
+    control.get_principal.return_value = Mock(
+        status="disabled",
+        principal_kind=PrincipalKind.USER,
+        roles=frozenset(),
+        scopes=frozenset(),
+        allowed_kb_ids=frozenset(),
+    )
+    replay_service.control_store = control
+    disabled = await replay_service.replay_offline("tenant", "run", checkpoint_id=checkpoint_id)
+    assert disabled.outcome_kind == "failed"
+    assert disabled.error_code == AuthorizationError.code
+    scenario.advance.assert_not_called()
+    _assert_zero_writes(replay_service)
+
+
+@pytest.mark.parametrize("checkpoint_id", [None, "ckpt"])
+async def test_replay_offline_failed_terminal_reexecutes_existing_scene(
+    replay_service, checkpoint_id
+):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    replay_service.run_store.list_events_after = AsyncMock(
+        return_value=(
+            Mock(
+                event_type="run.failed",
+                payload={"error_code": "approval_mismatch"},
+                seq=1,
+            ),
+        )
+    )
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "wait_approval"
+    )
+    result = await replay_service.replay_offline("tenant", "run", checkpoint_id=checkpoint_id)
+    assert result.source_status is RunStatus.FAILED
+    assert result.outcome_kind == "wait_approval"
+    replay_service.scenario_registry["scene"]["1"].advance.assert_awaited()
+    _assert_zero_writes(replay_service)
+
+
+@pytest.mark.parametrize("checkpoint_id", [None, "ckpt"])
+async def test_replay_offline_failed_terminal_honors_explicit_signal(replay_service, checkpoint_id):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    signal = ResumeSignal("sig-1", "approval", "interrupt-1", {"decision": "approved"})
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "succeeded", result_payload={"ok": 1}
+    )
+    result = await replay_service.replay_offline(
+        "tenant", "run", checkpoint_id=checkpoint_id, signal=signal
+    )
+    assert result.outcome_kind == "succeeded"
+    assert result.result_payload == {"ok": 1}
+    replay_service.scenario_registry["scene"]["1"].advance.assert_awaited()
+    _assert_zero_writes(replay_service)
+
+
 @pytest.mark.parametrize(
     ("error_code", "exc_type"),
     [
@@ -193,6 +270,35 @@ async def test_replay_offline_keeps_business_failed_report(replay_service):
 async def test_replay_offline_reraises_blocked_and_store_failures(
     replay_service, error_code, exc_type
 ):
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "failed", error_code=error_code
+    )
+    with pytest.raises(exc_type):
+        await replay_service.replay_offline("tenant", "run")
+    _assert_zero_writes(replay_service)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "exc_type"),
+    [
+        (ReplayBlocked.code, ReplayBlocked),
+        (ControlStoreUnavailableError.code, ControlStoreUnavailableError),
+        (KnowledgeStoreUnavailableError.code, KnowledgeStoreUnavailableError),
+    ],
+)
+async def test_replay_offline_failed_existing_scene_reraises_replay_errors(
+    replay_service, error_code, exc_type
+):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    replay_service.run_store.list_events_after = AsyncMock(
+        return_value=(
+            Mock(
+                event_type="run.failed",
+                payload={"error_code": "approval_mismatch"},
+                seq=1,
+            ),
+        )
+    )
     replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
         "failed", error_code=error_code
     )

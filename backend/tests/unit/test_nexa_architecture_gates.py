@@ -288,13 +288,19 @@ def test_scenario_layer_dependency_boundaries(layer, forbidden):
 
 
 def test_l2_has_no_scenario_graph_node_names():
+    from nexa.l3_scenarios.catalog.business_ops.scenario import BusinessOpsScenario
     from nexa.l3_scenarios.catalog.knowledge_qa.graphs.adaptive import build_adaptive_graph
     from nexa.l3_scenarios.catalog.knowledge_qa.graphs.agentic import build_agentic_graph
     from nexa.l3_scenarios.catalog.knowledge_qa.graphs.rag_qa import build_rag_graph
 
+    class _Checkpoints:
+        def open_session(self, thread_id, checkpoint_id):
+            raise AssertionError("architecture gate does not execute the graph")
+
     names = {"reply"}
     for graph in (build_rag_graph(), build_adaptive_graph(), build_agentic_graph()):
         names.update(set(graph.get_graph().nodes) - {"__start__", "__end__"})
+    names.update(BusinessOpsScenario(None, _Checkpoints()).graph_nodes())
     violations = []
     for path in (BACKEND / "src/nexa/l2_application").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):

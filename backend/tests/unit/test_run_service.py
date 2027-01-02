@@ -8,6 +8,8 @@ from nexa.contracts.errors import ControlStoreUnavailableError, VersionConflict
 from nexa.contracts.ports.control import ControlStorePort
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
+    ApprovalDraft,
+    LeaseToken,
     ResumeSignal,
     RunRecord,
     RunSnapshot,
@@ -484,3 +486,56 @@ async def test_prepare_transition_reloads_principal_after_final_version_check():
     assert loads["count"] == 2
     assert command.next_status is RunStatus.FAILED
     assert command.candidate_events[0].payload == {"error_code": "authorization_error"}
+
+
+async def test_prepare_transition_passes_active_lease_token():
+    service, _control, scenario, _snapshot, run = _transition_fixture()
+    await service._prepare_transition(run, "owner")
+    context = scenario.advance.await_args.args[0]
+    assert context.lease == LeaseToken(
+        run.tenant_id,
+        run.run_id,
+        "owner",
+        run.fencing_token,
+        run.state_version,
+        run.lease_until,
+    )
+
+
+async def test_prepare_transition_enqueues_reconcile_follow_up():
+    service, _control, scenario, _snapshot, run = _transition_fixture()
+    scenario.advance = AsyncMock(return_value=ScenarioOutcome("reconcile"))
+    command = await service._prepare_transition(run, "owner")
+    assert command.next_status is RunStatus.RECONCILING
+    assert command.next_job is not None
+    assert command.next_job.task_name == "nexa.advance_run"
+    assert command.next_job.payload["expected_state_version"] == run.state_version + 1
+
+
+async def test_prepare_transition_forwards_invalidated_approval_fields():
+    service, _control, scenario, _snapshot, run = _transition_fixture()
+    draft = ApprovalDraft(
+        "op-2",
+        "biz_create_ticket:rev2",
+        "biz_create_ticket",
+        "1",
+        "ticket:ops",
+        "hash",
+        {"project_key": "ops"},
+        interrupt_id="interrupt-2",
+        supersedes_approval_id="approval-old",
+        supersedes_status="expired",
+    )
+    scenario.advance = AsyncMock(
+        return_value=ScenarioOutcome(
+            "wait_approval",
+            approval_draft=draft,
+            invalidated_approval_id="approval-old",
+            invalidated_approval_status="expired",
+        )
+    )
+    command = await service._prepare_transition(run, "owner")
+    assert command.next_status is RunStatus.WAITING_APPROVAL
+    assert command.invalidated_approval_id == "approval-old"
+    assert command.invalidated_approval_status == "expired"
+    assert command.next_job is None

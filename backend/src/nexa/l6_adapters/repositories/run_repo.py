@@ -390,7 +390,8 @@ class PostgresRunRepository:
                        SET status='running', lease_owner=%s, fencing_token=fencing_token+1,
                            lease_until=clock_timestamp()+make_interval(secs => %s), updated_at=clock_timestamp()
                        WHERE tenant_id=%s AND run_id=%s
-                         AND ((status='queued' AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+                         AND ((status IN ('queued', 'reconciling')
+                               AND (lease_until IS NULL OR lease_until <= clock_timestamp())
                                AND (%s::int IS NULL OR state_version=%s))
                               OR (status='running' AND lease_until <= clock_timestamp()))
                        RETURNING *""",
@@ -616,6 +617,46 @@ class PostgresRunRepository:
                         "approval interrupt does not match checkpoint"
                     )
                 approval_id = f"approval_{uuid4().hex}"
+                if cmd.invalidated_approval_id is not None:
+                    if not waiting or cmd.invalidated_approval_status not in (
+                        "invalidated",
+                        "expired",
+                    ):
+                        raise ValueError(
+                            "invalidated approval requires a waiting approval transition"
+                        )
+                    invalidated = await conn.execute(
+                        """UPDATE runtime.approvals
+                           SET status=%s, updated_at=clock_timestamp()
+                           WHERE tenant_id=%s AND approval_id=%s AND run_id=%s
+                             AND status IN ('pending', 'approved')""",
+                        (
+                            cmd.invalidated_approval_status,
+                            cmd.tenant_id,
+                            cmd.invalidated_approval_id,
+                            cmd.run_id,
+                        ),
+                    )
+                    if invalidated.rowcount != 1:
+                        raise VersionConflict("approval cannot be invalidated")
+                    event_type = (
+                        "approval.expired"
+                        if cmd.invalidated_approval_status == "expired"
+                        else "approval.invalidated"
+                    )
+                    candidates = (
+                        *candidates,
+                        CandidateEvent(
+                            event_type,
+                            {
+                                "approval_id": cmd.invalidated_approval_id,
+                                "status": cmd.invalidated_approval_status,
+                                "superseded_by": approval_id,
+                            },
+                        ),
+                    )
+                elif cmd.invalidated_approval_status != "invalidated":
+                    raise ValueError("invalidated approval status requires an approval id")
                 candidates = (
                     *candidates,
                     CandidateEvent(
@@ -629,6 +670,8 @@ class PostgresRunRepository:
                         },
                     ),
                 )
+            elif cmd.invalidated_approval_id is not None:
+                raise ValueError("invalidated approval requires a waiting approval transition")
             last_seq = row["last_seq"] + len(candidates)
             cur = await conn.execute(
                 """UPDATE runtime.runs
@@ -809,7 +852,7 @@ class PostgresRunRepository:
         async with self._conn() as conn:
             rows = await (
                 await conn.execute(
-                    "SELECT tenant_id,run_id,status,state_version,fencing_token FROM runtime.runs WHERE status='running' AND lease_until < clock_timestamp()"
+                    "SELECT tenant_id,run_id,status,state_version,fencing_token FROM runtime.runs WHERE status IN ('running', 'reconciling') AND lease_until < clock_timestamp()"
                 )
             ).fetchall()
             return tuple(

@@ -69,7 +69,7 @@ class ProcrastinateJobQueue(JobQueuePort):
                 """SELECT j.id FROM runtime.procrastinate_jobs j JOIN runtime.runs r
                  ON (r.tenant_id, r.run_id) = (j.args->>'tenant_id', j.args->>'run_id')
                WHERE j.task_name='nexa.advance_run' AND j.status='doing' AND j.worker_id IS NULL
-                 AND r.status='queued'
+                 AND r.status IN ('queued', 'reconciling')
                  AND (r.lease_until IS NULL OR r.lease_until <= clock_timestamp())
                ORDER BY j.id LIMIT 100 FOR UPDATE OF j, r SKIP LOCKED""",
             )

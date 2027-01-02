@@ -299,7 +299,18 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "supersedes_status",
         },
         ResumeSignal: {"signal_id", "kind", "interrupt_id", "payload"},
-        ScenarioRunContext: {"mode", "security", "snapshot", "run_id", "session_id", "lease"},
+        ScenarioRunContext: {
+            "mode",
+            "security",
+            "snapshot",
+            "run_id",
+            "session_id",
+            "lease",
+            "run_status",
+            "committed_error_code",
+            "committed_result_payload",
+            "committed_checkpoint_id",
+        },
         ScenarioOutcome: {
             "kind",
             "checkpoint_batch",
@@ -396,6 +407,10 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "provider_ref",
             "result_payload",
             "reason",
+            "logical_step",
+            "tool_name",
+            "tool_version",
+            "target_resource",
         },
         ApprovalView: {
             "approval",
@@ -528,6 +543,10 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "run_id": str,
             "session_id": str | None,
             "lease": LeaseToken | None,
+            "run_status": RunStatus | None,
+            "committed_error_code": str | None,
+            "committed_result_payload": Mapping[str, Any] | None,
+            "committed_checkpoint_id": str | None,
         },
         ScenarioOutcome: {
             "kind": Literal[
@@ -641,6 +660,10 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "provider_ref": str | None,
             "result_payload": Mapping[str, Any] | None,
             "reason": str | None,
+            "logical_step": str | None,
+            "tool_name": str | None,
+            "tool_version": str | None,
+            "target_resource": str | None,
         },
         ApprovalView: {
             "approval": ApprovalRecord,
