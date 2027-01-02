@@ -13,7 +13,7 @@ from ..contracts.ports.control import AuditLogPort, ControlStorePort, PolicyEngi
 from ..contracts.ports.knowledge import KnowledgeIndexPort
 from ..contracts.ports.model_gateway import ModelGatewayPort
 from ..contracts.ports.queue import JobQueuePort
-from ..contracts.ports.runstore import EventStreamPort, RunStorePort
+from ..contracts.ports.runstore import EventStreamPort, OperationLedgerPort, RunStorePort
 from ..l2_application.admin import KBService, ReleaseService
 from ..l2_application.execution import EventRelay, LeaseSweeper, RunService, SessionService
 from ..l4_capabilities.tools import ToolExecutor, ToolRegistry
@@ -89,6 +89,7 @@ class AppContainer:
     worker_runtime: WorkerRuntime | None = None
     run_pool: AsyncConnectionPool | None = None
     chat_compat: PostgresChatCompatibility | None = None
+    operation_ledger: OperationLedgerPort | None = None
     tool_registry: ToolRegistry | None = None
     tool_executor: ToolExecutor | None = None
 

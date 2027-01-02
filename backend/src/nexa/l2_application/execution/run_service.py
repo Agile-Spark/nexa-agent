@@ -26,6 +26,7 @@ from nexa.contracts.run import (
     ChatSessionRecord,
     CreateRunResult,
     EnqueueSpec,
+    LeaseToken,
     OfflineReplayResult,
     ResumeSignal,
     RunRecord,
@@ -463,12 +464,21 @@ class RunService:
             )
         else:
             assert scenario is not None
+            lease = LeaseToken(
+                run.tenant_id,
+                run.run_id,
+                owner_id,
+                run.fencing_token,
+                run.state_version,
+                run.lease_until,
+            )
             context = ScenarioRunContext(
                 "resume" if run.checkpoint_id is not None else run.mode,
                 security,
                 snapshot,
                 run_id,
                 run.session_id,
+                lease,
             )
             outcome = await scenario.advance(context, run.checkpoint_id, signal)
         return TransitionCommand(
@@ -487,9 +497,11 @@ class RunService:
             candidate_events=outcome.candidate_events,
             result_payload=outcome.result_payload,
             next_job=_advance_job(tenant_id, run_id, run.state_version + 1)
-            if outcome.kind == "continue"
+            if outcome.kind in ("continue", "reconcile")
             else None,
             finalize_success=self._terminal_finalize(run, outcome.finalize_success),
+            invalidated_approval_id=outcome.invalidated_approval_id,
+            invalidated_approval_status=outcome.invalidated_approval_status,
         )
 
     def _terminal_finalize(

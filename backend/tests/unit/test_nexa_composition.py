@@ -712,3 +712,50 @@ async def test_embedding_fallback_respects_selected_local_boundary(
         assert (await client.aembed(request)).provider == "openai"
         assert wire_inputs == [["private"]]
     assert local_inputs == [("private",)]
+
+
+def test_composition_assembles_write_ledger_tools_and_business_ops():
+    from nexa.composition.settings import NexaSettings
+    from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
+    from nexa.l6_adapters.repositories.operation_ledger_repo import (
+        PostgresOperationLedgerRepository,
+    )
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+    live = build_container("worker", settings)
+    assert isinstance(live.operation_ledger, PostgresOperationLedgerRepository)
+    assert live.operation_ledger._read_only is False
+    assert live.tool_registry is not None
+    assert any(spec.name == "biz_create_ticket" for spec in live.tool_registry.list_specs("write"))
+    assert live.run_service is not None
+    assert "business_ops" in live.run_service.scenario_registry
+    replay = build_container("offline_replay", settings)
+    assert isinstance(replay.operation_ledger, PostgresOperationLedgerRepository)
+    assert replay.operation_ledger._read_only is True
+    with pytest.raises(ReplayBlocked, match="live write"):
+        build_container(
+            "offline_replay",
+            settings,
+            biz_write=FaultInjectableTicketConnector(),
+        )
+    writable = PostgresOperationLedgerRepository(
+        "postgresql://nexa-offline-replay.invalid/db", read_only=False
+    )
+
+    class _Bound:
+        scene_id = "bound"
+        scene_version = "1"
+        manifest = live.run_service.scenario_registry["business_ops"]["1"].manifest
+
+        def __init__(self):
+            self.ledger = writable
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            raise AssertionError("offline replay must reject live bindings first")
+
+    with pytest.raises(ReplayBlocked, match="live write"):
+        build_container(
+            "offline_replay",
+            settings,
+            scenario_registry={"bound": {"1": _Bound()}},
+        )

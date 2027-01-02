@@ -1,0 +1,476 @@
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, NotRequired, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import interrupt
+
+from nexa.contracts.errors import ApprovalMismatch, DomainError
+from nexa.contracts.run import (
+    CandidateEvent,
+    CheckpointBatchPort,
+    ResumeSignal,
+    ScenarioCheckpointPort,
+    ScenarioManifest,
+    ScenarioOutcome,
+    ScenarioRunContext,
+    validate_persistable_string,
+)
+from nexa.contracts.tool import (
+    ReconcileDecision,
+    ToolWriteStatus,
+    WritePlan,
+)
+from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
+from nexa.l4_capabilities.tools.executor import ToolExecutor
+
+ReplanHook = Callable[[WritePlan, int], WritePlan]
+
+_PROJECT_KEY = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_PRIORITIES = frozenset({"low", "medium", "high", "urgent"})
+_TOOL_NAME = "biz_create_ticket"
+_TOOL_VERSION = "1"
+
+
+class BusinessOpsState(TypedDict):
+    tool_name: str
+    project_key: str
+    title: str
+    description: str
+    priority: str
+    reason: NotRequired[str | None]
+    expires_in_seconds: NotRequired[int | None]
+    revision: int
+    logical_step: str
+    operation_id: str
+    target_resource: str
+    arguments: dict[str, Any]
+    approval_id: NotRequired[str | None]
+    pending_reconcile_operation_id: NotRequired[str | None]
+    needs_reapproval: NotRequired[bool]
+    supersedes_approval_id: NotRequired[str | None]
+    supersedes_status: NotRequired[Literal["invalidated", "expired"]]
+    outcome_kind: NotRequired[str]
+    error_code: NotRequired[str | None]
+    result_payload: NotRequired[dict[str, Any]]
+    candidate_events: NotRequired[list[dict[str, Any]]]
+    reused: NotRequired[bool]
+    reconciled: NotRequired[bool]
+
+
+class _ExecutionContext(TypedDict):
+    run: ScenarioRunContext
+    tool_executor: ToolExecutor | None
+
+
+def _valid_project_key(value: str) -> bool:
+    return (
+        bool(value)
+        and value[0] in "abcdefghijklmnopqrstuvwxyz0123456789"
+        and len(value) <= 64
+        and all(char in _PROJECT_KEY for char in value)
+    )
+
+
+def _plan_from_state(state: BusinessOpsState, run_id: str) -> WritePlan:
+    revision = int(state.get("revision") or 1)
+    tool_name = state["tool_name"]
+    return WritePlan(
+        operation_id=state.get("operation_id") or f"op:{run_id}:{tool_name}:rev{revision}",
+        logical_step=state.get("logical_step") or f"{tool_name}:rev{revision}",
+        tool_name=tool_name,
+        tool_version=_TOOL_VERSION,
+        target_resource=state.get("target_resource") or f"ticket:{state['project_key']}",
+        arguments=dict(state.get("arguments") or _arguments(state)),
+    )
+
+
+def _arguments(state: Mapping[str, Any]) -> dict[str, Any]:
+    payload = {
+        "project_key": state["project_key"],
+        "title": state["title"],
+        "priority": state["priority"],
+    }
+    description = state.get("description") or ""
+    if description:
+        payload["description"] = description
+    return payload
+
+
+def _revised_plan(state: BusinessOpsState, run_id: str, revision: int) -> WritePlan:
+    tool_name = state["tool_name"]
+    arguments = dict(state.get("arguments") or _arguments(state))
+    project_key = str(arguments.get("project_key") or state["project_key"])
+    target = state.get("target_resource") or f"ticket:{project_key}"
+    return WritePlan(
+        operation_id=f"op:{run_id}:{tool_name}:rev{revision}",
+        logical_step=f"{tool_name}:rev{revision}",
+        tool_name=tool_name,
+        tool_version=_TOOL_VERSION,
+        target_resource=target,
+        arguments=arguments,
+    )
+
+
+class BusinessOpsScenario:
+    scene_id = "business_ops"
+    scene_version = "1"
+    manifest = ScenarioManifest(
+        state_codec_version="business-ops/1",
+        policy_version="v1",
+        model_route_version="no-model/1",
+        tool_versions={"biz_create_ticket": "1"},
+    )
+
+    def __init__(
+        self,
+        tool_executor: ToolExecutor | None,
+        checkpoints: ScenarioCheckpointPort,
+        *,
+        replan_hook: ReplanHook | None = None,
+    ) -> None:
+        self._tool_executor = tool_executor
+        self._replan_hook = replan_hook
+        self._bridge = LangGraphScenarioBridge(checkpoints)
+        graph = StateGraph(BusinessOpsState, context_schema=_ExecutionContext)
+        graph.add_node("plan_write", self._plan_write)
+        graph.add_node("execute_write", self._execute_write)
+        graph.add_conditional_edges(
+            START,
+            self._route_start,
+            {"plan_write": "plan_write", "execute_write": "execute_write"},
+        )
+        graph.add_conditional_edges(
+            "plan_write",
+            self._after_plan,
+            {"execute_write": "execute_write", END: END},
+        )
+        graph.add_conditional_edges(
+            "execute_write",
+            self._after_execute,
+            {"plan_write": "plan_write", END: END},
+        )
+        self._graph = graph.compile()
+
+    def graph_nodes(self) -> frozenset[str]:
+        return frozenset(self._graph.get_graph().nodes) - {"__start__", "__end__"}
+
+    def _initial_state(self, payload: Mapping[str, Any], run_id: str) -> BusinessOpsState:
+        tool_name = payload.get("tool_name", _TOOL_NAME)
+        project_key = payload.get("project_key")
+        title = payload.get("title")
+        description = payload.get("description", "")
+        priority = payload.get("priority")
+        reason = payload.get("reason")
+        expires_in_seconds = payload.get("expires_in_seconds")
+        if (
+            tool_name != _TOOL_NAME
+            or not isinstance(project_key, str)
+            or not _valid_project_key(project_key)
+            or not isinstance(title, str)
+            or not title.strip()
+            or len(title) > 200
+            or not isinstance(description, str)
+            or len(description) > 2000
+            or priority not in _PRIORITIES
+            or (reason is not None and not isinstance(reason, str))
+            or (
+                expires_in_seconds is not None
+                and (not isinstance(expires_in_seconds, int) or expires_in_seconds <= 0)
+            )
+        ):
+            raise DomainError("invalid business ops input", code="invalid_scenario_input")
+        try:
+            for value in (tool_name, project_key, title, description, priority, reason):
+                if value is not None:
+                    validate_persistable_string(value)
+        except ValueError as exc:
+            raise DomainError("invalid business ops input", code="invalid_scenario_input") from exc
+        title = title.strip()
+        arguments = {
+            "project_key": project_key,
+            "title": title,
+            "priority": priority,
+        }
+        if description:
+            arguments["description"] = description
+        revision = 1
+        return {
+            "tool_name": tool_name,
+            "project_key": project_key,
+            "title": title,
+            "description": description,
+            "priority": priority,
+            "reason": reason,
+            "expires_in_seconds": expires_in_seconds,
+            "revision": revision,
+            "logical_step": f"{tool_name}:rev{revision}",
+            "operation_id": f"op:{run_id}:{tool_name}:rev{revision}",
+            "target_resource": f"ticket:{project_key}",
+            "arguments": arguments,
+        }
+
+    def _route_start(self, state: BusinessOpsState) -> str:
+        if state.get("pending_reconcile_operation_id"):
+            return "execute_write"
+        return "plan_write"
+
+    def _after_plan(self, state: BusinessOpsState) -> str:
+        if state.get("outcome_kind") in {"failed", "manual_review", "succeeded"}:
+            return END
+        return "execute_write"
+
+    def _after_execute(self, state: BusinessOpsState) -> str:
+        if state.get("needs_reapproval"):
+            return "plan_write"
+        return END
+
+    def _plan_write(
+        self, state: BusinessOpsState, runtime: Runtime[_ExecutionContext]
+    ) -> dict[str, Any]:
+        run = runtime.context["run"]
+        plan = _plan_from_state(state, run.run_id)
+        payload: dict[str, Any] = {
+            "operation_id": plan.operation_id,
+            "logical_step": plan.logical_step,
+            "tool_name": plan.tool_name,
+            "tool_version": plan.tool_version,
+            "target_resource": plan.target_resource,
+            "arguments": dict(plan.arguments),
+            "reason": state.get("reason"),
+        }
+        expires_in_seconds = state.get("expires_in_seconds")
+        if isinstance(expires_in_seconds, int) and expires_in_seconds > 0:
+            payload["expires_at"] = datetime.now(UTC) + timedelta(seconds=expires_in_seconds)
+        if state.get("needs_reapproval") and state.get("supersedes_approval_id"):
+            payload["supersedes_approval_id"] = state["supersedes_approval_id"]
+            payload["supersedes_status"] = state.get("supersedes_status") or "invalidated"
+        resumed = interrupt(payload)
+        if not isinstance(resumed, Mapping):
+            raise ApprovalMismatch("invalid approval resume")
+        if resumed.get("decision") == "rejected":
+            return {
+                "outcome_kind": "failed",
+                "error_code": "approval_rejected",
+                "needs_reapproval": False,
+            }
+        if resumed.get("decision") != "approved" or not isinstance(resumed.get("approval_id"), str):
+            raise ApprovalMismatch("invalid approval resume")
+        next_plan = plan
+        if self._replan_hook is not None:
+            next_plan = self._replan_hook(plan, int(state.get("revision") or 1))
+        return {
+            "approval_id": resumed["approval_id"],
+            "needs_reapproval": False,
+            "supersedes_approval_id": None,
+            "operation_id": next_plan.operation_id,
+            "logical_step": next_plan.logical_step,
+            "target_resource": next_plan.target_resource,
+            "arguments": dict(next_plan.arguments),
+            "project_key": str(next_plan.arguments.get("project_key") or state["project_key"]),
+            "title": str(next_plan.arguments.get("title") or state["title"]),
+            "priority": str(next_plan.arguments.get("priority") or state["priority"]),
+            "description": str(
+                next_plan.arguments.get("description") or state.get("description") or ""
+            ),
+        }
+
+    async def _execute_write(
+        self, state: BusinessOpsState, runtime: Runtime[_ExecutionContext]
+    ) -> dict[str, Any]:
+        run = runtime.context["run"]
+        executor = runtime.context["tool_executor"]
+        if executor is None:
+            raise DomainError("write executor is not assembled", code="write_executor_missing")
+        pending = state.get("pending_reconcile_operation_id")
+        if pending:
+            result = await executor.reconcile(
+                run.security,
+                state["tool_name"],
+                pending,
+                lease=run.lease,
+                mode=run.mode,
+            )
+            if result.decision is ReconcileDecision.SUCCEEDED:
+                payload = self._success_payload(
+                    state,
+                    result_payload=result.result_payload,
+                    reused=True,
+                    reconciled=True,
+                    operation_id=pending,
+                )
+                return {
+                    "pending_reconcile_operation_id": None,
+                    "outcome_kind": "succeeded",
+                    "result_payload": payload,
+                    "reconciled": True,
+                    "reused": True,
+                }
+            if result.decision is ReconcileDecision.FAILED:
+                return {
+                    "outcome_kind": "failed",
+                    "error_code": result.reason or "write_operation_failed",
+                }
+            return {
+                "outcome_kind": "manual_review",
+                "error_code": result.reason or "manual_review_required",
+            }
+        plan = _plan_from_state(state, run.run_id)
+        try:
+            written = await executor.execute(
+                run.security,
+                plan.tool_name,
+                plan.arguments,
+                target_resource=plan.target_resource,
+                mode=run.mode,
+                write_plan=plan,
+                approval_id=state.get("approval_id"),
+                lease=run.lease,
+            )
+        except ApprovalMismatch as exc:
+            reason = (exc.detail or {}).get("reason")
+            revision = int(state.get("revision") or 1) + 1
+            next_plan = _revised_plan(state, run.run_id, revision)
+            return {
+                "revision": revision,
+                "logical_step": next_plan.logical_step,
+                "operation_id": next_plan.operation_id,
+                "target_resource": next_plan.target_resource,
+                "arguments": dict(next_plan.arguments),
+                "needs_reapproval": True,
+                "supersedes_approval_id": state.get("approval_id"),
+                "supersedes_status": "expired" if reason == "approval_expired" else "invalidated",
+                "approval_id": None,
+            }
+        if not hasattr(written, "status"):
+            raise DomainError("write executor returned an unexpected result", code="write_failed")
+        if written.status in (ToolWriteStatus.EXECUTED, ToolWriteStatus.REUSED):
+            reused = written.status is ToolWriteStatus.REUSED
+            payload = self._success_payload(
+                state,
+                result_payload=written.result_payload,
+                reused=reused,
+                reconciled=False,
+                operation_id=plan.operation_id,
+            )
+            return {
+                "outcome_kind": "succeeded",
+                "result_payload": payload,
+                "reused": reused,
+                "reconciled": False,
+            }
+        if written.status is ToolWriteStatus.RECONCILE_REQUIRED:
+            return {
+                "pending_reconcile_operation_id": plan.operation_id,
+                "outcome_kind": "reconcile",
+                "candidate_events": [{"event_type": "run.reconciling"}],
+            }
+        return {
+            "outcome_kind": "manual_review",
+            "error_code": written.reason or "manual_review_required",
+        }
+
+    def _success_payload(
+        self,
+        state: BusinessOpsState,
+        *,
+        result_payload: Mapping[str, Any] | None,
+        reused: bool,
+        reconciled: bool,
+        operation_id: str,
+    ) -> dict[str, Any]:
+        return {
+            "operation_id": operation_id,
+            "logical_step": state["logical_step"],
+            "tool_name": state["tool_name"],
+            "tool_version": _TOOL_VERSION,
+            "target_resource": state["target_resource"],
+            "reused": reused,
+            "reconciled": reconciled,
+            "result": dict(result_payload) if result_payload is not None else None,
+        }
+
+    def _resume_input(self, values: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        pending = values.get("pending_reconcile_operation_id")
+        if not pending:
+            return None
+        restarted = dict(values)
+        restarted["outcome_kind"] = None
+        restarted["candidate_events"] = []
+        return restarted
+
+    def _result_payload(self, state: Mapping[str, Any]) -> Mapping[str, Any]:
+        payload = state.get("result_payload")
+        if isinstance(payload, Mapping):
+            return payload
+        return {
+            "operation_id": state.get("operation_id"),
+            "logical_step": state.get("logical_step"),
+            "tool_name": state.get("tool_name"),
+            "tool_version": _TOOL_VERSION,
+            "target_resource": state.get("target_resource"),
+            "reused": bool(state.get("reused")),
+            "reconciled": bool(state.get("reconciled")),
+            "result": None,
+        }
+
+    def _outcome_from_state(
+        self, state: Mapping[str, Any], batch: CheckpointBatchPort
+    ) -> ScenarioOutcome | None:
+        kind = state.get("outcome_kind")
+        if kind == "reconcile":
+            return ScenarioOutcome(
+                "reconcile",
+                checkpoint_batch=batch,
+                candidate_events=(CandidateEvent("run.reconciling"),),
+            )
+        if kind == "manual_review":
+            code = state.get("error_code") or "manual_review_required"
+            return ScenarioOutcome(
+                "manual_review",
+                checkpoint_batch=batch,
+                candidate_events=(CandidateEvent("run.manual_review", {"error_code": code}),),
+                error_code=code,
+            )
+        if kind == "failed":
+            code = state.get("error_code") or "write_failed"
+            return ScenarioOutcome(
+                "failed",
+                checkpoint_batch=batch,
+                candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
+                error_code=code,
+            )
+        if kind == "succeeded":
+            payload = self._result_payload(state)
+            return ScenarioOutcome(
+                "succeeded",
+                checkpoint_batch=batch,
+                candidate_events=(CandidateEvent("run.succeeded", payload),),
+                result_payload=payload,
+            )
+        return None
+
+    async def advance(
+        self, ctx: ScenarioRunContext, checkpoint_id: str | None, signal: ResumeSignal | None
+    ) -> ScenarioOutcome:
+        return await self._bridge.advance(
+            self._graph,
+            ctx,
+            checkpoint_id,
+            signal,
+            initial_input=lambda: self._initial_state(ctx.snapshot.input_payload, ctx.run_id),
+            result_payload=self._result_payload,
+            graph_context={"run": ctx, "tool_executor": self._tool_executor},
+            resume_input=self._resume_input,
+            outcome_from_state=self._outcome_from_state,
+        )
+
+
+def build_business_ops_graph(
+    tool_executor: ToolExecutor | None = None,
+    checkpoints: ScenarioCheckpointPort | None = None,
+):
+    if checkpoints is None:
+        raise ValueError("checkpoints are required to build the business ops graph")
+    return BusinessOpsScenario(tool_executor, checkpoints)._graph

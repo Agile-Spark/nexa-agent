@@ -1,0 +1,240 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from nexa.composition import NexaSettings
+from nexa.composition.wiring import build_container
+from nexa.contracts.run import RunStatus
+from nexa.contracts.security import SecurityContext
+from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
+
+pytestmark = pytest.mark.integration
+
+TN = "default"
+OWNER = "ops-owner"
+ARGS = {"project_key": "ops", "title": "Printer", "priority": "high"}
+
+
+def _ctx() -> SecurityContext:
+    now = datetime.now(UTC)
+    return SecurityContext(
+        TN,
+        OWNER,
+        OWNER,
+        frozenset({"employee"}),
+        frozenset({"biz:ticket:write", "runs:write"}),
+        frozenset(),
+        "request-test",
+        now,
+        now + timedelta(hours=1),
+    )
+
+
+def _seed(url: str) -> None:
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """INSERT INTO control.principals
+               (tenant_id, principal_id, principal_kind, username, username_key,
+                password_hash, scopes)
+               VALUES (%s,%s,'user',%s,%s,'unused', ARRAY['biz:ticket:write','runs:write'])
+               ON CONFLICT DO NOTHING""",
+            (TN, OWNER, OWNER, OWNER),
+        )
+        rules = conn.execute(
+            "SELECT rules_jsonb FROM control.policies WHERE tenant_id=%s AND active", (TN,)
+        ).fetchone()[0]
+        rules["rules"].append(
+            {
+                "effect": "allow",
+                "roles": ["*"],
+                "actions": ["tool:execute:biz_create_ticket"],
+                "resources": ["*"],
+            }
+        )
+        conn.execute(
+            "UPDATE control.policies SET rules_jsonb=%s WHERE tenant_id=%s AND active",
+            (Jsonb(rules), TN),
+        )
+
+
+def _worker(url: str, connector: FaultInjectableTicketConnector):
+    return build_container("worker", NexaSettings(database_url=url), biz_write=connector)
+
+
+async def _interrupt_id(outcome) -> str:
+    event = next(item for item in outcome.events if item.event_type == "approval.requested")
+    return event.payload["interrupt_id"]
+
+
+async def _decide(container, run_id, outcome, decision="approved"):
+    return await container.run_service.submit_approval_decision(
+        _ctx(),
+        run_id=run_id,
+        approval_id=outcome.approval_id,
+        decision=decision,
+        expected_state_version=outcome.new_state_version,
+        interrupt_id=await _interrupt_id(outcome),
+    )
+
+
+def _start(url: str, connector: FaultInjectableTicketConnector, hook=None):
+    worker = _worker(url, connector)
+    if hook is not None:
+        worker.run_service.scenario_registry["business_ops"]["1"]._replan_hook = hook
+    return worker
+
+
+def _approval_status(url: str, approval_id: str) -> str:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            "SELECT status FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s",
+            (TN, approval_id),
+        ).fetchone()[0]
+
+
+def _latest_operation_id(url: str, run_id: str) -> str:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT operation_id FROM runtime.approvals
+               WHERE tenant_id=%s AND run_id=%s ORDER BY created_at DESC LIMIT 1""",
+            (TN, run_id),
+        ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("hook", "expire", "old_status"),
+    [
+        (
+            lambda plan, rev: (
+                replace(plan, arguments={**plan.arguments, "title": "Changed"})
+                if rev == 1
+                else plan
+            ),
+            False,
+            "invalidated",
+        ),
+        (
+            lambda plan, rev: (
+                replace(
+                    plan,
+                    target_resource="ticket:other",
+                    arguments={**plan.arguments, "project_key": "other"},
+                )
+                if rev == 1
+                else plan
+            ),
+            False,
+            "invalidated",
+        ),
+        (
+            lambda plan, rev: (
+                replace(plan, operation_id=f"{plan.operation_id}-replay") if rev == 1 else plan
+            ),
+            False,
+            "invalidated",
+        ),
+        (None, True, "expired"),
+    ],
+    ids=["tamper-args", "tamper-target", "swap-operation-id", "expired"],
+)
+async def test_golden_counterexample_1_reapproval_paths(migrated_temp_db, hook, expire, old_status):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector, hook)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        assert waiting.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 0
+        first_approval = waiting.approval_id
+        queued = await _decide(worker, run_id, waiting)
+        if expire:
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    """UPDATE runtime.approvals
+                       SET expires_at=clock_timestamp()-interval '1 second'
+                       WHERE tenant_id=%s AND approval_id=%s""",
+                    (TN, first_approval),
+                )
+        reapproval = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 0
+        assert _approval_status(url, first_approval) == old_status
+        assert _latest_operation_id(url, run_id).endswith(":rev2")
+        queued_b = await _decide(worker, run_id, reapproval)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-3", expected_state_version=queued_b.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+
+
+async def test_interrupt_mismatch_and_rejection_fail_without_writes(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await _decide(worker, run_id, waiting, decision="rejected")
+        rejected = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert rejected.status is RunStatus.FAILED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None
+        assert connector.send_count == 0
+        with psycopg.connect(url) as conn:
+            payload = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.failed'""",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert payload["error_code"] == "approval_rejected"
+
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await _decide(worker, run_id, waiting)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.run_signals SET interrupt_id='mismatched'
+                   WHERE tenant_id=%s AND run_id=%s AND consumed_at IS NULL""",
+                (TN, run_id),
+            )
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert failed.status is RunStatus.FAILED
+        assert connector.send_count == 0
+        with psycopg.connect(url) as conn:
+            payload = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.failed'""",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert payload["error_code"] == "approval_mismatch"

@@ -1,0 +1,217 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from nexa.composition import NexaSettings
+from nexa.composition.wiring import build_container, wire_offline_replay
+from nexa.contracts.errors import ReplayBlocked, StaleLease
+from nexa.contracts.run import RunStatus, TransitionCommand
+from nexa.contracts.security import SecurityContext
+from nexa.l6_adapters.connectors import FaultInjectableTicketConnector
+from nexa.l6_adapters.repositories.operation_ledger_repo import PostgresOperationLedgerRepository
+
+pytestmark = pytest.mark.integration
+
+TN = "default"
+OWNER = "ops-owner"
+ARGS = {"project_key": "ops", "title": "Printer", "priority": "high"}
+
+
+class WorkerCrash(BaseException):
+    pass
+
+
+def _ctx() -> SecurityContext:
+    now = datetime.now(UTC)
+    return SecurityContext(
+        TN,
+        OWNER,
+        OWNER,
+        frozenset({"employee"}),
+        frozenset({"biz:ticket:write", "runs:write"}),
+        frozenset(),
+        "request-test",
+        now,
+        now + timedelta(hours=1),
+    )
+
+
+def _seed(url: str) -> None:
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """INSERT INTO control.principals
+               (tenant_id, principal_id, principal_kind, username, username_key,
+                password_hash, scopes)
+               VALUES (%s,%s,'user',%s,%s,'unused', ARRAY['biz:ticket:write','runs:write'])
+               ON CONFLICT DO NOTHING""",
+            (TN, OWNER, OWNER, OWNER),
+        )
+        rules = conn.execute(
+            "SELECT rules_jsonb FROM control.policies WHERE tenant_id=%s AND active", (TN,)
+        ).fetchone()[0]
+        rules["rules"].append(
+            {
+                "effect": "allow",
+                "roles": ["*"],
+                "actions": ["tool:execute:biz_create_ticket"],
+                "resources": ["*"],
+            }
+        )
+        conn.execute(
+            "UPDATE control.policies SET rules_jsonb=%s WHERE tenant_id=%s AND active",
+            (Jsonb(rules), TN),
+        )
+
+
+def _expire(url: str, run_id: str) -> None:
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            """UPDATE runtime.runs SET lease_until=clock_timestamp()-interval '1 second'
+               WHERE tenant_id=%s AND run_id=%s""",
+            (TN, run_id),
+        )
+
+
+def _ledger_row(url: str, operation_id: str):
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT status, fencing_token FROM runtime.operation_ledger
+               WHERE tenant_id=%s AND operation_id=%s""",
+            (TN, operation_id),
+        ).fetchone()
+
+
+def _prepare_crash(url: str, connector: FaultInjectableTicketConnector):
+    return build_container("worker", NexaSettings(database_url=url), biz_write=connector)
+
+
+@pytest.mark.parametrize(
+    ("lookup", "supports_lookup", "expected"),
+    [
+        (None, True, RunStatus.SUCCEEDED),
+        ("failed", True, RunStatus.FAILED),
+        ("definitely_not_accepted", True, RunStatus.FAILED),
+        ("indeterminate", True, RunStatus.MANUAL_REVIEW),
+        (None, False, RunStatus.MANUAL_REVIEW),
+    ],
+    ids=["succeeded", "failed", "not-accepted", "indeterminate", "lookup-unsupported"],
+)
+async def test_golden_counterexample_2_crash_then_reconcile(
+    migrated_temp_db, lookup, supports_lookup, expected
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    if not supports_lookup:
+        tool = worker.tool_registry.get("biz_create_ticket")
+        worker.tool_registry._tools["biz_create_ticket"] = replace(
+            tool, spec=replace(tool.spec, supports_lookup=False)
+        )
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            lookup_override=lookup,
+            error=WorkerCrash(),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        assert connector.send_count == 1
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        running = await worker.run_store.get_run(TN, run_id)
+        assert running is not None and running.status is RunStatus.RUNNING
+        old_fence = running.fencing_token
+        old_owner = running.lease_owner
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert connector.send_count == 1
+        assert reconciling.status is RunStatus.RECONCILING
+        assert reconciling.enqueued_job_id is not None
+        taken = await worker.run_store.get_run(TN, run_id)
+        assert taken is not None
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is expected
+        if supports_lookup:
+            assert connector.lookup_count == 1
+        else:
+            assert connector.lookup_count == 0
+        ledger = PostgresOperationLedgerRepository(url)
+        with pytest.raises(StaleLease):
+            await ledger.update_status(
+                tenant_id=TN,
+                operation_id=operation_id,
+                lease_owner=old_owner or "worker-1",
+                fencing_token=old_fence,
+                expected_statuses=("in_flight", "unknown", "succeeded", "failed", "manual_review"),
+                next_status="succeeded",
+            )
+        with pytest.raises(StaleLease):
+            await worker.run_store.commit_transition(
+                TransitionCommand(
+                    TN,
+                    run_id,
+                    queued.new_state_version,
+                    old_owner or "worker-1",
+                    old_fence,
+                    RunStatus.SUCCEEDED,
+                )
+            )
+
+
+async def test_offline_replay_rejects_live_connector_and_does_not_write(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    live = build_container("worker", NexaSettings(database_url=url), biz_write=connector)
+    with pytest.raises(ReplayBlocked):
+        wire_offline_replay(
+            NexaSettings(database_url=url),
+            scenario_registry=live.run_service.scenario_registry,
+        )
+    with pytest.raises(ReplayBlocked):
+        build_container(
+            "offline_replay",
+            NexaSettings(database_url=url),
+            biz_write=connector,
+        )
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    assert isinstance(replay.operation_ledger, PostgresOperationLedgerRepository)
+    assert replay.operation_ledger._read_only is True
+    with psycopg.connect(url) as conn:
+        before = conn.execute("SELECT count(*) FROM runtime.operation_ledger").fetchone()[0]
+    assert connector.send_count == 0
+    assert connector.lookup_count == 0
+    with psycopg.connect(url) as conn:
+        after = conn.execute("SELECT count(*) FROM runtime.operation_ledger").fetchone()[0]
+    assert after == before
