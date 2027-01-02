@@ -275,6 +275,7 @@ def build_container(
             control_store=store,
             default_kb_id=settings.knowledge_kb_id,
             offline_replay=replay,
+            audit_log=None if replay else store,
         )
         assert store is not None and policy is not None
         if not replay:

@@ -37,6 +37,7 @@ from nexa.x1_governance.identity.passwords import (
     verify_password,
 )
 from nexa.x1_governance.identity.roles import DEFAULT_ROLE_SCOPES
+from nexa.x1_governance.policy.engine import BoundPolicyAuthorizer, PolicyEngine
 
 IDLE_TIMEOUT = timedelta(minutes=30)
 ABSOLUTE_TIMEOUT = timedelta(hours=8)
@@ -246,6 +247,11 @@ class X1GovernanceFacade:
         attrs: Mapping[str, Any] | None = None,
     ) -> bool:
         return await self._policy.authorize(ctx, action, resource, attrs)
+
+    async def snapshot_authorizer(self, ctx: SecurityContext) -> BoundPolicyAuthorizer:
+        if not isinstance(self._policy, PolicyEngine):
+            raise TypeError("policy engine cannot snapshot authorization")
+        return await self._policy.snapshot_authorizer(ctx)
 
     async def audit(
         self,

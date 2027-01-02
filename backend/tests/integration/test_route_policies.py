@@ -59,3 +59,42 @@ def test_route_policies_cover_both_prefixes(kb_settings: Settings, worker: Inlin
         assert employee.post("/api/search", json={"query": "x"}).status_code == 403
         assert employee.get("/api/chat/usage/stats").status_code == 403
         assert employee.get("/chat/sessions").status_code == 200
+        inner.cookies.clear()
+        for method, path in (
+            ("GET", "/approvals"),
+            ("GET", "/api/approvals"),
+            ("GET", "/approvals/approval-missing"),
+            ("GET", "/api/approvals/approval-missing"),
+            ("POST", "/approvals/approval-missing/decision"),
+            ("POST", "/api/approvals/approval-missing/decision"),
+        ):
+            assert (method, path.replace("approval-missing", "{approval_id}")) in ROUTE_POLICIES
+            unauth = inner.request(
+                method,
+                path,
+                headers={"Origin": TEST_ORIGIN},
+                json={} if method == "POST" else None,
+            )
+            assert unauth.status_code == 401, f"{method} {path} -> {unauth.status_code}"
+        logged_in = BrowserClient(inner)
+        assert logged_in.login("staff", "password12").status_code == 200
+        missing_csrf = logged_in.inner.post(
+            "/approvals/approval-missing/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": 1,
+                "interrupt_id": "interrupt-1",
+            },
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert missing_csrf.status_code == 403
+        missing_origin = logged_in.inner.post(
+            "/api/approvals/approval-missing/decision",
+            json={
+                "decision": "approved",
+                "expected_state_version": 1,
+                "interrupt_id": "interrupt-1",
+            },
+            headers={"X-CSRF-Token": logged_in.csrf_token},
+        )
+        assert missing_origin.status_code == 403

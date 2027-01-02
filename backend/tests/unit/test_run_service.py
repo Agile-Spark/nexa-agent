@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from nexa.contracts.control import KBIndexVersionRecord, SceneReleaseRecord
-from nexa.contracts.errors import ControlStoreUnavailableError, VersionConflict
-from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.errors import AuthorizationError, ControlStoreUnavailableError, VersionConflict
+from nexa.contracts.ports.control import AuditLogPort, ControlStorePort
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
     ApprovalDraft,
@@ -20,6 +20,7 @@ from nexa.contracts.run import (
     validate_json_input,
 )
 from nexa.contracts.security import PrincipalKind, SecurityContext
+from nexa.contracts.tool import ApprovalRecord, ApprovalView
 from nexa.l2_application.execution import RunService
 from nexa.l2_application.execution.session_service import SessionService
 
@@ -539,3 +540,194 @@ async def test_prepare_transition_forwards_invalidated_approval_fields():
     assert command.invalidated_approval_id == "approval-old"
     assert command.invalidated_approval_status == "expired"
     assert command.next_job is None
+
+
+def _approval_view() -> ApprovalView:
+    return ApprovalView(
+        approval=ApprovalRecord(
+            "tenant",
+            "approval-1",
+            "run-1",
+            "owner",
+            "biz_create_ticket",
+            "1",
+            "ticket:ops",
+            "hash",
+            "op-1",
+            "pending",
+            datetime.now(UTC),
+        ),
+        interrupt_id="interrupt-1",
+        reason="need ticket",
+        run_status=RunStatus.WAITING_APPROVAL,
+        run_state_version=1,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+
+
+async def test_get_and_list_approvals_delegate_to_store(run_service):
+    view = _approval_view()
+    run_service.run_store.get_approval.return_value = view
+    run_service.run_store.list_approvals.return_value = ((view,), 1)
+    assert await run_service.get_approval("tenant", "approval-1") is view
+    items, total = await run_service.list_approvals(
+        "tenant", run_id="run-1", principal_id="owner", status="pending", limit=10, offset=2
+    )
+    assert items == (view,) and total == 1
+    run_service.run_store.get_approval.assert_awaited_once_with("tenant", "approval-1")
+    run_service.run_store.list_approvals.assert_awaited_once_with(
+        "tenant",
+        run_id="run-1",
+        principal_id="owner",
+        status="pending",
+        limit=10,
+        offset=2,
+    )
+    run_service.run_store.list_visible_approvals.return_value = ((view,), 1)
+
+    def visible(approval_id: str, run_id: str, principal_id: str) -> bool:
+        return True
+
+    items, total = await run_service.list_visible_approvals(
+        "tenant",
+        run_id="run-1",
+        principal_id="owner",
+        status="pending",
+        limit=10,
+        offset=2,
+        is_visible=visible,
+    )
+    assert items == (view,) and total == 1
+    run_service.run_store.list_visible_approvals.assert_awaited_once_with(
+        "tenant",
+        run_id="run-1",
+        principal_id="owner",
+        status="pending",
+        limit=10,
+        offset=2,
+        is_visible=visible,
+    )
+
+
+@pytest.mark.parametrize("same_field", ["principal_id", "actor_id"])
+async def test_submit_approval_decision_rejects_self_approval(same_field):
+    store = AsyncMock(spec=RunStorePort)
+    store.get_run.return_value = RunRecord(
+        "tenant", "run-1", None, "owner", RunStatus.WAITING_APPROVAL, 1
+    )
+    audit = AsyncMock(spec=AuditLogPort)
+    relay = Mock()
+    relay.notify_committed = AsyncMock()
+    service = RunService(
+        store,
+        SessionService(store),
+        relay,
+        scenario_registry={},
+        audit_log=audit,
+    )
+    now = datetime.now(UTC)
+    ctx = SecurityContext(
+        "tenant",
+        "owner" if same_field == "principal_id" else "approver",
+        "owner" if same_field == "actor_id" else "approver",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now,
+    )
+    with pytest.raises(AuthorizationError, match="approver cannot decide own run"):
+        await service.submit_approval_decision(
+            ctx,
+            run_id="run-1",
+            approval_id="approval-1",
+            decision="approved",
+            expected_state_version=1,
+            interrupt_id="interrupt-1",
+        )
+    store.record_approval_decision.assert_not_awaited()
+    event = audit.append.await_args.args[1]
+    assert event["result"] == "denied"
+    assert event["action"] == "approvals:decide"
+
+
+async def test_submit_approval_decision_writes_ok_audit():
+    store = AsyncMock(spec=RunStorePort)
+    store.get_run.return_value = RunRecord(
+        "tenant", "run-1", None, "owner", RunStatus.WAITING_APPROVAL, 1
+    )
+    store.record_approval_decision.return_value = Mock(events=(), status=RunStatus.QUEUED)
+    audit = AsyncMock(spec=AuditLogPort)
+    relay = Mock()
+    relay.notify_committed = AsyncMock()
+    service = RunService(
+        store,
+        SessionService(store),
+        relay,
+        scenario_registry={},
+        audit_log=audit,
+    )
+    now = datetime.now(UTC)
+    ctx = SecurityContext(
+        "tenant",
+        "approver",
+        "approver",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now,
+    )
+    result = await service.submit_approval_decision(
+        ctx,
+        run_id="run-1",
+        approval_id="approval-1",
+        decision="approved",
+        expected_state_version=1,
+        interrupt_id="interrupt-1",
+    )
+    assert result.status is RunStatus.QUEUED
+    command = store.record_approval_decision.await_args.args[0]
+    assert command.ok_audit is not None
+    assert command.ok_audit["result"] == "ok"
+    assert command.ok_audit["action"] == "approvals:decide"
+    audit.append.assert_not_awaited()
+    relay.notify_committed.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "version",
+    [10**4300, 2**63 - 1, 2**63, -1],
+    ids=["4300-nines", "bigint-max", "bigint-overflow", "negative"],
+)
+async def test_submit_approval_decision_rejects_out_of_range_state_version(version):
+    store = AsyncMock(spec=RunStorePort)
+    store.get_run.return_value = RunRecord(
+        "tenant", "run-1", None, "owner", RunStatus.WAITING_APPROVAL, 1
+    )
+    service = RunService(store, SessionService(store), Mock(), scenario_registry={})
+    now = datetime.now(UTC)
+    ctx = SecurityContext(
+        "tenant",
+        "approver",
+        "approver",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now,
+    )
+    with pytest.raises(VersionConflict, match="state version mismatch"):
+        await service.submit_approval_decision(
+            ctx,
+            run_id="run-1",
+            approval_id="approval-1",
+            decision="approved",
+            expected_state_version=version,
+            interrupt_id="interrupt-1",
+        )
+    store.record_approval_decision.assert_not_awaited()

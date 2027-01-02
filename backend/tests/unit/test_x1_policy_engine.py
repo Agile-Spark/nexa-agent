@@ -10,6 +10,7 @@ from nexa.contracts.security import PolicyRecord, PrincipalKind, PrincipalRecord
 from nexa.x1_governance.api import IDLE_TIMEOUT, X1GovernanceFacade, token_digest
 from nexa.x1_governance.identity.clock import FrozenClock
 from nexa.x1_governance.identity.passwords import hash_password
+from nexa.x1_governance.identity.roles import DEFAULT_ROLE_SCOPES, EMPLOYEE_SCOPES
 from nexa.x1_governance.policy.engine import PolicyEngine
 
 
@@ -234,3 +235,226 @@ async def test_policy_rechecks_expiry_after_reading_policy() -> None:
     assert not await engine.authorize(ctx, "read", "resource")
     assert not await engine.authorize(ctx, "read", "resource")
     store.get_active_policy.assert_awaited_once_with("tenant")
+
+
+def _v1_default_rules() -> dict:
+    return {
+        "default_effect": "deny",
+        "role_scopes": {
+            "employee": ["chat:read", "chat:write", "runs:read", "runs:write"],
+            "admin": [
+                "chat:read",
+                "chat:write",
+                "runs:read",
+                "runs:write",
+                "kb:read",
+                "kb:write",
+                "search:query",
+                "settings:read",
+                "users:read",
+                "users:write",
+                "audit:read",
+            ],
+        },
+        "rules": [
+            {
+                "id": "employee-runs:read",
+                "effect": "allow",
+                "roles": ["employee"],
+                "scopes": ["runs:read"],
+                "actions": ["runs:read"],
+                "resources": ["*"],
+                "conditions": {"owner_only": True},
+            }
+        ],
+    }
+
+
+def _ctx(clock: FrozenClock, *, principal: str, actor: str, role: str) -> SecurityContext:
+    now = clock.now()
+    return SecurityContext(
+        "tenant",
+        principal,
+        actor,
+        frozenset({role}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now + timedelta(minutes=1),
+    )
+
+
+async def test_default_roles_include_approval_scopes() -> None:
+    assert "approvals:read" in EMPLOYEE_SCOPES
+    assert "approvals:decide" in DEFAULT_ROLE_SCOPES["admin"]
+    assert "approvals:decide" not in EMPLOYEE_SCOPES
+
+
+async def test_not_owner_requires_distinct_non_empty_owner() -> None:
+    clock = FrozenClock()
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant",
+        "custom",
+        {
+            "rules": [
+                {
+                    "effect": "allow",
+                    "roles": ["admin"],
+                    "actions": ["approvals:decide"],
+                    "resources": ["*"],
+                    "conditions": {"not_owner": True},
+                }
+            ]
+        },
+        True,
+        clock.now(),
+        clock.now(),
+    )
+    engine = PolicyEngine(store, clock=clock)
+    admin = _ctx(clock, principal="admin-1", actor="admin-1", role="admin")
+    assert await engine.authorize(
+        admin, "approvals:decide", "approval:1", {"owner_id": "employee-1"}
+    )
+    assert not await engine.authorize(
+        admin, "approvals:decide", "approval:1", {"owner_id": "admin-1"}
+    )
+    assert not await engine.authorize(
+        replace(admin, actor_id="employee-1"),
+        "approvals:decide",
+        "approval:1",
+        {"owner_id": "employee-1"},
+    )
+    assert not await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": ""})
+    assert not await engine.authorize(admin, "approvals:decide", "approval:1", {})
+
+
+async def test_v1_default_injects_approval_rules_without_mutating_store() -> None:
+    clock = FrozenClock()
+    rules = _v1_default_rules()
+    stored = PolicyRecord("tenant", "v1-default", rules, True, clock.now(), clock.now())
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = stored
+    engine = PolicyEngine(store, clock=clock)
+    employee = _ctx(clock, principal="emp", actor="emp", role="employee")
+    admin = _ctx(clock, principal="adm", actor="adm", role="admin")
+    assert await engine.authorize(
+        employee, "approvals:read", "approval:1", {"owner_id": "emp", "target_tenant_id": "tenant"}
+    )
+    assert not await engine.authorize(
+        employee, "approvals:read", "approval:1", {"owner_id": "other"}
+    )
+    assert not await engine.authorize(
+        employee, "approvals:decide", "approval:1", {"owner_id": "other"}
+    )
+    assert await engine.authorize(
+        admin, "approvals:read", "approvals", {"target_tenant_id": "tenant"}
+    )
+    assert await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": "emp"})
+    assert not await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": "adm"})
+    assert "approvals:read" not in rules["role_scopes"]["employee"]
+    assert all(rule.get("id") != "admin-approvals:decide" for rule in rules["rules"])
+
+
+async def test_custom_policy_and_explicit_allow_are_not_overwritten() -> None:
+    clock = FrozenClock()
+    store = Mock(spec=ControlStorePort)
+    custom = {
+        "default_effect": "deny",
+        "role_scopes": {"employee": ["runs:read"], "admin": ["runs:read"]},
+        "rules": [],
+    }
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant", "custom-v2", custom, True, clock.now(), clock.now()
+    )
+    engine = PolicyEngine(store, clock=clock)
+    admin = _ctx(clock, principal="adm", actor="adm", role="admin")
+    employee = _ctx(clock, principal="emp", actor="emp", role="employee")
+    assert not await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": "emp"})
+    assert not await engine.authorize(employee, "approvals:read", "approval:1", {"owner_id": "emp"})
+
+    explicit = _v1_default_rules()
+    explicit["role_scopes"]["admin"] = [*explicit["role_scopes"]["admin"], "approvals:decide"]
+    explicit["rules"].append(
+        {
+            "id": "custom-decide",
+            "effect": "allow",
+            "roles": ["admin"],
+            "scopes": ["approvals:decide"],
+            "actions": ["approvals:decide"],
+            "resources": ["approval:special"],
+        }
+    )
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant", "v1-default", explicit, True, clock.now(), clock.now()
+    )
+    assert await engine.authorize(
+        admin, "approvals:decide", "approval:special", {"owner_id": "adm"}
+    )
+    assert not await engine.authorize(
+        admin, "approvals:decide", "approval:other", {"owner_id": "emp"}
+    )
+
+
+async def test_explicit_deny_still_wins_over_injected_defaults() -> None:
+    clock = FrozenClock()
+    rules = _v1_default_rules()
+    rules["rules"].append(
+        {
+            "id": "deny-admin-decide",
+            "effect": "deny",
+            "roles": ["admin"],
+            "actions": ["approvals:decide"],
+            "resources": ["*"],
+        }
+    )
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant", "v1-default", rules, True, clock.now(), clock.now()
+    )
+    engine = PolicyEngine(store, clock=clock)
+    admin = _ctx(clock, principal="adm", actor="adm", role="admin")
+    assert not await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": "emp"})
+
+
+async def test_snapshot_authorizer_reads_active_policy_once() -> None:
+    clock = FrozenClock()
+    now = clock.now()
+    ctx = SecurityContext(
+        "tenant",
+        "adm",
+        "adm",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now + timedelta(minutes=1),
+    )
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant",
+        "v1-default",
+        _v1_default_rules(),
+        True,
+        now,
+        now,
+    )
+    engine = PolicyEngine(store, clock=clock)
+    authorizer = await engine.snapshot_authorizer(ctx)
+    store.get_active_policy.assert_awaited_once_with("tenant")
+    for index in range(25):
+        assert authorizer.authorize(
+            "approvals:read",
+            f"approval:{index}",
+            {"target_tenant_id": "tenant", "owner_id": "emp", "run_id": f"run-{index}"},
+        )
+    store.get_active_policy.assert_awaited_once_with("tenant")
+    assert await engine.authorize(
+        ctx,
+        "approvals:read",
+        "approval:0",
+        {"target_tenant_id": "tenant", "owner_id": "emp", "run_id": "run-0"},
+    )
+    assert store.get_active_policy.await_count == 2

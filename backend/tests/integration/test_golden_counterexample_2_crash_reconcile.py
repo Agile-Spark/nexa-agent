@@ -29,6 +29,9 @@ class WorkerCrash(BaseException):
     pass
 
 
+APPROVER = "ops-approver"
+
+
 def _ctx() -> SecurityContext:
     now = datetime.now(UTC)
     return SecurityContext(
@@ -37,6 +40,21 @@ def _ctx() -> SecurityContext:
         OWNER,
         frozenset({"employee"}),
         frozenset({"biz:ticket:write", "runs:write"}),
+        frozenset(),
+        "request-test",
+        now,
+        now + timedelta(hours=1),
+    )
+
+
+def _approver_ctx() -> SecurityContext:
+    now = datetime.now(UTC)
+    return SecurityContext(
+        TN,
+        APPROVER,
+        APPROVER,
+        frozenset({"admin"}),
+        frozenset({"approvals:decide"}),
         frozenset(),
         "request-test",
         now,
@@ -159,7 +177,7 @@ async def test_golden_counterexample_2_crash_then_reconcile(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -312,7 +330,7 @@ async def test_default_worker_takeover_without_shared_connector_is_manual_review
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker1.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -374,7 +392,7 @@ async def test_payload_conflict_after_accepted_write_reconciles_without_reapprov
         )
         approval_id = waiting.approval_id
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=approval_id,
             decision="approved",
@@ -462,7 +480,7 @@ async def test_reconcile_store_failure_terminal_offline_replay_skips_lookup(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -528,7 +546,7 @@ async def _crash_accepted(worker, connector, url):
         TN, run_id, owner_id="worker-1", expected_state_version=0
     )
     queued = await worker.run_service.submit_approval_decision(
-        _ctx(),
+        _approver_ctx(),
         run_id=run_id,
         approval_id=waiting.approval_id,
         decision="approved",
@@ -739,7 +757,7 @@ async def test_cross_run_same_args_offline_replay_does_not_reuse_foreign_ledger(
             TN, run_a, owner_id="worker-a", expected_state_version=0
         )
         queued_a = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_a,
             approval_id=waiting_a.approval_id,
             decision="approved",
@@ -764,7 +782,7 @@ async def test_cross_run_same_args_offline_replay_does_not_reuse_foreign_ledger(
             TN, run_b, owner_id="worker-b", expected_state_version=0
         )
         queued_b = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_b,
             approval_id=waiting_b.approval_id,
             decision="approved",
@@ -829,7 +847,7 @@ async def test_occupied_foreign_operation_id_after_consume_reconciles_original(
             TN, run_a, owner_id="worker-a", expected_state_version=0
         )
         queued_a = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_a,
             approval_id=waiting_a.approval_id,
             decision="approved",
@@ -898,7 +916,7 @@ async def test_logical_step_only_replan_publishes_ledger_metadata(migrated_temp_
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -962,7 +980,7 @@ async def test_reconcile_success_uses_ledger_metadata_when_followup_read_fails(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1185,7 +1203,7 @@ async def test_timeout_after_accept_survives_post_write_get_operation_failure(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1233,7 +1251,7 @@ async def test_successful_write_survives_post_write_get_operation_failure(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1270,7 +1288,7 @@ async def test_accepted_write_persist_failure_stays_reconcilable(migrated_temp_d
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1341,7 +1359,7 @@ async def test_empty_logical_step_is_published_from_ledger(migrated_temp_db):
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1423,7 +1441,7 @@ async def test_lookup_timeout_manual_review_uses_spec_error_code(migrated_temp_d
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1687,7 +1705,7 @@ async def test_reconcile_terminal_commit_crash_keeps_canonical_error_code(
             TN, run_id, owner_id="worker-1", expected_state_version=0
         )
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1782,7 +1800,7 @@ async def _manual_review_run(worker, connector, url, monkeypatch):
     assert paused is not None and paused.checkpoint_id is not None
     approval_checkpoint = paused.checkpoint_id
     queued = await worker.run_service.submit_approval_decision(
-        _ctx(),
+        _approver_ctx(),
         run_id=run_id,
         approval_id=waiting.approval_id,
         decision="approved",
@@ -1871,7 +1889,7 @@ async def test_business_ops_failed_replay_honors_requested_checkpoint(
         assert paused is not None and paused.checkpoint_id is not None
         approval_checkpoint = paused.checkpoint_id
         queued = await worker.run_service.submit_approval_decision(
-            _ctx(),
+            _approver_ctx(),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",

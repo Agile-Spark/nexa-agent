@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -232,7 +233,7 @@ async def _pause_run(worker, ctx, scene_id, scene_version="1"):
 
 async def _resume_run(worker, ctx, created, waiting):
     await worker.run_service.submit_approval_decision(
-        ctx,
+        replace(ctx, principal_id=ACTOR, actor_id=ACTOR),
         run_id=created.run.run_id,
         approval_id=waiting.approval_id,
         decision="approved",
@@ -1010,7 +1011,7 @@ async def test_resume_wait_reloads_revoked_kb_allowlist(migrated_temp_db):
         _insert_release(url, scenario.scene_id, "1", "active")
         created, waiting = await _pause_run(worker, ctx, scenario.scene_id, "1")
         await worker.run_service.submit_approval_decision(
-            ctx,
+            replace(ctx, principal_id=ACTOR, actor_id=ACTOR),
             run_id=created.run.run_id,
             approval_id=waiting.approval_id,
             decision="approved",
