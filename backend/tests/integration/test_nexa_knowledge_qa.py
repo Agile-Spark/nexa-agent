@@ -1579,3 +1579,49 @@ async def test_real_worker_preserves_scopes_for_duplicate_adaptive_action_ids(
             ("other", PASSAGE)
         ]
         assert delivered == [([DOC], [f"{DOC}:0"])]
+
+
+async def test_knowledge_qa_finalizer_budget_keeps_checkpoint(
+    configured, monkeypatch, offline_models
+):
+    url = configured.database_url
+    offline_models(OfflineProvider("standard"))
+    await asyncio.to_thread(_seed_docs, configured, [(DOC, TITLE, "travel", PASSAGE, 1)])
+    async with _browsers(configured, live=True) as (_, employee, _):
+        _grant(url)
+        worker = wiring.wire_worker(replace(NexaSettings.from_env(), database_url=url))
+        worker_scenario = worker.run_service.scenario_registry["knowledge_qa"]["1"]
+        worker_scenario._budget = BudgetLimits(max_steps=8)
+        created = await employee.post(
+            "/runs", json={"scene_id": "knowledge_qa", "input": {"question": QUESTION}}
+        )
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        async with worker.worker_runtime.open(), asyncio.timeout(15):
+            await worker.worker_runtime.app.run_worker_async(
+                wait=False, install_signal_handlers=False, listen_notify=False
+            )
+        with psycopg.connect(url) as conn:
+            status, checkpoint_id, saved = conn.execute(
+                "SELECT status, checkpoint_id, result_payload FROM runtime.runs WHERE run_id=%s",
+                (run_id,),
+            ).fetchone()
+            refs = conn.execute(
+                "SELECT count(*) FROM runtime.run_checkpoint_refs WHERE run_id=%s",
+                (run_id,),
+            ).fetchone()[0]
+            stored = conn.execute(
+                "SELECT checkpoint_id FROM runtime.checkpoints "
+                "WHERE thread_id=%s AND checkpoint_id=%s AND checkpoint_ns=''",
+                (f"{TENANT}:{run_id}", checkpoint_id),
+            ).fetchone()
+            error = conn.execute(
+                "SELECT payload_jsonb FROM runtime.run_events "
+                "WHERE run_id=%s ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()[0]
+        assert (status, saved) == ("failed", None)
+        assert error == {"error_code": "budget_exceeded"}
+        assert checkpoint_id
+        assert refs >= 1
+        assert stored == (checkpoint_id,)

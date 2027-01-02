@@ -979,3 +979,59 @@ def test_offline_replay_rejects_deque_wrapped_defaults_and_blocked_port_subclass
             )
     with pytest.raises(ReplayBlocked, match="live write"):
         wire_offline_replay(settings, biz_write=OverrideReplay())
+
+
+def test_offline_replay_rejects_builtin_bound_method_holding_live_write():
+    from collections import deque
+
+    from nexa.composition.container import ReplayBlockedWritePort
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import wire_offline_replay
+    from nexa.contracts.ports.connector_write import WriteLookupResult, WriteLookupStatus
+    from nexa.l3_scenarios.controlled import ControlledScenario
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+
+    class CustomWriteAdapter:
+        is_production = False
+
+        async def send(self, ctx, operation_id, target_resource, payload):
+            return {"ticket_id": "custom"}
+
+        async def lookup(self, ctx, operation_id):
+            return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
+
+    class BoundBuiltinWrap:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, write):
+            queue = deque([write])
+            self.take = queue.popleft
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(
+            settings,
+            scenario_registry={"runtime_check": {"1": BoundBuiltinWrap(CustomWriteAdapter())}},
+        )
+    with pytest.raises(ReplayBlocked, match="live write"):
+        build_container(
+            "offline_replay",
+            settings,
+            scenario_registry={"runtime_check": {"1": BoundBuiltinWrap(CustomWriteAdapter())}},
+        )
+    wire_offline_replay(
+        settings,
+        scenario_registry={"runtime_check": {"1": BoundBuiltinWrap(ReplayBlockedWritePort())}},
+    )
+    build_container(
+        "offline_replay",
+        settings,
+        scenario_registry={"runtime_check": {"1": BoundBuiltinWrap(ReplayBlockedWritePort())}},
+    )

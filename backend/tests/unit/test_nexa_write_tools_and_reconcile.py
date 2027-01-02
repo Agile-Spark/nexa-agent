@@ -403,7 +403,9 @@ async def test_offline_replay_reuses_succeeded_and_blocks_otherwise():
             "status": "created",
         },
     )
-    reused = await _execute(executor, mode="offline_replay", lease=None, approval_id=None)
+    reused = await _execute(
+        executor, mode="offline_replay", lease=None, approval_id=None, run_id="run-1"
+    )
     assert reused.status is ToolWriteStatus.REUSED
     assert connector.send_count == 0
     assert ledger.reserve_calls == 0
@@ -632,6 +634,12 @@ async def test_offline_replay_rejects_run_plan_and_target_mismatch():
     other_run = replace(LEASE, run_id="run-other")
     with pytest.raises(ReplayBlocked):
         await _execute(executor, mode="offline_replay", lease=other_run, approval_id=None)
+    with pytest.raises(ReplayBlocked):
+        await _execute(
+            executor, mode="offline_replay", lease=None, approval_id=None, run_id="run-other"
+        )
+    with pytest.raises(ReplayBlocked):
+        await _execute(executor, mode="offline_replay", lease=None, approval_id=None)
     with pytest.raises(ReplayBlocked):
         await _execute(
             executor,

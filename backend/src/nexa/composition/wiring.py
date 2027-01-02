@@ -486,10 +486,11 @@ def _scenario_children(obj: Any) -> tuple[Any, ...]:
         children.extend(obj.args)
         if obj.keywords:
             children.extend(obj.keywords.values())
-    method_func = getattr(obj, "__func__", _MISSING)
     method_self = getattr(obj, "__self__", _MISSING)
-    if method_func is not _MISSING and method_self is not _MISSING and callable(method_func):
+    if method_self is not _MISSING and method_self is not None:
         children.append(method_self)
+    method_func = getattr(obj, "__func__", _MISSING)
+    if method_func is not _MISSING and method_func is not None:
         children.append(method_func)
     wrapped = getattr(obj, "__wrapped__", _MISSING)
     if wrapped is not _MISSING:

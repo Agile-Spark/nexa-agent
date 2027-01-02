@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -26,6 +27,10 @@ from nexa.contracts.run import (
 )
 
 from .kernel.hitl import ApprovalHook, HitlHook
+
+
+class _UncommittedBatch:
+    latest_checkpoint_id: str | None = None
 
 
 class LangGraphScenarioBridge:
@@ -116,13 +121,17 @@ class LangGraphScenarioBridge:
                     invalidated_approval_id=draft.supersedes_approval_id,
                     invalidated_approval_status=draft.supersedes_status,
                 )
-            batch = session.take_batch(thread_id=thread_id)
+            mapped = None
             if outcome_from_state is not None:
-                mapped = outcome_from_state(value, batch)
-                if mapped is not None:
-                    return mapped
-            payload = result_payload(value)
-            finalizer = finalize_success(value, payload) if finalize_success else None
+                mapped = outcome_from_state(value, _UncommittedBatch())
+            payload = None
+            finalizer = None
+            if mapped is None:
+                payload = result_payload(value)
+                finalizer = finalize_success(value, payload) if finalize_success else None
+            batch = session.take_batch(thread_id=thread_id)
+            if mapped is not None:
+                return replace(mapped, checkpoint_batch=batch)
             return ScenarioOutcome(
                 "succeeded",
                 checkpoint_batch=batch,

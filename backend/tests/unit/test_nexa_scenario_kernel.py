@@ -11,6 +11,7 @@ from langgraph.types import interrupt
 from nexa.contracts.errors import (
     ApprovalMismatch,
     ControlStoreUnavailableError,
+    DomainError,
     KnowledgeStoreUnavailableError,
     ReplayBlocked,
 )
@@ -141,6 +142,24 @@ class MemoryPort:
     def open_session(self, thread_id, checkpoint_id):
         self.opened.append((thread_id, checkpoint_id))
         return MemorySession(self.saver)
+
+
+class ClearingMemorySession(MemorySession):
+    def __init__(self, saver):
+        super().__init__(saver)
+        self._taken = False
+
+    def take_batch(self, *, thread_id):
+        if self._taken:
+            return _Batch()
+        self._taken = True
+        return super().take_batch(thread_id=thread_id)
+
+
+class ClearingMemoryPort(MemoryPort):
+    def open_session(self, thread_id, checkpoint_id):
+        self.opened.append((thread_id, checkpoint_id))
+        return ClearingMemorySession(self.saver)
 
 
 async def test_bridge_maps_real_graph_interrupt_and_validates_exact_resume(run_context):
@@ -485,3 +504,31 @@ async def test_bridge_passthrough_store_errors_only_during_offline_replay(run_co
             initial_input=lambda: {"ok": True},
             result_payload=dict,
         )
+
+
+async def test_bridge_keeps_checkpoint_when_finalizer_raises(run_context):
+    async def finish(_state):
+        return {"answer": "ok"}
+
+    builder = StateGraph(dict)
+    builder.add_node("finish", finish)
+    builder.add_edge(START, "finish")
+    builder.add_edge("finish", END)
+    graph = builder.compile()
+
+    def boom(_state, _payload):
+        raise DomainError("step budget exceeded", code="budget_exceeded")
+
+    outcome = await LangGraphScenarioBridge(ClearingMemoryPort()).advance(
+        graph,
+        run_context,
+        None,
+        None,
+        initial_input=lambda: {},
+        result_payload=lambda state: {"answer": state.get("answer")},
+        finalize_success=boom,
+    )
+    assert outcome.kind == "failed"
+    assert outcome.error_code == "budget_exceeded"
+    assert outcome.checkpoint_batch is not None
+    assert outcome.checkpoint_batch.latest_checkpoint_id

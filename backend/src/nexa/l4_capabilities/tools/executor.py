@@ -67,6 +67,7 @@ class ToolExecutor:
         write_plan: WritePlan | None = None,
         approval_id: str | None = None,
         lease: LeaseToken | None = None,
+        run_id: str | None = None,
     ) -> Mapping[str, Any] | ToolWriteResult:
         action = f"tool:execute:{tool_name}"
         resource = target_resource or f"tool:{tool_name}"
@@ -90,6 +91,7 @@ class ToolExecutor:
                 write_plan=write_plan,
                 approval_id=approval_id,
                 lease=lease,
+                run_id=run_id,
                 action=action,
                 audit_fields=audit_fields,
             )
@@ -202,6 +204,13 @@ class ToolExecutor:
         if lease.tenant_id != ctx.tenant_id:
             raise StaleLease("stale lease or fencing token")
 
+    @staticmethod
+    def _replay_owns_record(
+        record_run_id: str, *, lease: LeaseToken | None, run_id: str | None
+    ) -> bool:
+        expected = {value for value in (run_id, None if lease is None else lease.run_id) if value}
+        return len(expected) == 1 and record_run_id in expected
+
     async def _assert_active_lease(self, ctx: SecurityContext, lease: LeaseToken) -> None:
         self._assert_lease_tenant(ctx, lease)
         checker = getattr(self._operation_ledger, "assert_active_lease", None)
@@ -256,6 +265,7 @@ class ToolExecutor:
         write_plan: WritePlan | None,
         approval_id: str | None,
         lease: LeaseToken | None,
+        run_id: str | None,
         action: str,
         audit_fields: dict[str, Any],
     ) -> ToolWriteResult:
@@ -277,6 +287,7 @@ class ToolExecutor:
                     audit_fields,
                     target_resource=target_resource,
                     lease=lease,
+                    run_id=run_id,
                 )
             if (
                 self._operation_ledger is None
@@ -490,6 +501,7 @@ class ToolExecutor:
         *,
         target_resource: str | None,
         lease: LeaseToken | None,
+        run_id: str | None,
     ) -> ToolWriteResult:
         if write_plan is None:
             raise ReplayBlocked("offline replay forbids external write execution")
@@ -520,7 +532,7 @@ class ToolExecutor:
             or record.tool_version != write_plan.tool_version
             or record.target_resource != write_plan.target_resource
             or (write_plan.logical_step and record.logical_step != write_plan.logical_step)
-            or (lease is not None and record.run_id != lease.run_id)
+            or not self._replay_owns_record(record.run_id, lease=lease, run_id=run_id)
         ):
             raise ReplayBlocked("offline replay forbids external write execution")
         await self._safe_audit(

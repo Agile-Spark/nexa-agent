@@ -48,6 +48,12 @@ class BusinessOpsState(TypedDict):
     target_resource: str
     arguments: dict[str, Any]
     approval_id: NotRequired[str | None]
+    approved_operation_id: NotRequired[str | None]
+    approved_logical_step: NotRequired[str | None]
+    approved_target_resource: NotRequired[str | None]
+    approved_tool_name: NotRequired[str | None]
+    approved_tool_version: NotRequired[str | None]
+    approved_arguments: NotRequired[dict[str, Any]]
     pending_reconcile_operation_id: NotRequired[str | None]
     needs_reapproval: NotRequired[bool]
     supersedes_approval_id: NotRequired[str | None]
@@ -285,6 +291,12 @@ class BusinessOpsScenario:
             "approval_id": resumed["approval_id"],
             "needs_reapproval": False,
             "supersedes_approval_id": None,
+            "approved_operation_id": plan.operation_id,
+            "approved_logical_step": plan.logical_step,
+            "approved_target_resource": plan.target_resource,
+            "approved_tool_name": plan.tool_name,
+            "approved_tool_version": plan.tool_version,
+            "approved_arguments": dict(plan.arguments),
             "operation_id": next_plan.operation_id,
             "logical_step": next_plan.logical_step,
             "target_resource": next_plan.target_resource,
@@ -352,14 +364,25 @@ class BusinessOpsScenario:
                 write_plan=plan,
                 approval_id=state.get("approval_id"),
                 lease=run.lease,
+                run_id=run.run_id,
             )
         except ApprovalMismatch as exc:
             reason = (exc.detail or {}).get("reason")
+            approved_operation_id = state.get("approved_operation_id")
             if reason == "operation_id_payload_conflict":
                 # The original approval is already consumed and the ledger row
                 # exists. Never invalidate a consumed approval or send again.
                 return {
                     "pending_reconcile_operation_id": plan.operation_id,
+                    "outcome_kind": "reconcile",
+                    "candidate_events": [{"event_type": "run.reconciling"}],
+                    "needs_reapproval": False,
+                }
+            if reason == "approval_not_approved" and approved_operation_id:
+                # Consume already bound this approval to the original ledger row.
+                # A swapped operation_id must reconcile that row, not reapprove.
+                return {
+                    "pending_reconcile_operation_id": approved_operation_id,
                     "outcome_kind": "reconcile",
                     "candidate_events": [{"event_type": "run.reconciling"}],
                     "needs_reapproval": False,
@@ -418,13 +441,15 @@ class BusinessOpsScenario:
         if executor is None:
             raise DomainError("write executor is not assembled", code="write_executor_missing")
         plan = _plan_from_state(state, run.run_id)
+        committed = self._committed_metadata(state)
+        arguments = dict(state.get("approved_arguments") or plan.arguments)
         replay_plan = WritePlan(
             operation_id=pending,
-            logical_step=plan.logical_step,
-            tool_name=plan.tool_name,
-            tool_version=plan.tool_version,
-            target_resource=plan.target_resource,
-            arguments=dict(plan.arguments),
+            logical_step=str(committed["logical_step"] or plan.logical_step),
+            tool_name=str(committed["tool_name"] or plan.tool_name),
+            tool_version=str(committed["tool_version"] or plan.tool_version),
+            target_resource=str(committed["target_resource"] or plan.target_resource),
+            arguments=arguments,
         )
         try:
             written = await executor.execute(
@@ -436,17 +461,12 @@ class BusinessOpsScenario:
                 write_plan=replay_plan,
                 approval_id=state.get("approval_id"),
                 lease=run.lease,
+                run_id=run.run_id,
             )
         except ReplayBlocked:
-            # Committed terminals may still carry a reconciling checkpoint.
-            # Replay must not look up or rewrite the ledger. Do not reuse
-            # control_store_unavailable: replay_offline treats that code as a
-            # live store fault rather than a committed business terminal.
-            return {
-                "pending_reconcile_operation_id": pending,
-                "outcome_kind": "failed",
-                "error_code": "write_failed",
-            }
+            # Unconverged reconciling checkpoints must stay blocked. Committed
+            # exception terminals are preserved by replay_offline before advance.
+            raise
         if getattr(written, "status", None) is ToolWriteStatus.REUSED:
             payload = self._success_payload(
                 state,
@@ -462,11 +482,7 @@ class BusinessOpsScenario:
                 "reused": True,
                 "reconciled": False,
             }
-        return {
-            "pending_reconcile_operation_id": pending,
-            "outcome_kind": "failed",
-            "error_code": "write_failed",
-        }
+        raise ReplayBlocked("offline replay forbids external write execution")
 
     def _success_payload(
         self,
@@ -477,15 +493,27 @@ class BusinessOpsScenario:
         reconciled: bool,
         operation_id: str,
     ) -> dict[str, Any]:
+        committed = self._committed_metadata(state)
         return {
-            "operation_id": operation_id,
-            "logical_step": state["logical_step"],
-            "tool_name": state["tool_name"],
-            "tool_version": _TOOL_VERSION,
-            "target_resource": state["target_resource"],
+            "operation_id": committed["operation_id"] or operation_id,
+            "logical_step": committed["logical_step"],
+            "tool_name": committed["tool_name"],
+            "tool_version": committed["tool_version"],
+            "target_resource": committed["target_resource"],
             "reused": reused,
             "reconciled": reconciled,
             "result": dict(result_payload) if result_payload is not None else None,
+        }
+
+    def _committed_metadata(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "operation_id": state.get("approved_operation_id") or state.get("operation_id"),
+            "logical_step": state.get("approved_logical_step") or state.get("logical_step"),
+            "tool_name": state.get("approved_tool_name") or state.get("tool_name"),
+            "tool_version": state.get("approved_tool_version") or _TOOL_VERSION,
+            "target_resource": (
+                state.get("approved_target_resource") or state.get("target_resource")
+            ),
         }
 
     def _resume_input(
@@ -511,12 +539,13 @@ class BusinessOpsScenario:
         payload = state.get("result_payload")
         if isinstance(payload, Mapping):
             return payload
+        committed = self._committed_metadata(state)
         return {
-            "operation_id": state.get("operation_id"),
-            "logical_step": state.get("logical_step"),
-            "tool_name": state.get("tool_name"),
-            "tool_version": _TOOL_VERSION,
-            "target_resource": state.get("target_resource"),
+            "operation_id": committed["operation_id"],
+            "logical_step": committed["logical_step"],
+            "tool_name": committed["tool_name"],
+            "tool_version": committed["tool_version"],
+            "target_resource": committed["target_resource"],
             "reused": bool(state.get("reused")),
             "reconciled": bool(state.get("reconciled")),
             "result": None,

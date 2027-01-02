@@ -580,6 +580,49 @@ class RunService:
             blocked_reason=blocked_reason,
         )
 
+    async def _latest_terminal_error_code(self, run: RunRecord) -> str | None:
+        reader = getattr(self.run_store, "list_events_after", None)
+        if not callable(reader):
+            return None
+        after = 0
+        last_code = None
+        wanted = "run.failed" if run.status is RunStatus.FAILED else "run.manual_review"
+        while True:
+            page = await reader(run.tenant_id, run.run_id, after, limit=100)
+            if not page:
+                break
+            for event in page:
+                if event.event_type != wanted:
+                    continue
+                payload = event.payload or {}
+                code = payload.get("error_code")
+                if isinstance(code, str) and code:
+                    last_code = code
+            after = page[-1].seq
+            if len(page) < 100:
+                break
+        return last_code
+
+    async def _replay_committed_terminal(
+        self, run: RunRecord, snapshot: RunSnapshot
+    ) -> OfflineReplayResult:
+        kind: Literal["failed", "manual_review"] = (
+            "failed" if run.status is RunStatus.FAILED else "manual_review"
+        )
+        error_code = await self._latest_terminal_error_code(run)
+        event_type = "run.failed" if kind == "failed" else "run.manual_review"
+        events: tuple[CandidateEvent, ...] = ()
+        if error_code is not None:
+            events = (CandidateEvent(event_type, {"error_code": error_code}),)
+        return self._offline_result(
+            run,
+            snapshot,
+            outcome_kind=kind,
+            result_payload=run.result_payload,
+            error_code=error_code,
+            candidate_events=events,
+        )
+
     async def replay_offline(
         self,
         tenant_id: str,
@@ -595,6 +638,8 @@ class RunService:
         if run is None or snapshot is None:
             raise ResourceNotFoundError("run or snapshot not found")
         target_checkpoint_id = checkpoint_id if checkpoint_id is not None else run.checkpoint_id
+        if checkpoint_id is None and run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW):
+            return await self._replay_committed_terminal(run, snapshot)
         target_signal = signal
         if target_signal is None and target_checkpoint_id is not None:
             signals = await self.run_store.list_unconsumed_signals(tenant_id, run_id, limit=1)
