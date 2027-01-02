@@ -584,6 +584,30 @@ async def test_get_and_list_approvals_delegate_to_store(run_service):
         limit=10,
         offset=2,
     )
+    run_service.run_store.list_visible_approvals.return_value = ((view,), 1)
+
+    def visible(approval_id: str, run_id: str, principal_id: str) -> bool:
+        return True
+
+    items, total = await run_service.list_visible_approvals(
+        "tenant",
+        run_id="run-1",
+        principal_id="owner",
+        status="pending",
+        limit=10,
+        offset=2,
+        is_visible=visible,
+    )
+    assert items == (view,) and total == 1
+    run_service.run_store.list_visible_approvals.assert_awaited_once_with(
+        "tenant",
+        run_id="run-1",
+        principal_id="owner",
+        status="pending",
+        limit=10,
+        offset=2,
+        is_visible=visible,
+    )
 
 
 @pytest.mark.parametrize("same_field", ["principal_id", "actor_id"])
@@ -672,3 +696,38 @@ async def test_submit_approval_decision_writes_ok_audit():
     assert command.ok_audit["action"] == "approvals:decide"
     audit.append.assert_not_awaited()
     relay.notify_committed.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "version",
+    [10**4300, 2**63 - 1, 2**63, -1],
+    ids=["4300-nines", "bigint-max", "bigint-overflow", "negative"],
+)
+async def test_submit_approval_decision_rejects_out_of_range_state_version(version):
+    store = AsyncMock(spec=RunStorePort)
+    store.get_run.return_value = RunRecord(
+        "tenant", "run-1", None, "owner", RunStatus.WAITING_APPROVAL, 1
+    )
+    service = RunService(store, SessionService(store), Mock(), scenario_registry={})
+    now = datetime.now(UTC)
+    ctx = SecurityContext(
+        "tenant",
+        "approver",
+        "approver",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now,
+    )
+    with pytest.raises(VersionConflict, match="state version mismatch"):
+        await service.submit_approval_decision(
+            ctx,
+            run_id="run-1",
+            approval_id="approval-1",
+            decision="approved",
+            expected_state_version=version,
+            interrupt_id="interrupt-1",
+        )
+    store.record_approval_decision.assert_not_awaited()

@@ -46,6 +46,7 @@ from nexa.contracts.tool import ApprovalView
 from .event_relay import EventRelay
 from .session_service import SessionService
 
+_PG_BIGINT_MAX = 2**63 - 1
 _STATUSES = {
     "continue": RunStatus.QUEUED,
     "wait_approval": RunStatus.WAITING_APPROVAL,
@@ -64,6 +65,12 @@ def _advance_job(tenant_id: str, run_id: str, version: int) -> EnqueueSpec:
         {"tenant_id": tenant_id, "run_id": run_id, "expected_state_version": version},
         f"advance:{tenant_id}:{run_id}:v{version}",
     )
+
+
+def _require_incrementable_state_version(version: int) -> int:
+    if type(version) is not int or version < 0 or version >= _PG_BIGINT_MAX:
+        raise VersionConflict("state version mismatch")
+    return version
 
 
 class RunService:
@@ -259,6 +266,27 @@ class RunService:
             status=status,
             limit=limit,
             offset=offset,
+        )
+
+    async def list_visible_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        is_visible: Callable[[str, str, str], bool] | None = None,
+    ) -> tuple[tuple[ApprovalView, ...], int]:
+        return await self.run_store.list_visible_approvals(
+            tenant_id,
+            run_id=run_id,
+            principal_id=principal_id,
+            status=status,
+            limit=limit,
+            offset=offset,
+            is_visible=is_visible,
         )
 
     async def _audit_approval(
@@ -784,6 +812,7 @@ class RunService:
                 {"reason": "self_approval", "run_id": run_id},
             )
             raise AuthorizationError("approver cannot decide own run")
+        expected_state_version = _require_incrementable_state_version(expected_state_version)
         ok_audit = None
         if self.audit_log is not None:
             ok_audit = {

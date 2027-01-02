@@ -416,3 +416,45 @@ async def test_explicit_deny_still_wins_over_injected_defaults() -> None:
     engine = PolicyEngine(store, clock=clock)
     admin = _ctx(clock, principal="adm", actor="adm", role="admin")
     assert not await engine.authorize(admin, "approvals:decide", "approval:1", {"owner_id": "emp"})
+
+
+async def test_snapshot_authorizer_reads_active_policy_once() -> None:
+    clock = FrozenClock()
+    now = clock.now()
+    ctx = SecurityContext(
+        "tenant",
+        "adm",
+        "adm",
+        frozenset({"admin"}),
+        frozenset(),
+        frozenset(),
+        "request",
+        now,
+        now + timedelta(minutes=1),
+    )
+    store = Mock(spec=ControlStorePort)
+    store.get_active_policy.return_value = PolicyRecord(
+        "tenant",
+        "v1-default",
+        _v1_default_rules(),
+        True,
+        now,
+        now,
+    )
+    engine = PolicyEngine(store, clock=clock)
+    authorizer = await engine.snapshot_authorizer(ctx)
+    store.get_active_policy.assert_awaited_once_with("tenant")
+    for index in range(25):
+        assert authorizer.authorize(
+            "approvals:read",
+            f"approval:{index}",
+            {"target_tenant_id": "tenant", "owner_id": "emp", "run_id": f"run-{index}"},
+        )
+    store.get_active_policy.assert_awaited_once_with("tenant")
+    assert await engine.authorize(
+        ctx,
+        "approvals:read",
+        "approval:0",
+        {"target_tenant_id": "tenant", "owner_id": "emp", "run_id": "run-0"},
+    )
+    assert store.get_active_policy.await_count == 2

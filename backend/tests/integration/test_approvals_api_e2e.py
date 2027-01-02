@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
@@ -623,5 +626,275 @@ def test_approval_decision_rolls_back_when_ok_audit_fails(kb_settings: Settings)
         assert ok_count == 1
         assert approval == ("approved",)
         assert _run_status(url, run_id)[0] == RunStatus.QUEUED.value
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)
+
+
+def _insert_listed_approval(
+    conn: psycopg.Connection,
+    *,
+    principal_id: str,
+    run_id: str,
+    approval_id: str,
+    created_at: datetime,
+    events: int = 2,
+) -> None:
+    conn.execute(
+        """INSERT INTO runtime.runs(tenant_id, run_id, principal_id, status, last_seq)
+           VALUES (%s, %s, %s, 'waiting_approval', %s)""",
+        (TENANT, run_id, principal_id, events),
+    )
+    conn.execute(
+        """INSERT INTO runtime.approvals(
+               tenant_id, approval_id, run_id, principal_id, tool_name, tool_version,
+               target_resource, canonical_args_hash, operation_id, status, expires_at,
+               created_at, updated_at
+           ) VALUES (%s, %s, %s, %s, 'biz_create_ticket', '1', 'ticket:ops', 'hash',
+                     %s, 'pending', %s, %s, %s)""",
+        (
+            TENANT,
+            approval_id,
+            run_id,
+            principal_id,
+            f"op-{approval_id}",
+            created_at + timedelta(hours=1),
+            created_at,
+            created_at,
+        ),
+    )
+    for seq in range(1, events + 1):
+        conn.execute(
+            """INSERT INTO runtime.run_events(
+                   tenant_id, run_id, seq, state_version, event_type, payload_jsonb
+               ) VALUES (%s, %s, %s, 1, %s, %s)""",
+            (
+                TENANT,
+                run_id,
+                seq,
+                "approval.requested" if seq == events else "run.queued",
+                Jsonb(
+                    {
+                        "approval_id": approval_id,
+                        "interrupt_id": f"interrupt-{approval_id}",
+                        "reason": "need a printer",
+                    }
+                ),
+            ),
+        )
+
+
+def _seed_pending_approvals(url: str, principal_id: str, count: int, *, prefix: str) -> list[str]:
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    approval_ids: list[str] = []
+    with psycopg.connect(url, autocommit=True) as conn:
+        for index in range(count):
+            approval_id = f"{prefix}-{index:03d}"
+            _insert_listed_approval(
+                conn,
+                principal_id=principal_id,
+                run_id=f"run-{prefix}-{index:03d}",
+                approval_id=approval_id,
+                created_at=base + timedelta(seconds=index),
+            )
+            approval_ids.append(approval_id)
+    return approval_ids
+
+
+def _admin_app(kb_settings: Settings):
+    url = kb_settings.database_url
+    bootstrap_admin(url, kb_settings.schema, username=ADMIN_USER, password=ADMIN_PASSWORD)
+    app = create_app(kb_settings, embedder_factory=lambda _s: FakeEmbedder())
+    inner_cm = TestClient(app)
+    inner = inner_cm.__enter__()
+    admin = _login(inner, ADMIN_USER, ADMIN_PASSWORD)
+    return {
+        "url": url,
+        "app": app,
+        "inner": inner,
+        "inner_cm": inner_cm,
+        "admin": admin,
+        "principal_id": _principal_id(url, ADMIN_USER),
+    }
+
+
+def test_approvals_http_list_keeps_one_snapshot_across_internal_batches(
+    kb_settings: Settings,
+) -> None:
+    ctx = _admin_app(kb_settings)
+    try:
+        approval_ids = _seed_pending_approvals(ctx["url"], ctx["principal_id"], 201, prefix="snap")
+        newest = approval_ids[-1]
+        oldest = approval_ids[0]
+        second_oldest = approval_ids[1]
+        repo = ctx["app"].state.run_service.run_store
+        started = threading.Event()
+        release = threading.Event()
+        original_conn = repo._conn
+
+        @asynccontextmanager
+        async def hooked():
+            async with original_conn() as conn:
+                original_execute = conn.execute
+
+                async def execute(query, params=None, **kwargs):
+                    result = await original_execute(query, params, **kwargs)
+                    sql = query if isinstance(query, str) else ""
+                    if "SELECT a.approval_id, a.run_id, a.principal_id" in sql:
+                        started.set()
+                        await asyncio.to_thread(release.wait)
+                    return result
+
+                conn.execute = execute  # type: ignore[method-assign]
+                yield conn
+
+        repo._conn = hooked  # type: ignore[method-assign]
+
+        def invalidate_newest() -> None:
+            assert started.wait(timeout=15)
+            with psycopg.connect(ctx["url"], autocommit=True) as conn:
+                conn.execute(
+                    """UPDATE runtime.approvals
+                          SET status='invalidated'
+                        WHERE tenant_id=%s AND approval_id=%s""",
+                    (TENANT, newest),
+                )
+            release.set()
+
+        worker = threading.Thread(target=invalidate_newest)
+        worker.start()
+        try:
+            response = ctx["admin"].get(
+                "/approvals", params={"status": "pending", "offset": 199, "limit": 2}
+            )
+        finally:
+            release.set()
+            worker.join(timeout=15)
+            repo._conn = original_conn
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["total"] == 201
+        assert [item["approval_id"] for item in payload["items"]] == [second_oldest, oldest]
+        assert all(item["status"] == "pending" for item in payload["items"])
+        later = ctx["admin"].get(
+            "/approvals", params={"status": "pending", "offset": 199, "limit": 2}
+        )
+        assert later.status_code == 200, later.text
+        assert later.json()["total"] == 200
+        assert [item["approval_id"] for item in later.json()["items"]] == [oldest]
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)
+
+
+def test_approvals_http_list_reuses_policy_and_hydrates_only_final_page(
+    kb_settings: Settings,
+) -> None:
+    ctx = _admin_app(kb_settings)
+    try:
+        approval_ids = _seed_pending_approvals(ctx["url"], ctx["principal_id"], 8, prefix="page")
+        denied = {approval_ids[0], approval_ids[3], approval_ids[7]}
+
+        def deny_some(rules: dict) -> None:
+            for approval_id in denied:
+                rules["rules"].insert(
+                    0,
+                    {
+                        "effect": "deny",
+                        "roles": ["*"],
+                        "actions": ["approvals:read"],
+                        "resources": [f"approval:{approval_id}"],
+                    },
+                )
+
+        _update_policy(ctx["url"], deny_some)
+        visible = [item for item in reversed(approval_ids) if item not in denied]
+        store = ctx["app"].state.governance._store
+        original_policy = store.get_active_policy
+        policy_reads = {"count": 0}
+
+        async def counted_policy(tenant_id: str):
+            policy_reads["count"] += 1
+            return await original_policy(tenant_id)
+
+        store.get_active_policy = counted_policy
+        repo = ctx["app"].state.run_service.run_store
+        original_conn = repo._conn
+        hydrate_ids: list[list[str]] = []
+
+        @asynccontextmanager
+        async def hooked():
+            async with original_conn() as conn:
+                original_execute = conn.execute
+
+                async def execute(query, params=None, **kwargs):
+                    sql = query if isinstance(query, str) else ""
+                    if "a.approval_id = ANY(%s)" in sql and params is not None:
+                        hydrate_ids.append(list(params[1]))
+                    return await original_execute(query, params, **kwargs)
+
+                conn.execute = execute  # type: ignore[method-assign]
+                yield conn
+
+        repo._conn = hooked  # type: ignore[method-assign]
+        first = ctx["admin"].get("/approvals", params={"status": "pending", "limit": 1})
+        assert first.status_code == 200, first.text
+        assert policy_reads["count"] == 1
+        assert first.json()["total"] == len(visible)
+        assert [item["approval_id"] for item in first.json()["items"]] == visible[:1]
+        assert hydrate_ids == [visible[:1]]
+
+        collected: list[str] = []
+        offset = 0
+        while True:
+            page = ctx["admin"].get(
+                "/approvals", params={"status": "pending", "limit": 1, "offset": offset}
+            )
+            assert page.status_code == 200, page.text
+            assert page.json()["total"] == len(visible)
+            items = page.json()["items"]
+            if not items:
+                break
+            collected.extend(item["approval_id"] for item in items)
+            offset += 1
+        assert collected == visible
+        repo._conn = original_conn
+        store.get_active_policy = original_policy
+    finally:
+        ctx["inner_cm"].__exit__(None, None, None)
+
+
+def test_approval_decision_rejects_oversized_state_version_without_side_effects(
+    kb_settings: Settings,
+) -> None:
+    ctx = _pending_business_ops(kb_settings)
+    try:
+        url = ctx["url"]
+        inner = ctx["inner"]
+        approval_id = ctx["item"]["approval_id"]
+        run_id = ctx["run_id"]
+        version = ctx["version"]
+        interrupt_id = ctx["item"]["interrupt_id"]
+        admin = _login(inner, "admin-two", EMPLOYEE_PASSWORD)
+        payloads = (
+            {"expected_state_version": int("9" * 4300)},
+            {"expected_state_version": 2**63 - 1},
+            {"expected_state_version": 2**63},
+        )
+        expected_codes = (422, 409, 422)
+        for payload, status in zip(payloads, expected_codes, strict=True):
+            response = admin.post(
+                f"/approvals/{approval_id}/decision",
+                json={
+                    "decision": "approved",
+                    "interrupt_id": interrupt_id,
+                    **payload,
+                },
+            )
+            assert response.status_code == status, response.text
+            assert response.status_code != 500
+            still = admin.get(f"/approvals/{approval_id}")
+            assert still.status_code == 200
+            assert still.json()["status"] == "pending"
+            assert still.json()["run_state_version"] == version
+            assert _run_status(url, run_id) == (RunStatus.WAITING_APPROVAL.value, version)
     finally:
         ctx["inner_cm"].__exit__(None, None, None)

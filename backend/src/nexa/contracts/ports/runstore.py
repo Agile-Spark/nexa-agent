@@ -90,6 +90,17 @@ class RunStorePort(RunReaderPort, Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[tuple[ApprovalView, ...], int]: ...
+    async def list_visible_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        is_visible: Callable[[str, str, str], bool] | None = None,
+    ) -> tuple[tuple[ApprovalView, ...], int]: ...
 
 
 class ApprovalStorePort(Protocol):
@@ -104,6 +115,17 @@ class ApprovalStorePort(Protocol):
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+    ) -> tuple[tuple[ApprovalView, ...], int]: ...
+    async def list_visible_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        is_visible: Callable[[str, str, str], bool] | None = None,
     ) -> tuple[tuple[ApprovalView, ...], int]: ...
 
 

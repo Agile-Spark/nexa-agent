@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from nexa.contracts.ports.control import ControlStorePort
-from nexa.contracts.security import SecurityContext
+from nexa.contracts.security import PolicyRecord, SecurityContext
 from nexa.x1_governance.identity.clock import Clock, SystemClock
 from nexa.x1_governance.identity.roles import effective_scopes
 
@@ -147,10 +147,45 @@ def _compatible_v1_default_rules(
     return copied_scopes, copied_entries
 
 
+class BoundPolicyAuthorizer:
+    """In-memory authorizer bound to one request-scoped policy snapshot."""
+
+    def __init__(
+        self,
+        engine: "PolicyEngine",
+        ctx: SecurityContext,
+        policy: PolicyRecord | None,
+    ) -> None:
+        self._engine = engine
+        self._ctx = ctx
+        self._policy = policy
+
+    def authorize(
+        self,
+        action: str,
+        resource: str,
+        attrs: Mapping[str, Any] | None = None,
+    ) -> bool:
+        attrs = attrs if attrs is not None else {}
+        if self._ctx.expires_at <= self._engine._clock.now() or attrs.get(
+            "target_tenant_id", self._ctx.tenant_id
+        ) != (self._ctx.tenant_id):
+            return False
+        return self._engine._authorize_loaded_policy(
+            self._ctx, self._policy, action, resource, attrs
+        )
+
+
 class PolicyEngine:
     def __init__(self, store: ControlStorePort, *, clock: Clock | None = None) -> None:
         self._store = store
         self._clock = clock or SystemClock()
+
+    async def snapshot_authorizer(self, ctx: SecurityContext) -> BoundPolicyAuthorizer:
+        if ctx.expires_at <= self._clock.now():
+            return BoundPolicyAuthorizer(self, ctx, None)
+        policy = await self._store.get_active_policy(ctx.tenant_id)
+        return BoundPolicyAuthorizer(self, ctx, policy)
 
     async def authorize(
         self,
@@ -165,6 +200,16 @@ class PolicyEngine:
         ):
             return False
         policy = await self._store.get_active_policy(ctx.tenant_id)
+        return self._authorize_loaded_policy(ctx, policy, action, resource, attrs)
+
+    def _authorize_loaded_policy(
+        self,
+        ctx: SecurityContext,
+        policy: PolicyRecord | None,
+        action: str,
+        resource: str,
+        attrs: Mapping[str, Any],
+    ) -> bool:
         if policy is None or ctx.expires_at <= self._clock.now():
             return False
         rules = policy.rules

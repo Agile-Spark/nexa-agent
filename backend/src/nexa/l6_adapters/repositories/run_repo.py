@@ -491,6 +491,64 @@ class PostgresRunRepository:
                     int(total_row["total"] if total_row is not None else 0),
                 )
 
+    @classmethod
+    def _approval_keys_sql(cls, where: str) -> str:
+        return f"""
+        SELECT a.approval_id, a.run_id, a.principal_id
+          FROM runtime.approvals a
+         WHERE {where}
+         ORDER BY a.created_at DESC, a.approval_id DESC
+        """
+
+    @classmethod
+    def _approval_hydrate_sql(cls) -> str:
+        return f"""
+        SELECT a.*, r.status AS run_status, r.state_version AS run_state_version,
+               ev.interrupt_id, ev.reason
+          FROM runtime.approvals a
+          JOIN runtime.runs r
+            ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+        {cls._APPROVAL_EVENT_LATERAL}
+         WHERE a.tenant_id = %s AND a.approval_id = ANY(%s)
+         ORDER BY a.created_at DESC, a.approval_id DESC
+        """
+
+    async def list_visible_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        is_visible: Callable[[str, str, str], bool] | None = None,
+    ) -> tuple[tuple[ApprovalView, ...], int]:
+        where, params = self._approval_filters(
+            tenant_id, run_id=run_id, principal_id=principal_id, status=status
+        )
+        async with self._conn() as conn:
+            async with conn.transaction():
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                key_rows = await (
+                    await conn.execute(self._approval_keys_sql(where), params)
+                ).fetchall()
+                visible_ids: list[str] = []
+                for row in key_rows:
+                    approval_id = row["approval_id"]
+                    if is_visible is None or is_visible(
+                        approval_id, row["run_id"], row["principal_id"]
+                    ):
+                        visible_ids.append(approval_id)
+                total = len(visible_ids)
+                page_ids = visible_ids[offset : offset + limit]
+                if not page_ids:
+                    return (), total
+                rows = await (
+                    await conn.execute(self._approval_hydrate_sql(), (tenant_id, page_ids))
+                ).fetchall()
+                return tuple(self._approval_view_from_row(row) for row in rows), total
+
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self._conn() as conn:
             row = await (
@@ -888,7 +946,10 @@ class PostgresRunRepository:
                     )
                 ).fetchone()
                 if (
-                    not row
+                    type(cmd.expected_state_version) is not int
+                    or cmd.expected_state_version < 0
+                    or cmd.expected_state_version >= 2**63 - 1
+                    or not row
                     or row["status"] != RunStatus.WAITING_APPROVAL.value
                     or row["state_version"] != cmd.expected_state_version
                 ):
