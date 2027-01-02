@@ -918,6 +918,54 @@ async def test_write_paths_reuse_ledger_fields_when_get_operation_fails():
     assert ledger2.rows[("tenant", "op-1")].status == "succeeded"
 
 
+async def test_accepted_write_persist_failure_requires_reconcile():
+    executor, connector, ledger, *_ = _harness()
+    original = ledger.update_status
+
+    async def fail_succeeded(**kwargs):
+        if kwargs.get("next_status") == "succeeded":
+            raise ControlStoreUnavailableError("operation ledger unavailable")
+        return await original(**kwargs)
+
+    ledger.update_status = fail_succeeded
+    result = await _execute(executor)
+    assert result.status is ToolWriteStatus.RECONCILE_REQUIRED
+    assert result.reason == "write_result_unconfirmed"
+    assert connector.send_count == 1
+    assert connector.lookup_count == 0
+    assert ledger.rows[("tenant", "op-1")].status == "in_flight"
+
+
+async def test_lookup_exception_publishes_manual_review_required():
+    executor, connector, ledger, _, audit = _harness()
+    ledger.rows[("tenant", "op-1")] = OperationRecord(
+        "tenant",
+        "op-1",
+        "run-1",
+        PLAN.logical_step,
+        "biz_create_ticket",
+        "1",
+        TARGET,
+        canonical_digest(ARGS),
+        "appr-1",
+        3,
+        "unknown",
+        datetime.now(UTC),
+    )
+
+    async def boom(ctx, operation_id):
+        del ctx, operation_id
+        raise TimeoutError("lookup timed out")
+
+    connector.lookup = boom
+    result = await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert result.decision is ReconcileDecision.MANUAL_REVIEW
+    assert result.reason == "manual_review_required"
+    assert ledger.rows[("tenant", "op-1")].status == "manual_review"
+    payload = audit.append.await_args.args[1]["payload_jsonb"]
+    assert payload["reason"] == "lookup_error"
+
+
 async def test_denied_audit_includes_operation_and_approval_ids():
     class StaleLedger(MemoryLedger):
         async def reserve_once(self, req):

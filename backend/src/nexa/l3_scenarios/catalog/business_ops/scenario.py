@@ -15,6 +15,7 @@ from nexa.contracts.run import (
     CandidateEvent,
     CheckpointBatchPort,
     ResumeSignal,
+    RunStatus,
     ScenarioCheckpointPort,
     ScenarioManifest,
     ScenarioOutcome,
@@ -102,12 +103,19 @@ def _approval_expires_at(seconds: int) -> datetime:
 def _plan_from_state(state: BusinessOpsState, run_id: str) -> WritePlan:
     revision = int(state.get("revision") or 1)
     tool_name = state["tool_name"]
+    logical_step = state.get("logical_step")
+    operation_id = state.get("operation_id")
+    target_resource = state.get("target_resource")
     return WritePlan(
-        operation_id=state.get("operation_id") or f"op:{run_id}:{tool_name}:rev{revision}",
-        logical_step=state.get("logical_step") or f"{tool_name}:rev{revision}",
+        operation_id=(
+            operation_id if operation_id is not None else f"op:{run_id}:{tool_name}:rev{revision}"
+        ),
+        logical_step=(logical_step if logical_step is not None else f"{tool_name}:rev{revision}"),
         tool_name=tool_name,
         tool_version=_TOOL_VERSION,
-        target_resource=state.get("target_resource") or f"ticket:{state['project_key']}",
+        target_resource=(
+            target_resource if target_resource is not None else f"ticket:{state['project_key']}"
+        ),
         arguments=dict(state.get("arguments") or _arguments(state)),
     )
 
@@ -124,11 +132,25 @@ def _arguments(state: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _legal_ticket_target(arguments: Mapping[str, Any], fallback_project_key: str) -> str:
+    project_key = arguments.get("project_key")
+    if isinstance(project_key, str) and project_key:
+        return f"ticket:{project_key}"
+    return f"ticket:{fallback_project_key}"
+
+
+def _plan_target_inconsistent(plan: WritePlan) -> bool:
+    project_key = plan.arguments.get("project_key")
+    return isinstance(project_key, str) and plan.target_resource != f"ticket:{project_key}"
+
+
 def _revised_plan(state: BusinessOpsState, run_id: str, revision: int) -> WritePlan:
     tool_name = state["tool_name"]
     arguments = dict(state.get("arguments") or _arguments(state))
     project_key = str(arguments.get("project_key") or state["project_key"])
-    target = state.get("target_resource") or f"ticket:{project_key}"
+    expected = _legal_ticket_target(arguments, project_key)
+    current_target = state.get("target_resource")
+    target = current_target if current_target == expected else expected
     return WritePlan(
         operation_id=f"op:{run_id}:{tool_name}:rev{revision}",
         logical_step=f"{tool_name}:rev{revision}",
@@ -137,6 +159,25 @@ def _revised_plan(state: BusinessOpsState, run_id: str, revision: int) -> WriteP
         target_resource=target,
         arguments=arguments,
     )
+
+
+def _reapproval_state(
+    state: BusinessOpsState, run_id: str, *, reason: str | None
+) -> dict[str, Any]:
+    revision = int(state.get("revision") or 1) + 1
+    next_plan = _revised_plan(state, run_id, revision)
+    return {
+        "revision": revision,
+        "logical_step": next_plan.logical_step,
+        "operation_id": next_plan.operation_id,
+        "target_resource": next_plan.target_resource,
+        "arguments": dict(next_plan.arguments),
+        "project_key": str(next_plan.arguments.get("project_key") or state["project_key"]),
+        "needs_reapproval": True,
+        "supersedes_approval_id": state.get("approval_id"),
+        "supersedes_status": "expired" if reason == "approval_expired" else "invalidated",
+        "approval_id": None,
+    }
 
 
 class BusinessOpsScenario:
@@ -359,6 +400,11 @@ class BusinessOpsScenario:
                 "error_code": result.reason or "manual_review_required",
             }
         plan = _plan_from_state(state, run.run_id)
+        if run.mode != "offline_replay" and _plan_target_inconsistent(plan):
+            # Keep L4's target/argument consistency check for direct callers, but
+            # a post-approval single-field target drift must replan and reapprove
+            # instead of committing a validation failure.
+            return _reapproval_state(state, run.run_id, reason="target_resource_mismatch")
         try:
             written = await executor.execute(
                 run.security,
@@ -394,19 +440,7 @@ class BusinessOpsScenario:
                     "candidate_events": [{"event_type": "run.reconciling"}],
                     "needs_reapproval": False,
                 }
-            revision = int(state.get("revision") or 1) + 1
-            next_plan = _revised_plan(state, run.run_id, revision)
-            return {
-                "revision": revision,
-                "logical_step": next_plan.logical_step,
-                "operation_id": next_plan.operation_id,
-                "target_resource": next_plan.target_resource,
-                "arguments": dict(next_plan.arguments),
-                "needs_reapproval": True,
-                "supersedes_approval_id": state.get("approval_id"),
-                "supersedes_status": "expired" if reason == "approval_expired" else "invalidated",
-                "approval_id": None,
-            }
+            return _reapproval_state(state, run.run_id, reason=reason)
         if not hasattr(written, "status"):
             raise DomainError("write executor returned an unexpected result", code="write_failed")
         if written.status in (ToolWriteStatus.EXECUTED, ToolWriteStatus.REUSED):
@@ -465,17 +499,38 @@ class BusinessOpsScenario:
         # reconcile. Extra ledger reads after a committed write must not
         # discard a successful result or publish stale approval metadata.
         source = written if written is not None else reconciled_result
-        if source is not None and getattr(source, "logical_step", None):
+        source_step = None if source is None else getattr(source, "logical_step", None)
+        if source is not None and source_step is not None:
             metadata = {
-                "operation_id": source.operation_id,
-                "logical_step": source.logical_step,
-                "tool_name": source.tool_name or committed["tool_name"],
-                "tool_version": source.tool_version or committed["tool_version"],
-                "target_resource": source.target_resource or committed["target_resource"],
+                "operation_id": (
+                    source.operation_id
+                    if getattr(source, "operation_id", None) is not None
+                    else operation_id
+                ),
+                "logical_step": source_step,
+                "tool_name": (
+                    source.tool_name
+                    if getattr(source, "tool_name", None) is not None
+                    else committed["tool_name"]
+                ),
+                "tool_version": (
+                    source.tool_version
+                    if getattr(source, "tool_version", None) is not None
+                    else committed["tool_version"]
+                ),
+                "target_resource": (
+                    source.target_resource
+                    if getattr(source, "target_resource", None) is not None
+                    else committed["target_resource"]
+                ),
             }
         else:
             metadata = {
-                "operation_id": committed["operation_id"] or operation_id,
+                "operation_id": (
+                    committed["operation_id"]
+                    if committed["operation_id"] is not None
+                    else operation_id
+                ),
                 "logical_step": committed["logical_step"],
                 "tool_name": committed["tool_name"],
                 "tool_version": committed["tool_version"],
@@ -489,14 +544,20 @@ class BusinessOpsScenario:
         }
 
     def _committed_metadata(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        def _pick(primary: str, fallback: str) -> Any:
+            value = state.get(primary)
+            return value if value is not None else state.get(fallback)
+
         return {
-            "operation_id": state.get("approved_operation_id") or state.get("operation_id"),
-            "logical_step": state.get("approved_logical_step") or state.get("logical_step"),
-            "tool_name": state.get("approved_tool_name") or state.get("tool_name"),
-            "tool_version": state.get("approved_tool_version") or _TOOL_VERSION,
-            "target_resource": (
-                state.get("approved_target_resource") or state.get("target_resource")
+            "operation_id": _pick("approved_operation_id", "operation_id"),
+            "logical_step": _pick("approved_logical_step", "logical_step"),
+            "tool_name": _pick("approved_tool_name", "tool_name"),
+            "tool_version": (
+                state.get("approved_tool_version")
+                if state.get("approved_tool_version") is not None
+                else _TOOL_VERSION
             ),
+            "target_resource": _pick("approved_target_resource", "target_resource"),
         }
 
     def _resume_input(
@@ -570,9 +631,38 @@ class BusinessOpsScenario:
             )
         return None
 
+    def _offline_committed_terminal(
+        self, ctx: ScenarioRunContext, signal: ResumeSignal | None
+    ) -> ScenarioOutcome | None:
+        if ctx.mode != "offline_replay" or signal is not None:
+            return None
+        if ctx.run_status is RunStatus.FAILED:
+            code = ctx.committed_error_code
+            events = ()
+            if code is not None:
+                events = (CandidateEvent("run.failed", {"error_code": code}),)
+            return ScenarioOutcome(
+                "failed",
+                candidate_events=events,
+                result_payload=ctx.committed_result_payload,
+                error_code=code,
+            )
+        if ctx.run_status is RunStatus.MANUAL_REVIEW:
+            code = ctx.committed_error_code or "manual_review_required"
+            return ScenarioOutcome(
+                "manual_review",
+                candidate_events=(CandidateEvent("run.manual_review", {"error_code": code}),),
+                result_payload=ctx.committed_result_payload,
+                error_code=code,
+            )
+        return None
+
     async def advance(
         self, ctx: ScenarioRunContext, checkpoint_id: str | None, signal: ResumeSignal | None
     ) -> ScenarioOutcome:
+        committed = self._offline_committed_terminal(ctx, signal)
+        if committed is not None:
+            return committed
         return await self._bridge.advance(
             self._graph,
             ctx,

@@ -220,22 +220,26 @@ async def test_replay_offline_failed_terminal_still_checks_scene_and_principal(
 
 
 @pytest.mark.parametrize("checkpoint_id", [None, "ckpt"])
-async def test_replay_offline_failed_terminal_keeps_committed_error(replay_service, checkpoint_id):
+async def test_replay_offline_failed_terminal_reexecutes_existing_scene(
+    replay_service, checkpoint_id
+):
     replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
     replay_service.run_store.list_events_after = AsyncMock(
         return_value=(
             Mock(
                 event_type="run.failed",
-                payload={"error_code": "control_store_unavailable"},
+                payload={"error_code": "approval_mismatch"},
                 seq=1,
             ),
         )
     )
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "wait_approval"
+    )
     result = await replay_service.replay_offline("tenant", "run", checkpoint_id=checkpoint_id)
     assert result.source_status is RunStatus.FAILED
-    assert result.outcome_kind == "failed"
-    assert result.error_code == "control_store_unavailable"
-    replay_service.scenario_registry["scene"]["1"].advance.assert_not_called()
+    assert result.outcome_kind == "wait_approval"
+    replay_service.scenario_registry["scene"]["1"].advance.assert_awaited()
     _assert_zero_writes(replay_service)
 
 

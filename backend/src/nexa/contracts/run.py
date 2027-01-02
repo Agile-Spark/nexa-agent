@@ -415,6 +415,9 @@ class ScenarioRunContext:
     run_id: str
     session_id: str | None = None
     lease: LeaseToken | None = None
+    run_status: RunStatus | None = None
+    committed_error_code: str | None = None
+    committed_result_payload: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

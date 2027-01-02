@@ -234,6 +234,18 @@ async def test_golden_counterexample_2_crash_then_reconcile(
         assert done.status is expected
         assert connector.send_count == 1
         assert _ledger_row(url, operation_id)[0] == _LEDGER_TERMINAL[expected]
+        if expected is RunStatus.MANUAL_REVIEW:
+            with psycopg.connect(url) as conn:
+                event = conn.execute(
+                    """SELECT payload_jsonb FROM runtime.run_events
+                       WHERE tenant_id=%s AND run_id=%s AND event_type='run.manual_review'
+                       ORDER BY seq DESC LIMIT 1""",
+                    (TN, run_id),
+                ).fetchone()[0]
+            expected_code = (
+                "lookup_unsupported" if not supports_lookup else "manual_review_required"
+            )
+            assert event["error_code"] == expected_code
         if supports_lookup:
             assert connector.lookup_count == 1
         else:
@@ -1241,3 +1253,216 @@ async def test_successful_write_survives_post_write_get_operation_failure(
         assert connector.lookup_count == 0
         assert _ledger_row(url, operation_id)[0] == "succeeded"
         assert _approval_consumed(url, waiting.approval_id)
+
+
+async def test_accepted_write_persist_failure_stays_reconcilable(migrated_temp_db, monkeypatch):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        ledger = worker.operation_ledger
+        original_update = ledger.update_status
+        calls = {"n": 0}
+
+        async def fail_first_succeeded(**kwargs):
+            if kwargs.get("next_status") == "succeeded":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ControlStoreUnavailableError("operation ledger unavailable")
+            return await original_update(**kwargs)
+
+        monkeypatch.setattr(ledger, "update_status", fail_first_succeeded)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        assert connector.lookup_count == 0
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        assert _approval_consumed(url, waiting.approval_id)
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.status is RunStatus.RECONCILING
+        with psycopg.connect(url) as conn:
+            failed_events = conn.execute(
+                """SELECT count(*) FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.failed'""",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert failed_events == 0
+        monkeypatch.setattr(ledger, "update_status", original_update)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+
+
+async def test_empty_logical_step_is_published_from_ledger(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=TimeoutError("accepted then timed out"),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        executor = worker.tool_executor
+        original_execute = executor.execute
+
+        async def execute_empty_logical_step(*args, **kwargs):
+            plan = kwargs.get("write_plan")
+            if plan is not None:
+                kwargs["write_plan"] = replace(plan, logical_step="")
+            return await original_execute(*args, **kwargs)
+
+        executor.execute = execute_empty_logical_step
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        executor.execute = original_execute
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        with psycopg.connect(url) as conn:
+            ledger_step = conn.execute(
+                """SELECT logical_step FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (TN, operation_id),
+            ).fetchone()[0]
+        assert ledger_step == ""
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        with psycopg.connect(url) as conn:
+            result = conn.execute(
+                "SELECT result_payload FROM runtime.runs WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+            event = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.succeeded'
+                   ORDER BY seq DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()[0]
+            ledger_step = conn.execute(
+                """SELECT logical_step FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (TN, operation_id),
+            ).fetchone()[0]
+        assert ledger_step == ""
+        assert result["logical_step"] == ""
+        assert event["logical_step"] == ""
+
+
+async def test_lookup_timeout_manual_review_uses_spec_error_code(migrated_temp_db, monkeypatch):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=TimeoutError("accepted then timed out"),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+
+        async def boom(ctx, op_id):
+            del ctx, op_id
+            raise TimeoutError("lookup timed out")
+
+        monkeypatch.setattr(connector, "lookup", boom)
+        reviewed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert reviewed.status is RunStatus.MANUAL_REVIEW
+        assert _ledger_row(url, operation_id)[0] == "manual_review"
+        with psycopg.connect(url) as conn:
+            event = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.manual_review'
+                   ORDER BY seq DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()[0]
+            reasons = [
+                row[0]
+                for row in conn.execute(
+                    """SELECT payload_jsonb->>'reason' FROM control.audit_logs
+                       WHERE tenant_id=%s AND action LIKE 'tool:reconcile:%%'""",
+                    (TN,),
+                )
+            ]
+        assert event["error_code"] == "manual_review_required"
+        assert "lookup_error" in reasons

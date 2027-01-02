@@ -439,6 +439,59 @@ async def test_interrupt_mismatch_and_rejection_fail_without_writes(migrated_tem
         assert payload["error_code"] == "approval_mismatch"
 
 
+async def test_target_resource_only_tamper_requires_reapproval(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(
+        url,
+        connector,
+        lambda plan, rev: replace(plan, target_resource="ticket:other") if rev == 1 else plan,
+    )
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        first_approval = waiting.approval_id
+        queued = await _decide(worker, run_id, waiting)
+        reapproval = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 0
+        assert _approval_status(url, first_approval) == "invalidated"
+        assert _latest_operation_id(url, run_id).endswith(":rev2")
+        with psycopg.connect(url) as conn:
+            new_approval = conn.execute(
+                """SELECT target_resource, operation_id FROM runtime.approvals
+                   WHERE tenant_id=%s AND run_id=%s
+                   ORDER BY created_at DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()
+            ledger = conn.execute(
+                "SELECT count(*) FROM runtime.operation_ledger WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+            run_status = conn.execute(
+                "SELECT status FROM runtime.runs WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert new_approval[0] == "ticket:ops"
+        assert new_approval[1].endswith(":rev2")
+        assert ledger == 0
+        assert run_status == "waiting_approval"
+        queued_b = await _decide(worker, run_id, reapproval)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-3", expected_state_version=queued_b.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+
+
 async def test_approval_target_resource_mismatch_requires_reapproval(migrated_temp_db):
     url = migrated_temp_db
     _seed(url)

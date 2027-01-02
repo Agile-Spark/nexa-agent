@@ -603,26 +603,6 @@ class RunService:
                 break
         return last_code
 
-    async def _replay_committed_terminal(
-        self, run: RunRecord, snapshot: RunSnapshot
-    ) -> OfflineReplayResult:
-        kind: Literal["failed", "manual_review"] = (
-            "failed" if run.status is RunStatus.FAILED else "manual_review"
-        )
-        error_code = await self._latest_terminal_error_code(run)
-        event_type = "run.failed" if kind == "failed" else "run.manual_review"
-        events: tuple[CandidateEvent, ...] = ()
-        if error_code is not None:
-            events = (CandidateEvent(event_type, {"error_code": error_code}),)
-        return self._offline_result(
-            run,
-            snapshot,
-            outcome_kind=kind,
-            result_payload=run.result_payload,
-            error_code=error_code,
-            candidate_events=events,
-        )
-
     async def replay_offline(
         self,
         tenant_id: str,
@@ -672,14 +652,10 @@ class RunService:
                 error_code=code,
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
             )
-        latest_terminal = (
-            signal is None
-            and run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW)
-            and (checkpoint_id is None or checkpoint_id == run.checkpoint_id)
-        )
-        if latest_terminal:
-            return await self._replay_committed_terminal(run, snapshot)
         assert scenario is not None
+        committed_error_code = None
+        if run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW):
+            committed_error_code = await self._latest_terminal_error_code(run)
         try:
             outcome = await scenario.advance(
                 ScenarioRunContext(
@@ -688,20 +664,33 @@ class RunService:
                     snapshot,
                     run_id,
                     run.session_id,
+                    run_status=run.status,
+                    committed_error_code=committed_error_code,
+                    committed_result_payload=run.result_payload,
                 ),
                 target_checkpoint_id,
                 target_signal,
             )
         except (ReplayBlocked, ControlStoreUnavailableError, KnowledgeStoreUnavailableError):
             raise
-        if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
-            raise ReplayBlocked("offline replay is blocked")
-        if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:
-            raise ControlStoreUnavailableError("control store unavailable during offline replay")
-        if outcome.kind == "failed" and outcome.error_code == KnowledgeStoreUnavailableError.code:
-            raise KnowledgeStoreUnavailableError(
-                "knowledge store unavailable during offline replay"
-            )
+        committed_terminal = signal is None and run.status in (
+            RunStatus.FAILED,
+            RunStatus.MANUAL_REVIEW,
+        )
+        if not committed_terminal:
+            if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
+                raise ReplayBlocked("offline replay is blocked")
+            if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:
+                raise ControlStoreUnavailableError(
+                    "control store unavailable during offline replay"
+                )
+            if (
+                outcome.kind == "failed"
+                and outcome.error_code == KnowledgeStoreUnavailableError.code
+            ):
+                raise KnowledgeStoreUnavailableError(
+                    "knowledge store unavailable during offline replay"
+                )
         # Checkpoint writes stay in the DeferredPostgresSaver memory session and
         # are discarded with the replay call. Never flush, lease, or commit.
         return self._offline_result(

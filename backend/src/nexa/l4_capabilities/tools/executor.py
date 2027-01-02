@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from nexa.contracts.errors import (
     ApprovalMismatch,
     AuthorizationError,
+    ControlStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
@@ -465,16 +466,54 @@ class ToolExecutor:
                     operation=unknown,
                     reason="write_outcome_unknown",
                 )
-            updated = await self._operation_ledger.update_status(
-                tenant_id=ctx.tenant_id,
-                operation_id=write_plan.operation_id,
-                lease_owner=lease.owner_id,
-                fencing_token=lease.fencing_token,
-                expected_statuses=("in_flight",),
-                next_status="succeeded",
-                provider_ref=outcome.provider_ref,
-                result_payload=outcome.result_payload,
-            )
+            try:
+                updated = await self._operation_ledger.update_status(
+                    tenant_id=ctx.tenant_id,
+                    operation_id=write_plan.operation_id,
+                    lease_owner=lease.owner_id,
+                    fencing_token=lease.fencing_token,
+                    expected_statuses=("in_flight",),
+                    next_status="succeeded",
+                    provider_ref=outcome.provider_ref,
+                    result_payload=outcome.result_payload,
+                )
+            except StaleLease:
+                raise
+            except (ControlStoreUnavailableError, VersionConflict):
+                await self._safe_audit(
+                    ctx,
+                    action,
+                    write_plan.target_resource,
+                    "error",
+                    {**audit_fields, "operation_id": write_plan.operation_id},
+                )
+                return self._write_result(
+                    ToolWriteStatus.RECONCILE_REQUIRED,
+                    write_plan,
+                    spec.name,
+                    spec.version,
+                    reason="write_result_unconfirmed",
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to persist accepted write result",
+                    extra={"operation_id": write_plan.operation_id},
+                    exc_info=True,
+                )
+                await self._safe_audit(
+                    ctx,
+                    action,
+                    write_plan.target_resource,
+                    "error",
+                    {**audit_fields, "operation_id": write_plan.operation_id},
+                )
+                return self._write_result(
+                    ToolWriteStatus.RECONCILE_REQUIRED,
+                    write_plan,
+                    spec.name,
+                    spec.version,
+                    reason="write_result_unconfirmed",
+                )
             await self._safe_audit(
                 ctx,
                 action,
@@ -488,8 +527,12 @@ class ToolExecutor:
                 spec.name,
                 spec.version,
                 operation=updated,
-                result_payload=updated.result_payload or outcome.result_payload,
-                provider_ref=updated.provider_ref or outcome.provider_ref,
+                result_payload=updated.result_payload
+                if updated.result_payload is not None
+                else outcome.result_payload,
+                provider_ref=updated.provider_ref
+                if updated.provider_ref is not None
+                else outcome.provider_ref,
             )
         except ReplayBlocked:
             raise
@@ -569,7 +612,10 @@ class ToolExecutor:
             or record.tool_name != write_plan.tool_name
             or record.tool_version != write_plan.tool_version
             or record.target_resource != write_plan.target_resource
-            or (write_plan.logical_step and record.logical_step != write_plan.logical_step)
+            or (
+                write_plan.logical_step is not None
+                and record.logical_step != write_plan.logical_step
+            )
             or not self._replay_owns_record(record.run_id, lease=lease, run_id=run_id)
         ):
             raise ReplayBlocked("offline replay forbids external write execution")
@@ -684,7 +730,7 @@ class ToolExecutor:
             return self._reconcile_result(
                 ReconcileDecision.MANUAL_REVIEW,
                 updated,
-                reason="lookup_error",
+                reason="manual_review_required",
             )
         if lookup.status == "succeeded":
             updated = await self._operation_ledger.update_status(

@@ -299,7 +299,17 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "supersedes_status",
         },
         ResumeSignal: {"signal_id", "kind", "interrupt_id", "payload"},
-        ScenarioRunContext: {"mode", "security", "snapshot", "run_id", "session_id", "lease"},
+        ScenarioRunContext: {
+            "mode",
+            "security",
+            "snapshot",
+            "run_id",
+            "session_id",
+            "lease",
+            "run_status",
+            "committed_error_code",
+            "committed_result_payload",
+        },
         ScenarioOutcome: {
             "kind",
             "checkpoint_batch",
@@ -532,6 +542,9 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "run_id": str,
             "session_id": str | None,
             "lease": LeaseToken | None,
+            "run_status": RunStatus | None,
+            "committed_error_code": str | None,
+            "committed_result_payload": Mapping[str, Any] | None,
         },
         ScenarioOutcome: {
             "kind": Literal[
