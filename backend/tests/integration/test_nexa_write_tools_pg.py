@@ -575,3 +575,130 @@ async def test_lookup_override_not_accepted_before_delayed_send_fences_late_writ
         await inner.send(_security(), "op-1", TARGET, ARGS)
     final = await ledger.get_operation(TENANT, "op-1")
     assert final is not None and final.status == "failed"
+
+
+class DropLeaseOnFailedUpdate:
+    """Lets lookup fence a write, then loses the lease before the failed write-back."""
+
+    def __init__(self, inner: PostgresOperationLedgerRepository, url: str) -> None:
+        self._inner = inner
+        self._url = url
+        self.dropped = False
+
+    async def get_operation(self, tenant_id: str, operation_id: str) -> OperationRecord | None:
+        return await self._inner.get_operation(tenant_id, operation_id)
+
+    async def reserve_once(self, req: ReserveOperationRequest) -> ReserveOperationResult:
+        return await self._inner.reserve_once(req)
+
+    async def assert_active_lease(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        lease_owner: str,
+        fencing_token: int,
+    ) -> None:
+        await self._inner.assert_active_lease(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            lease_owner=lease_owner,
+            fencing_token=fencing_token,
+        )
+
+    async def update_status(self, **kwargs) -> OperationRecord:
+        if not self.dropped and kwargs.get("next_status") == "failed":
+            self.dropped = True
+            with psycopg.connect(self._url, autocommit=True) as conn:
+                conn.execute(
+                    """UPDATE runtime.runs
+                          SET fencing_token=3, lease_owner='worker-3',
+                              lease_until=%s
+                        WHERE tenant_id=%s AND run_id='run-1'""",
+                    (datetime.now(UTC) + timedelta(minutes=5), TENANT),
+                )
+        return await self._inner.update_status(**kwargs)
+
+
+async def _fence_then_lose_lease_before_writeback(
+    write_db: str,
+    *,
+    first_lookup_override: str | None,
+) -> FaultInjectableTicketConnector:
+    inner = FaultInjectableTicketConnector(default_mode="indeterminate")
+    delayed = DelayedArrivalConnector(inner)
+    delayed.configure_operation(
+        "op-1",
+        "indeterminate",
+        tenant_id=TENANT,
+        lookup_override=first_lookup_override,
+    )
+    ledger = PostgresOperationLedgerRepository(write_db)
+    dropping = DropLeaseOnFailedUpdate(ledger, write_db)
+    executor, _, _ = _executor(write_db, delayed, dropping)
+    send_task = asyncio.create_task(
+        executor.execute(
+            _security(),
+            "biz_create_ticket",
+            ARGS,
+            target_resource=TARGET,
+            write_plan=PLAN,
+            approval_id="appr-1",
+            lease=_lease(),
+        )
+    )
+    assert await asyncio.to_thread(delayed.entered.wait, 5)
+    assert inner.send_count == 0
+    with psycopg.connect(write_db, autocommit=True) as conn:
+        conn.execute(
+            """UPDATE runtime.runs
+                  SET fencing_token=2, lease_owner='worker-2',
+                      lease_until=%s
+                WHERE tenant_id=%s AND run_id='run-1'""",
+            (datetime.now(UTC) + timedelta(minutes=5), TENANT),
+        )
+    with pytest.raises(StaleLease):
+        await executor.reconcile(
+            _security(),
+            "biz_create_ticket",
+            "op-1",
+            lease=_lease(owner="worker-2", fence=2),
+        )
+    row = await ledger.get_operation(TENANT, "op-1")
+    assert row is not None and row.status == "in_flight"
+    assert inner.lookup_count == 1
+    delayed.release.set()
+    with pytest.raises((StaleLease, RuntimeError)):
+        await send_task
+    # The late send may be recorded, but the fence must reject acceptance.
+    assert inner._accepted == {}
+    delayed.configure_operation("op-1", "indeterminate", tenant_id=TENANT)
+    lookup = await inner.lookup(_security(), "op-1")
+    assert lookup.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+
+    retry, _, retry_ledger = _executor(write_db, inner, ledger)
+    reconciled = await retry.reconcile(
+        _security(),
+        "biz_create_ticket",
+        "op-1",
+        lease=_lease(owner="worker-3", fence=3),
+    )
+    assert reconciled.decision is ReconcileDecision.FAILED
+    assert reconciled.reason == "write_not_accepted"
+    final = await retry_ledger.get_operation(TENANT, "op-1")
+    assert final is not None and final.status == "failed"
+    return inner
+
+
+async def test_default_lookup_after_fence_and_lost_writeback_stays_not_accepted(write_db):
+    inner = await _fence_then_lose_lease_before_writeback(write_db, first_lookup_override=None)
+    assert inner._rejected
+
+
+async def test_override_then_default_lookup_after_fence_and_lost_writeback_stays_not_accepted(
+    write_db,
+):
+    inner = await _fence_then_lose_lease_before_writeback(
+        write_db, first_lookup_override="definitely_not_accepted"
+    )
+    assert inner._rejected

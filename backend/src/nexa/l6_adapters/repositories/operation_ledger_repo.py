@@ -428,10 +428,11 @@ class PostgresOperationLedgerRepository:
             except UniqueViolation:
                 unique_violation = True
         if unique_violation:
-            # Unique-index wait can outlive the lease. Re-check clock_timestamp()
-            # before re-querying or deciding REUSE / RECONCILE / VersionConflict.
-            await self._assert_request_lease(req)
+            # The re-query SELECT can wait on a table lock until the lease
+            # expires. Re-check clock_timestamp() after that wait and before
+            # deciding REUSE / RECONCILE / ApprovalMismatch / VersionConflict.
             existing = await self.get_operation(req.tenant_id, req.operation_id)
+            await self._assert_request_lease(req)
             if existing is not None:
                 return self._existing_result(existing, req)
             raise VersionConflict(

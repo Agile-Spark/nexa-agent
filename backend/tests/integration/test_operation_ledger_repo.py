@@ -392,6 +392,142 @@ def _hold_ledger_share_lock(url: str, held: threading.Event, release: threading.
         conn.close()
 
 
+def _hold_uncommitted_operation(
+    url: str,
+    held: threading.Event,
+    release: threading.Event,
+    *,
+    operation_id: str,
+    commit: bool = False,
+) -> None:
+    conn = psycopg.connect(url)
+    try:
+        conn.execute(
+            """INSERT INTO runtime.operation_ledger(
+                   tenant_id, operation_id, run_id, logical_step, tool_name, tool_version,
+                   target_resource, canonical_args_hash, approval_id, fencing_token, status
+               ) VALUES (%s, %s, 'run-1', 'biz_create_ticket:rev1',
+                         'biz_create_ticket', '1', 'ticket:ops', %s, NULL, 1, 'in_flight')""",
+            (TENANT, operation_id, HASH),
+        )
+        held.set()
+        release.wait(timeout=30)
+        if commit:
+            conn.commit()
+        else:
+            conn.rollback()
+    finally:
+        conn.close()
+
+
+def _hold_ledger_access_exclusive(
+    url: str,
+    queued: threading.Event,
+    acquired: threading.Event,
+    release: threading.Event,
+) -> None:
+    conn = psycopg.connect(url)
+    try:
+        queued.set()
+        conn.execute("LOCK TABLE runtime.operation_ledger IN ACCESS EXCLUSIVE MODE")
+        acquired.set()
+        release.wait(timeout=30)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def _ledger_lock_count(url: str, mode: str, *, granted: bool) -> int:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT count(*) FROM pg_locks l
+               JOIN pg_class c ON c.oid = l.relation
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'runtime'
+                AND c.relname = 'operation_ledger'
+                AND l.mode = %s
+                AND l.granted = %s""",
+            (mode, granted),
+        ).fetchone()[0]
+
+
+async def _wait_for_ledger_lock(
+    url: str, mode: str, *, granted: bool, timeout: float = 5.0
+) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if await asyncio.to_thread(_ledger_lock_count, url, mode, granted=granted):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {mode} granted={granted}")
+
+
+async def _lease_still_valid(url: str) -> bool:
+    with psycopg.connect(url) as conn:
+        return conn.execute(
+            """SELECT lease_until > clock_timestamp()
+                 FROM runtime.runs
+                WHERE tenant_id=%s AND run_id='run-1'""",
+            (TENANT,),
+        ).fetchone()[0]
+
+
+async def _unique_wait_then_requery_under_exclusive_lock(
+    ledger_db: str,
+    *,
+    holder_operation_id: str,
+    expire_lease: bool,
+) -> BaseException | ReserveDecision:
+    if expire_lease:
+        _seed(ledger_db, lease_until=datetime.now(UTC) + timedelta(seconds=4))
+    held, holder_release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_uncommitted_operation,
+        args=(ledger_db, held, holder_release),
+        kwargs={"operation_id": holder_operation_id, "commit": True},
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(repo.reserve_once(_request()))
+    await _wait_for_lock(ledger_db)
+
+    exclusive_queued, exclusive_acquired, exclusive_release = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    locker = threading.Thread(
+        target=_hold_ledger_access_exclusive,
+        args=(ledger_db, exclusive_queued, exclusive_acquired, exclusive_release),
+    )
+    locker.start()
+    assert exclusive_queued.wait(timeout=5)
+    await _wait_for_ledger_lock(ledger_db, "AccessExclusiveLock", granted=False)
+    if expire_lease:
+        assert await _lease_still_valid(ledger_db)
+    holder_release.set()
+    await asyncio.to_thread(holder.join, 5)
+    await _wait_for_ledger_lock(ledger_db, "AccessExclusiveLock", granted=True)
+    if expire_lease:
+        await _wait_until_pg_time(
+            ledger_db,
+            """SELECT lease_until <= clock_timestamp()
+                 FROM runtime.runs
+                WHERE tenant_id=%s AND run_id='run-1'""",
+            (TENANT,),
+        )
+    else:
+        assert await _lease_still_valid(ledger_db)
+    exclusive_release.set()
+    await asyncio.to_thread(locker.join, 5)
+    try:
+        result = await task
+    except Exception as exc:
+        return exc
+    return result.decision
+
+
 async def test_lease_expiry_while_waiting_on_approval_lock_rejects_reserve(ledger_db):
     lease_until = datetime.now(UTC) + timedelta(seconds=1.5)
     _seed(ledger_db, lease_until=lease_until)
@@ -653,6 +789,46 @@ async def test_approval_expiry_while_waiting_on_approval_lock_reports_expired(le
     assert exc.value.detail["reason"] == "approval_expired"
     assert _approval_status(ledger_db) == "approved"
     assert _ledger_count(ledger_db) == 0
+
+
+@pytest.mark.parametrize(
+    "holder_operation_id",
+    ["op-blocker", "op-1"],
+)
+async def test_unique_conflict_requery_wait_expired_lease_raises_stale(
+    ledger_db, holder_operation_id
+):
+    outcome = await _unique_wait_then_requery_under_exclusive_lock(
+        ledger_db,
+        holder_operation_id=holder_operation_id,
+        expire_lease=True,
+    )
+    assert isinstance(outcome, StaleLease)
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 1
+
+
+async def test_unique_conflict_requery_wait_live_lease_logical_step_conflicts(ledger_db):
+    outcome = await _unique_wait_then_requery_under_exclusive_lock(
+        ledger_db,
+        holder_operation_id="op-blocker",
+        expire_lease=False,
+    )
+    assert isinstance(outcome, VersionConflict)
+    assert "logical_step already reserved" in str(outcome)
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 1
+
+
+async def test_unique_conflict_requery_wait_live_lease_same_operation_reconciles(ledger_db):
+    outcome = await _unique_wait_then_requery_under_exclusive_lock(
+        ledger_db,
+        holder_operation_id="op-1",
+        expire_lease=False,
+    )
+    assert outcome is ReserveDecision.RECONCILE
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 1
 
 
 async def test_read_only_blocks_writes(ledger_db):

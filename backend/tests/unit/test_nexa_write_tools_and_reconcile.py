@@ -788,6 +788,28 @@ async def test_lookup_override_not_accepted_fences_late_send():
     assert again.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
 
 
+async def test_rejected_fence_stays_not_accepted_after_indeterminate_send():
+    connector = FaultInjectableTicketConnector(default_mode="indeterminate")
+    ctx = _security()
+    lookup = await connector.lookup(ctx, "op-1")
+    assert lookup.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    with pytest.raises(RuntimeError, match="fenced"):
+        await connector.send(ctx, "op-1", TARGET, ARGS)
+    again = await connector.lookup(ctx, "op-1")
+    assert again.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    connector.configure_operation(
+        "op-1",
+        "indeterminate",
+        tenant_id="tenant",
+        lookup_override="definitely_not_accepted",
+    )
+    override_lookup = await connector.lookup(ctx, "op-1")
+    assert override_lookup.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    connector.configure_operation("op-1", "indeterminate", tenant_id="tenant")
+    restored = await connector.lookup(ctx, "op-1")
+    assert restored.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+
+
 def test_configure_operation_requires_tenant_id():
     connector = FaultInjectableTicketConnector()
     with pytest.raises(TypeError):

@@ -171,6 +171,12 @@ class FaultInjectableTicketConnector:
             # A late send can still succeed. Do not let lookup_override report a
             # definite failure while the original request is still in flight.
             return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
+        if key in self._rejected:
+            # A prior lookup already fenced this operation. Keep the known
+            # rejection even if a later fenced send was recorded, including
+            # when default inference would treat indeterminate send_calls as
+            # an unknown outcome.
+            return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
         override = config["lookup_override"]
         if override is not None:
             status = self._as_lookup_status(override)
