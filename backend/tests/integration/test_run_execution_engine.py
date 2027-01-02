@@ -585,7 +585,7 @@ async def test_run_service_approves_two_interrupts_in_one_node(migrated_temp_db)
                 for _, channel, values in saved.pending_writes
             )
             queued = await service.submit_approval_decision(
-                ctx,
+                replace(ctx, principal_id=ACTOR),
                 run_id=run_id,
                 approval_id=outcome.approval_id,
                 decision=decision,
@@ -807,7 +807,7 @@ async def test_window_a_rolls_back_then_exact_approval_resume(migrated_temp_db):
         }
         with pytest.raises(VersionConflict, match="interrupt"):
             await worker.run_service.submit_approval_decision(
-                ctx, **{**approval, "interrupt_id": "other"}
+                replace(ctx, principal_id=ACTOR), **{**approval, "interrupt_id": "other"}
             )
         with psycopg.connect(url) as conn:
             (expires_at,) = conn.execute(
@@ -816,14 +816,21 @@ async def test_window_a_rolls_back_then_exact_approval_resume(migrated_temp_db):
                 (waiting.approval_id,),
             ).fetchone()
         with pytest.raises(VersionConflict, match="pending"):
-            await worker.run_service.submit_approval_decision(ctx, **approval)
+            await worker.run_service.submit_approval_decision(
+                replace(ctx, principal_id=ACTOR), **approval
+            )
         with psycopg.connect(url) as conn:
             conn.execute(
                 "UPDATE runtime.approvals SET expires_at=%s WHERE approval_id=%s",
                 (expires_at + timedelta(hours=1), waiting.approval_id),
             )
         decisions = await asyncio.gather(
-            *(worker.run_service.submit_approval_decision(ctx, **approval) for _ in range(2)),
+            *(
+                worker.run_service.submit_approval_decision(
+                    replace(ctx, principal_id=ACTOR), **approval
+                )
+                for _ in range(2)
+            ),
             return_exceptions=True,
         )
         (conflict,) = [result for result in decisions if isinstance(result, VersionConflict)]
@@ -1256,7 +1263,7 @@ async def test_bridge_deferred_retry_rollback_and_exact_approval(
             await repo.saver.flush(conn, other)
         assert other.latest_checkpoint_id > retry_id
         await worker.run_service.submit_approval_decision(
-            ctx,
+            replace(ctx, principal_id=ACTOR),
             run_id=run_id,
             approval_id=paused.approval_id,
             decision="approved",
@@ -1273,7 +1280,7 @@ async def test_bridge_deferred_retry_rollback_and_exact_approval(
             assert events[-1].event_type == "approval.requested"
             assert second_approval["interrupt_id"] != retry.approval_draft.interrupt_id
             await worker.run_service.submit_approval_decision(
-                ctx,
+                replace(ctx, principal_id=ACTOR),
                 run_id=run_id,
                 approval_id=second_approval["approval_id"],
                 decision="approved",
@@ -1423,7 +1430,7 @@ async def test_bridge_keeps_persistent_subgraph_across_root_approvals(migrated_t
             assert events[-1].event_type == "approval.requested"
             approval = events[-1].payload
             await worker.run_service.submit_approval_decision(
-                ctx,
+                replace(ctx, principal_id=ACTOR),
                 run_id=run_id,
                 approval_id=approval["approval_id"],
                 decision="approved",
@@ -1591,7 +1598,7 @@ async def test_bridge_resume_commits_terminal_event(migrated_temp_db, nested, ca
         before = _runtime_counts(url)[:4]
         amount = 1 << 80 if case == "large_resume_integer" else 50
         await worker.run_service.submit_approval_decision(
-            ctx,
+            replace(ctx, principal_id=ACTOR),
             run_id=run_id,
             approval_id=approval["approval_id"],
             decision="approved",

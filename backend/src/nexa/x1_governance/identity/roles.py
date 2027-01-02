@@ -1,6 +1,8 @@
 from collections.abc import Mapping
 
-EMPLOYEE_SCOPES = frozenset({"chat:read", "chat:write", "runs:read", "runs:write"})
+EMPLOYEE_SCOPES = frozenset(
+    {"chat:read", "chat:write", "runs:read", "runs:write", "approvals:read"}
+)
 DEFAULT_ROLE_SCOPES = {
     "employee": EMPLOYEE_SCOPES,
     "admin": EMPLOYEE_SCOPES
@@ -12,6 +14,7 @@ DEFAULT_ROLE_SCOPES = {
         "users:read",
         "users:write",
         "audit:read",
+        "approvals:decide",
     },
 }
 

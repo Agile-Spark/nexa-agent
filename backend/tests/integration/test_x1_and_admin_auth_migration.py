@@ -34,6 +34,27 @@ from rag_agent.infrastructure.db.migrate import migrate
 
 pytestmark = pytest.mark.integration
 
+# Alembic 0003 is frozen under the zero-DDL constraint. Approval scopes are
+# injected in memory for policy_version == "v1-default" and are not written back.
+MIGRATED_ROLE_SCOPES = {
+    "employee": frozenset({"chat:read", "chat:write", "runs:read", "runs:write"}),
+    "admin": frozenset(
+        {
+            "chat:read",
+            "chat:write",
+            "runs:read",
+            "runs:write",
+            "kb:read",
+            "kb:write",
+            "search:query",
+            "settings:read",
+            "users:read",
+            "users:write",
+            "audit:read",
+        }
+    ),
+}
+
 
 async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
     unmigrated_kb_settings: Settings,
@@ -90,9 +111,24 @@ async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
             SELECT principal_id, roles, scopes, status FROM control.principals ORDER BY username_key
             """).fetchall()
         assert [(row[0], row[1], frozenset(row[2]), row[3]) for row in principals] == [
-            (str(admin_id), ["admin"], DEFAULT_ROLE_SCOPES["admin"], "active"),
-            (str(employee_id), ["employee"], DEFAULT_ROLE_SCOPES["employee"], "disabled"),
+            (str(admin_id), ["admin"], MIGRATED_ROLE_SCOPES["admin"], "active"),
+            (str(employee_id), ["employee"], MIGRATED_ROLE_SCOPES["employee"], "disabled"),
         ]
+        policy_rules = conn.execute(
+            "SELECT rules_jsonb FROM control.policies WHERE tenant_id='default' AND active"
+        ).fetchone()[0]
+        assert policy_rules["role_scopes"]["employee"] == [
+            "chat:read",
+            "chat:write",
+            "runs:read",
+            "runs:write",
+        ]
+        assert "approvals:read" not in policy_rules["role_scopes"]["admin"]
+        assert all(
+            "approvals:" not in action
+            for rule in policy_rules["rules"]
+            for action in rule.get("actions", ())
+        )
         sessions = conn.execute("""
             SELECT token_digest, principal_id, csrf_token, created_at, last_seen_at, expires_at,
                    revoked_at FROM control.auth_sessions ORDER BY token_digest
@@ -138,6 +174,15 @@ async def test_legacy_accounts_sessions_and_roles_migrate_idempotently(
 
     x1 = build_legacy_governance(temp_database_url, schema, clock=clock)
     assert (await x1.issue_context(token)).principal_id == str(admin_id)
+
+    # Migrated principals keep 0003 scopes; v1-default injects approval grants in memory.
+    app = create_app(replace(unmigrated_kb_settings, schema=schema))
+    app.state.clock = clock
+    with TestClient(app) as inner:
+        inner.cookies.set(unmigrated_kb_settings.cookie_name, token)
+        listed = inner.get("/approvals")
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["items"] == []
 
     # A final legacy logout can land after the revision has finished.
     with connect(temp_database_url) as conn:

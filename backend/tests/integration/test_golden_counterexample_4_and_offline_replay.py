@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -73,6 +74,10 @@ CORE_TABLES = (
     "runtime.operation_ledger",
     "control.audit_logs",
 )
+
+
+def _approver(ctx: SecurityContext) -> SecurityContext:
+    return replace(ctx, principal_id=ACTOR, actor_id=ACTOR)
 
 
 def _ctx(principal_id, roles, allowed=()):
@@ -243,7 +248,7 @@ async def _pause_run(worker, ctx, scene_id, scene_version="1"):
 
 async def _resume_run(worker, ctx, created, waiting):
     await worker.run_service.submit_approval_decision(
-        ctx,
+        _approver(ctx),
         run_id=created.run.run_id,
         approval_id=waiting.approval_id,
         decision="approved",
@@ -481,7 +486,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         retired_advanced = v1.advanced
         retired_v2_advanced = v2.advanced
         await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=blocked_retired.run.run_id,
             approval_id=waiting_retired.approval_id,
             decision="approved",
@@ -516,7 +521,7 @@ async def test_golden_counterexample_4_cross_version_resume_and_x1(migrated_temp
         missing_advanced = v1.advanced
         missing_v2_advanced = v2.advanced
         await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=missing.run.run_id,
             approval_id=waiting_missing.approval_id,
             decision="approved",
@@ -607,7 +612,7 @@ async def test_offline_replay_waiting_approval_and_blocked_writes(migrated_temp_
         paused = await worker.run_store.get_run(TN, run_id)
         paused_checkpoint = paused.checkpoint_id
         await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1800,7 +1805,7 @@ async def test_runtime_check_failed_mismatch_replays_explicit_resume_signal(migr
         assert paused is not None and paused.checkpoint_id is not None
         approval_checkpoint = paused.checkpoint_id
         queued = await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1874,7 +1879,7 @@ async def test_runtime_check_failed_mismatch_replays_wait_approval_without_signa
         run_id = created.run.run_id
         assert waiting.status is RunStatus.WAITING_APPROVAL
         queued = await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",
@@ -1931,7 +1936,7 @@ async def test_runtime_check_failed_replay_reraises_scene_errors(
         )
         run_id = created.run.run_id
         queued = await worker.run_service.submit_approval_decision(
-            ctx,
+            _approver(ctx),
             run_id=run_id,
             approval_id=waiting.approval_id,
             decision="approved",

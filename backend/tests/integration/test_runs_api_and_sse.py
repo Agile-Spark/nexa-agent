@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 from contextlib import aclosing, asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import psycopg
@@ -34,6 +35,7 @@ from nexa.contracts.run import (
     TransitionCommand,
     canonical_digest,
 )
+from nexa.contracts.security import SecurityContext
 from nexa.l6_adapters.checkpointer import DeferredPostgresSaver
 from nexa.l6_adapters.db import alembic_runner
 
@@ -531,8 +533,17 @@ async def test_live_sse_disconnect_and_window_b_replays_one_approval(kb_settings
                 assert await _next_frame(lines) == [": heartbeat"]
             await _wait_for_disconnect(url)
 
-            token = employee.inner.cookies[kb_settings.cookie_name]
-            ctx = await app.state.governance.issue_context(token)
+            ctx = SecurityContext(
+                TENANT,
+                "sse-approver",
+                "sse-approver",
+                frozenset({"admin"}),
+                frozenset({"approvals:decide"}),
+                frozenset(),
+                "request-sse",
+                datetime.now(UTC),
+                datetime.now(UTC) + timedelta(hours=1),
+            )
             await app.state.run_service.submit_approval_decision(
                 ctx,
                 run_id=run_id,

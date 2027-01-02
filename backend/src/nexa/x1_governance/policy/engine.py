@@ -39,6 +39,15 @@ def _conditions_match(
             or (isinstance(kb_id, str) and kb_id in ctx.allowed_kb_ids)
         )
         and (not conditions.get("owner_only") or attrs.get("owner_id") == ctx.principal_id)
+        and (
+            not conditions.get("not_owner")
+            or (
+                isinstance(attrs.get("owner_id"), str)
+                and bool(attrs["owner_id"])
+                and attrs["owner_id"] != ctx.actor_id
+                and attrs["owner_id"] != ctx.principal_id
+            )
+        )
         and all(
             key in attrs and _json_equals(attrs[key], expected)
             for key, expected in conditions.get("equals", {}).items()
@@ -58,11 +67,84 @@ def _valid_rule(rule: object) -> bool:
         all(_strings(rule.get(key)) for key in ("roles", "actions", "resources"))
         and _strings(rule.get("scopes", ()))
         and isinstance(conditions, Mapping)
-        and conditions.keys() <= {"kb_in_allowed_kbs", "owner_only", "equals"}
+        and conditions.keys() <= {"kb_in_allowed_kbs", "owner_only", "not_owner", "equals"}
         and isinstance(conditions.get("equals", {}), Mapping)
         and isinstance(conditions.get("kb_in_allowed_kbs", False), bool)
         and isinstance(conditions.get("owner_only", False), bool)
+        and isinstance(conditions.get("not_owner", False), bool)
     )
+
+
+_DEFAULT_APPROVAL_READ_RULES = (
+    {
+        "id": "employee-approvals:read",
+        "effect": "allow",
+        "roles": ["employee"],
+        "scopes": ["approvals:read"],
+        "actions": ["approvals:read"],
+        "resources": ["*"],
+        "conditions": {"owner_only": True},
+    },
+    {
+        "id": "admin-approvals:read",
+        "effect": "allow",
+        "roles": ["admin"],
+        "scopes": ["approvals:read"],
+        "actions": ["approvals:read"],
+        "resources": ["*"],
+    },
+)
+_DEFAULT_APPROVAL_DECIDE_RULES = (
+    {
+        "id": "admin-approvals:decide",
+        "effect": "allow",
+        "roles": ["admin"],
+        "scopes": ["approvals:decide"],
+        "actions": ["approvals:decide"],
+        "resources": ["*"],
+        "conditions": {"not_owner": True},
+    },
+)
+
+
+def _declares_approval_allow(entries: object, action: str) -> bool:
+    if not isinstance(entries, (tuple, list)):
+        return False
+    for rule in entries:
+        if not isinstance(rule, Mapping) or rule.get("effect") != "allow":
+            continue
+        actions = rule.get("actions", ())
+        if not isinstance(actions, (tuple, list)):
+            continue
+        if any(
+            isinstance(pattern, str) and pattern in {action, "approvals:*"} for pattern in actions
+        ):
+            return True
+    return False
+
+
+def _ensure_role_scope(role_scopes: dict[str, list[str]], role: str, scope: str) -> None:
+    current = list(role_scopes.get(role, ()))
+    if scope not in current:
+        current.append(scope)
+    role_scopes[role] = current
+
+
+def _compatible_v1_default_rules(
+    policy_version: str, role_scopes: Mapping[str, Any], entries: object
+) -> tuple[Mapping[str, Any], object]:
+    if policy_version != "v1-default":
+        return role_scopes, entries
+    copied_scopes = {role: list(scopes) for role, scopes in role_scopes.items()}
+    copied_entries = [dict(rule) if isinstance(rule, Mapping) else rule for rule in entries]
+    if not _declares_approval_allow(copied_entries, "approvals:read"):
+        copied_entries.extend(dict(rule) for rule in _DEFAULT_APPROVAL_READ_RULES)
+        _ensure_role_scope(copied_scopes, "employee", "approvals:read")
+        _ensure_role_scope(copied_scopes, "admin", "approvals:read")
+    if not _declares_approval_allow(copied_entries, "approvals:decide"):
+        copied_entries.extend(dict(rule) for rule in _DEFAULT_APPROVAL_DECIDE_RULES)
+        _ensure_role_scope(copied_scopes, "admin", "approvals:decide")
+    return copied_scopes, copied_entries
 
 
 class PolicyEngine:
@@ -90,6 +172,16 @@ class PolicyEngine:
             return False
         role_scopes = rules.get("role_scopes", {})
         entries = rules.get("rules", ())
+        if (
+            not isinstance(role_scopes, Mapping)
+            or not all(_strings(scopes) for scopes in role_scopes.values())
+            or not isinstance(entries, (tuple, list))
+            or not all(_valid_rule(rule) for rule in entries)
+        ):
+            return False
+        role_scopes, entries = _compatible_v1_default_rules(
+            policy.policy_version, role_scopes, entries
+        )
         if (
             not isinstance(role_scopes, Mapping)
             or not all(_strings(scopes) for scopes in role_scopes.values())

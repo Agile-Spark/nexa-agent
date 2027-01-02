@@ -20,6 +20,9 @@ OWNER = "ops-owner"
 ARGS = {"project_key": "ops", "title": "Printer", "priority": "high"}
 
 
+APPROVER = "ops-approver"
+
+
 def _ctx() -> SecurityContext:
     now = datetime.now(UTC)
     return SecurityContext(
@@ -28,6 +31,21 @@ def _ctx() -> SecurityContext:
         OWNER,
         frozenset({"employee"}),
         frozenset({"biz:ticket:write", "runs:write"}),
+        frozenset(),
+        "request-test",
+        now,
+        now + timedelta(hours=1),
+    )
+
+
+def _approver_ctx() -> SecurityContext:
+    now = datetime.now(UTC)
+    return SecurityContext(
+        TN,
+        APPROVER,
+        APPROVER,
+        frozenset({"admin"}),
+        frozenset({"approvals:decide"}),
         frozenset(),
         "request-test",
         now,
@@ -73,7 +91,7 @@ async def _interrupt_id(outcome) -> str:
 
 async def _decide(container, run_id, outcome, decision="approved"):
     return await container.run_service.submit_approval_decision(
-        _ctx(),
+        _approver_ctx(),
         run_id=run_id,
         approval_id=outcome.approval_id,
         decision=decision,

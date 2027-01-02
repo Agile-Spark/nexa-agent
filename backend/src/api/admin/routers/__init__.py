@@ -7,6 +7,7 @@ from fastapi.routing import APIRoute
 
 from api.admin.deps import require_admin, require_chat
 from api.admin.routers import auth, chat, documents, knowledge_base, search, users
+from nexa.l1_interface.http.approvals import router as approvals_router
 from nexa.l1_interface.http.runs import router as runs_router
 from nexa.l1_interface.sse.run_events import router as run_events_router
 
@@ -19,6 +20,7 @@ anon_router.include_router(auth.router)
 login_router.include_router(chat.router)
 run_router.include_router(runs_router)
 run_router.include_router(run_events_router)
+run_router.include_router(approvals_router)
 admin_router.include_router(knowledge_base.router)
 admin_router.include_router(documents.router)
 admin_router.include_router(search.router)
@@ -40,6 +42,12 @@ ROUTE_POLICIES: dict[tuple[str, str], str] = {
     ("POST", "/api/runs"): "login",
     ("GET", "/runs/{run_id}/events"): "login",
     ("GET", "/api/runs/{run_id}/events"): "login",
+    ("GET", "/approvals"): "login",
+    ("GET", "/api/approvals"): "login",
+    ("GET", "/approvals/{approval_id}"): "login",
+    ("GET", "/api/approvals/{approval_id}"): "login",
+    ("POST", "/approvals/{approval_id}/decision"): "login",
+    ("POST", "/api/approvals/{approval_id}/decision"): "login",
     ("POST", "/api/chat"): "login",
     ("GET", "/chat/sessions"): "login",
     ("GET", "/api/chat/sessions"): "login",

@@ -18,7 +18,7 @@ from nexa.contracts.errors import (
     StaleLease,
     VersionConflict,
 )
-from nexa.contracts.ports.control import ControlStorePort
+from nexa.contracts.ports.control import AuditLogPort, ControlStorePort
 from nexa.contracts.ports.runstore import RunStorePort
 from nexa.contracts.run import (
     ApprovalDecisionCommand,
@@ -41,6 +41,7 @@ from nexa.contracts.run import (
     validate_persistable_string,
 )
 from nexa.contracts.security import SecurityContext
+from nexa.contracts.tool import ApprovalView
 
 from .event_relay import EventRelay
 from .session_service import SessionService
@@ -77,6 +78,7 @@ class RunService:
         control_store: ControlStorePort | None = None,
         default_kb_id: str | None = None,
         offline_replay: bool = False,
+        audit_log: AuditLogPort | None = None,
     ):
         self.run_store = run_store
         self.session_service = session_service
@@ -86,6 +88,7 @@ class RunService:
         self.control_store = control_store
         self.default_kb_id = default_kb_id
         self.offline_replay = offline_replay
+        self.audit_log = audit_log
 
     def _index_lock_keys(self, snapshot: RunSnapshot) -> tuple[tuple[str, str], ...]:
         return self._index_lock_keys_from_versions(snapshot.index_versions)
@@ -235,6 +238,52 @@ class RunService:
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         return await self.run_store.get_run(tenant_id, run_id)
+
+    async def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalView | None:
+        return await self.run_store.get_approval(tenant_id, approval_id)
+
+    async def list_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[ApprovalView, ...], int]:
+        return await self.run_store.list_approvals(
+            tenant_id,
+            run_id=run_id,
+            principal_id=principal_id,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def _audit_approval(
+        self,
+        ctx: SecurityContext,
+        approval_id: str,
+        result: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self.audit_log is None:
+            return
+        await self.audit_log.append(
+            ctx,
+            {
+                "audit_id": uuid4().hex,
+                "tenant_id": ctx.tenant_id,
+                "principal_id": ctx.principal_id,
+                "actor_id": ctx.actor_id,
+                "action": "approvals:decide",
+                "target": f"approval:{approval_id}",
+                "result": result,
+                "request_id": ctx.request_id,
+                "payload_jsonb": dict(payload or {}),
+            },
+        )
 
     async def create_run(
         self,
@@ -724,6 +773,17 @@ class RunService:
         interrupt_id: str,
         payload: Mapping[str, Any] | None = None,
     ) -> TransitionResult:
+        run = await self.run_store.get_run(ctx.tenant_id, run_id)
+        if run is None:
+            raise ResourceNotFoundError("run not found")
+        if ctx.actor_id == run.principal_id or ctx.principal_id == run.principal_id:
+            await self._audit_approval(
+                ctx,
+                approval_id,
+                "denied",
+                {"reason": "self_approval", "run_id": run_id},
+            )
+            raise AuthorizationError("approver cannot decide own run")
         result = await self.run_store.record_approval_decision(
             ApprovalDecisionCommand(
                 tenant_id=ctx.tenant_id,
@@ -738,4 +798,10 @@ class RunService:
             )
         )
         await self.event_relay.notify_committed(result.events)
+        await self._audit_approval(
+            ctx,
+            approval_id,
+            "ok",
+            {"run_id": run_id, "decision": decision},
+        )
         return result

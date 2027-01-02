@@ -45,6 +45,7 @@ from nexa.contracts.run import (
     validate_json_input,
     validate_persistable_string,
 )
+from nexa.contracts.tool import ApprovalRecord, ApprovalView
 from nexa.l6_adapters.checkpointer import CheckpointBatch, DeferredPostgresSaver
 from nexa.l6_adapters.db.transition_transaction import transition_transaction
 from nexa.l6_adapters.queue.procrastinate_queue import ProcrastinateJobQueue
@@ -351,6 +352,120 @@ class PostgresRunRepository:
                 )
             ).fetchone()
         return int(row["active_count"] if row is not None else 0)
+
+    @staticmethod
+    def _approval_view_from_row(row: Mapping[str, Any]) -> ApprovalView:
+        return ApprovalView(
+            approval=ApprovalRecord(
+                tenant_id=row["tenant_id"],
+                approval_id=row["approval_id"],
+                run_id=row["run_id"],
+                principal_id=row["principal_id"],
+                tool_name=row["tool_name"],
+                tool_version=row["tool_version"],
+                target_resource=row["target_resource"],
+                canonical_args_hash=row["canonical_args_hash"],
+                operation_id=row["operation_id"],
+                status=row["status"],
+                expires_at=row["expires_at"],
+                decided_by=row["decided_by"],
+                decided_at=row["decided_at"],
+            ),
+            interrupt_id=row["interrupt_id"],
+            reason=row["reason"],
+            run_status=RunStatus(row["run_status"]),
+            run_state_version=row["run_state_version"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    _APPROVAL_SELECT = """
+        SELECT a.*, r.status AS run_status, r.state_version AS run_state_version,
+               ev.interrupt_id, ev.reason
+          FROM runtime.approvals a
+          JOIN runtime.runs r
+            ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+          LEFT JOIN LATERAL (
+            SELECT payload_jsonb->>'interrupt_id' AS interrupt_id,
+                   payload_jsonb->>'reason' AS reason
+              FROM runtime.run_events e
+             WHERE e.tenant_id = a.tenant_id
+               AND e.run_id = a.run_id
+               AND e.event_type = 'approval.requested'
+               AND e.payload_jsonb->>'approval_id' = a.approval_id
+             ORDER BY e.seq DESC
+             LIMIT 1
+          ) ev ON TRUE
+    """
+
+    @staticmethod
+    def _approval_filters(
+        tenant_id: str,
+        *,
+        run_id: str | None,
+        principal_id: str | None,
+        status: str | None,
+        approval_id: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses = ["a.tenant_id = %s"]
+        params: list[Any] = [tenant_id]
+        if approval_id is not None:
+            clauses.append("a.approval_id = %s")
+            params.append(approval_id)
+        if run_id is not None:
+            clauses.append("a.run_id = %s")
+            params.append(run_id)
+        if principal_id is not None:
+            clauses.append("a.principal_id = %s")
+            params.append(principal_id)
+        if status is not None:
+            clauses.append("a.status = %s")
+            params.append(status)
+        return " AND ".join(clauses), params
+
+    async def get_approval(self, tenant_id: str, approval_id: str) -> ApprovalView | None:
+        where, params = self._approval_filters(
+            tenant_id, run_id=None, principal_id=None, status=None, approval_id=approval_id
+        )
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(f"{self._APPROVAL_SELECT} WHERE {where}", params)
+            ).fetchone()
+            return self._approval_view_from_row(row) if row else None
+
+    async def list_approvals(
+        self,
+        tenant_id: str,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[tuple[ApprovalView, ...], int]:
+        where, params = self._approval_filters(
+            tenant_id, run_id=run_id, principal_id=principal_id, status=status
+        )
+        async with self._conn() as conn:
+            total_row = await (
+                await conn.execute(
+                    f"SELECT count(*) AS total FROM runtime.approvals a WHERE {where}",
+                    params,
+                )
+            ).fetchone()
+            rows = await (
+                await conn.execute(
+                    f"""{self._APPROVAL_SELECT}
+                      WHERE {where}
+                      ORDER BY a.created_at DESC, a.approval_id DESC
+                      LIMIT %s OFFSET %s""",
+                    [*params, limit, offset],
+                )
+            ).fetchall()
+            return (
+                tuple(self._approval_view_from_row(row) for row in rows),
+                int(total_row["total"] if total_row is not None else 0),
+            )
 
     async def get_run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self._conn() as conn:
