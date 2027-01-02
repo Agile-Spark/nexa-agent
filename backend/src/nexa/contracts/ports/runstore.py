@@ -117,7 +117,13 @@ class OperationLedgerPort(Protocol):
         run_id: str,
         lease_owner: str,
         fencing_token: int,
-    ) -> None: ...
+    ) -> None:
+        raise NotImplementedError(
+            "OperationLedgerPort.assert_active_lease must be implemented "
+            f"(tenant_id={tenant_id!r}, run_id={run_id!r}, "
+            f"lease_owner={lease_owner!r}, fencing_token={fencing_token!r})"
+        )
+
     async def update_status(
         self,
         *,

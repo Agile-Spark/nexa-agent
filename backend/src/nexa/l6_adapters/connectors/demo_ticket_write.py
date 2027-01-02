@@ -149,6 +149,24 @@ class FaultInjectableTicketConnector:
         key = self._key(tenant_id, operation_id)
         self.lookup_calls.append({"operation_id": operation_id, "tenant_id": tenant_id})
         config = self._config(tenant_id, operation_id)
+        accepted = self._accepted.get(key)
+        if accepted is not None:
+            # Default lookup reuses an accepted write even if send is still
+            # finishing (accepted_then_unknown paused after accept).
+            override = config["lookup_override"]
+            if override is None:
+                return WriteLookupResult(
+                    WriteLookupStatus.SUCCEEDED,
+                    provider_ref=accepted["ticket_id"],
+                    result_payload=dict(accepted),
+                )
+            status = self._as_lookup_status(override)
+            result = WriteLookupResult(
+                status,
+                provider_ref=accepted["ticket_id"],
+                result_payload=dict(accepted),
+            )
+            return self._fence_if_not_accepted(key, result)
         if key in self._in_flight:
             # A late send can still succeed. Do not let lookup_override report a
             # definite failure while the original request is still in flight.
@@ -156,21 +174,9 @@ class FaultInjectableTicketConnector:
         override = config["lookup_override"]
         if override is not None:
             status = self._as_lookup_status(override)
-            accepted = self._accepted.get(key)
-            return WriteLookupResult(
-                status,
-                provider_ref=None if accepted is None else accepted["ticket_id"],
-                result_payload=None if accepted is None else dict(accepted),
-            )
-        if key in self._accepted:
-            accepted = self._accepted[key]
-            return WriteLookupResult(
-                WriteLookupStatus.SUCCEEDED,
-                provider_ref=accepted["ticket_id"],
-                result_payload=dict(accepted),
-            )
+            return self._fence_if_not_accepted(key, WriteLookupResult(status))
         if key in self._failed_lookup:
-            return WriteLookupResult(self._failed_lookup[key])
+            return self._fence_if_not_accepted(key, WriteLookupResult(self._failed_lookup[key]))
         if config["mode"] == "indeterminate" and any(
             call["operation_id"] == operation_id and call.get("tenant_id", tenant_id) == tenant_id
             for call in self.send_calls
@@ -178,5 +184,13 @@ class FaultInjectableTicketConnector:
             return WriteLookupResult(WriteLookupStatus.INDETERMINATE)
         # No in-flight send and no accepted result: fence late arrivals so a
         # delayed request cannot succeed after this lookup reports not accepted.
-        self._rejected.add(key)
-        return WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
+        return self._fence_if_not_accepted(
+            key, WriteLookupResult(WriteLookupStatus.DEFINITELY_NOT_ACCEPTED)
+        )
+
+    def _fence_if_not_accepted(
+        self, key: OperationKey, result: WriteLookupResult
+    ) -> WriteLookupResult:
+        if result.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED and key not in self._accepted:
+            self._rejected.add(key)
+        return result

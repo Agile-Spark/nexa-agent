@@ -205,14 +205,19 @@ class ToolExecutor:
     async def _assert_active_lease(self, ctx: SecurityContext, lease: LeaseToken) -> None:
         self._assert_lease_tenant(ctx, lease)
         checker = getattr(self._operation_ledger, "assert_active_lease", None)
-        if checker is None:
+        if not callable(checker):
             raise StaleLease("stale lease or fencing token")
-        await checker(
-            tenant_id=ctx.tenant_id,
-            run_id=lease.run_id,
-            lease_owner=lease.owner_id,
-            fencing_token=lease.fencing_token,
-        )
+        try:
+            await checker(
+                tenant_id=ctx.tenant_id,
+                run_id=lease.run_id,
+                lease_owner=lease.owner_id,
+                fencing_token=lease.fencing_token,
+            )
+        except NotImplementedError as exc:
+            raise ToolExecutionForbiddenError(
+                "operation ledger does not implement assert_active_lease"
+            ) from exc
 
     async def _deny_write(
         self,

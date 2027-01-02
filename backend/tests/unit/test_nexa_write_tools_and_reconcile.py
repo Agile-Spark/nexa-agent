@@ -736,6 +736,58 @@ async def test_in_flight_lookup_is_indeterminate_until_send_finishes():
     assert done.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
 
 
+async def test_accepted_lookup_reuses_result_while_send_still_finishing():
+    import asyncio
+    import threading
+
+    connector = FaultInjectableTicketConnector()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pause() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    connector.configure_operation(
+        "op-1",
+        "accepted_then_unknown",
+        tenant_id="tenant",
+        on_after_accept=pause,
+    )
+    ctx = _security()
+
+    async def do_send():
+        with pytest.raises(TimeoutError):
+            await connector.send(ctx, "op-1", TARGET, ARGS)
+
+    task = asyncio.create_task(do_send())
+    await asyncio.to_thread(entered.wait, 5)
+    lookup = await connector.lookup(ctx, "op-1")
+    assert lookup.status is WriteLookupStatus.SUCCEEDED
+    assert lookup.result_payload is not None
+    assert lookup.result_payload["ticket_id"] == "TKT-op-1"
+    release.set()
+    await task
+
+
+async def test_lookup_override_not_accepted_fences_late_send():
+    connector = FaultInjectableTicketConnector()
+    connector.configure_operation(
+        "op-1",
+        "succeed",
+        tenant_id="tenant",
+        lookup_override="definitely_not_accepted",
+    )
+    ctx = _security()
+    lookup = await connector.lookup(ctx, "op-1")
+    assert lookup.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+    with pytest.raises(RuntimeError, match="fenced"):
+        await connector.send(ctx, "op-1", TARGET, ARGS)
+    connector.configure_operation("op-1", "succeed", tenant_id="tenant")
+    again = await connector.lookup(ctx, "op-1")
+    assert again.status is WriteLookupStatus.DEFINITELY_NOT_ACCEPTED
+
+
 def test_configure_operation_requires_tenant_id():
     connector = FaultInjectableTicketConnector()
     with pytest.raises(TypeError):

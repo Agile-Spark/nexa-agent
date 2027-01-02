@@ -355,7 +355,11 @@ async def _wait_until_pg_time(url: str, sql: str, params: tuple, timeout: float 
 
 
 def _hold_uncommitted_logical_step(
-    url: str, held: threading.Event, release: threading.Event
+    url: str,
+    held: threading.Event,
+    release: threading.Event,
+    *,
+    commit: bool = False,
 ) -> None:
     conn = psycopg.connect(url)
     try:
@@ -367,6 +371,20 @@ def _hold_uncommitted_logical_step(
                          'biz_create_ticket', '1', 'ticket:ops', %s, NULL, 1, 'in_flight')""",
             (TENANT, HASH),
         )
+        held.set()
+        release.wait(timeout=30)
+        if commit:
+            conn.commit()
+        else:
+            conn.rollback()
+    finally:
+        conn.close()
+
+
+def _hold_ledger_share_lock(url: str, held: threading.Event, release: threading.Event) -> None:
+    conn = psycopg.connect(url)
+    try:
+        conn.execute("LOCK TABLE runtime.operation_ledger IN SHARE MODE")
         held.set()
         release.wait(timeout=30)
         conn.rollback()
@@ -507,6 +525,94 @@ async def test_lease_expiry_after_unique_insert_wait_rolls_back_reserve(ledger_d
         await task
     assert _approval_status(ledger_db) == "approved"
     assert _ledger_count(ledger_db) == 0
+
+
+async def test_unique_logical_step_wait_holder_commit_expired_lease_raises_stale(ledger_db):
+    lease_until = datetime.now(UTC) + timedelta(seconds=2)
+    _seed(ledger_db, lease_until=lease_until)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_uncommitted_logical_step,
+        args=(ledger_db, held, release),
+        kwargs={"commit": True},
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(repo.reserve_once(_request()))
+    await _wait_for_lock(ledger_db)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT lease_until <= clock_timestamp()
+             FROM runtime.runs
+            WHERE tenant_id=%s AND run_id='run-1'""",
+        (TENANT,),
+    )
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(StaleLease):
+        await task
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 1
+
+
+async def test_unique_logical_step_wait_holder_commit_live_lease_raises_conflict(ledger_db):
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_uncommitted_logical_step,
+        args=(ledger_db, held, release),
+        kwargs={"commit": True},
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    task = asyncio.create_task(repo.reserve_once(_request()))
+    await _wait_for_lock(ledger_db)
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(VersionConflict) as exc:
+        await task
+    assert "logical_step already reserved" in str(exc.value)
+    assert _approval_status(ledger_db) == "approved"
+    assert _ledger_count(ledger_db) == 1
+
+
+async def test_lease_expiry_while_update_waits_on_ledger_share_lock_rejects_write(ledger_db):
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    await repo.reserve_once(_request())
+    lease_until = datetime.now(UTC) + timedelta(seconds=2)
+    _seed(ledger_db, lease_until=lease_until)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_ledger_share_lock,
+        args=(ledger_db, held, release),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    task = asyncio.create_task(
+        repo.update_status(
+            tenant_id=TENANT,
+            operation_id="op-1",
+            lease_owner="worker-1",
+            fencing_token=1,
+            expected_statuses=("in_flight",),
+            next_status="succeeded",
+        )
+    )
+    await _wait_for_lock(ledger_db)
+    await _wait_until_pg_time(
+        ledger_db,
+        """SELECT lease_until <= clock_timestamp()
+             FROM runtime.runs
+            WHERE tenant_id=%s AND run_id='run-1'""",
+        (TENANT,),
+    )
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(StaleLease):
+        await task
+    row = await repo.get_operation(TENANT, "op-1")
+    assert row is not None and row.status == "in_flight"
 
 
 async def test_approval_expiry_while_waiting_on_approval_lock_reports_expired(ledger_db):
