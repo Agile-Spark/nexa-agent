@@ -638,8 +638,6 @@ class RunService:
         if run is None or snapshot is None:
             raise ResourceNotFoundError("run or snapshot not found")
         target_checkpoint_id = checkpoint_id if checkpoint_id is not None else run.checkpoint_id
-        if checkpoint_id is None and run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW):
-            return await self._replay_committed_terminal(run, snapshot)
         target_signal = signal
         if target_signal is None and target_checkpoint_id is not None:
             signals = await self.run_store.list_unconsumed_signals(tenant_id, run_id, limit=1)
@@ -674,6 +672,11 @@ class RunService:
                 error_code=code,
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
             )
+        latest_terminal = run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW) and (
+            checkpoint_id is None or checkpoint_id == run.checkpoint_id
+        )
+        if latest_terminal:
+            return await self._replay_committed_terminal(run, snapshot)
         assert scenario is not None
         try:
             outcome = await scenario.advance(

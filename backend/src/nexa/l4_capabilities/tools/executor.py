@@ -24,6 +24,7 @@ from nexa.contracts.ports.runstore import OperationLedgerPort
 from nexa.contracts.run import LeaseToken, canonical_digest
 from nexa.contracts.security import SecurityContext
 from nexa.contracts.tool import (
+    OperationRecord,
     ReconcileDecision,
     ReserveDecision,
     ReserveOperationRequest,
@@ -167,21 +168,31 @@ class ToolExecutor:
         spec_name: str,
         spec_version: str,
         *,
+        operation: OperationRecord | None = None,
         result_payload: Mapping[str, Any] | None = None,
         provider_ref: str | None = None,
         reason: str | None = None,
     ) -> ToolWriteResult:
         return ToolWriteResult(
             status=status,
-            operation_id=write_plan.operation_id,
-            logical_step=write_plan.logical_step,
-            tool_name=spec_name,
-            tool_version=spec_version,
-            target_resource=write_plan.target_resource,
+            operation_id=write_plan.operation_id if operation is None else operation.operation_id,
+            logical_step=write_plan.logical_step if operation is None else operation.logical_step,
+            tool_name=spec_name if operation is None else operation.tool_name,
+            tool_version=spec_version if operation is None else operation.tool_version,
+            target_resource=(
+                write_plan.target_resource if operation is None else operation.target_resource
+            ),
             result_payload=result_payload,
             provider_ref=provider_ref,
             reason=reason,
         )
+
+    async def committed_operation(
+        self, tenant_id: str, operation_id: str
+    ) -> OperationRecord | None:
+        if self._operation_ledger is None:
+            return None
+        return await self._operation_ledger.get_operation(tenant_id, operation_id)
 
     async def _safe_audit(
         self,
@@ -371,6 +382,7 @@ class ToolExecutor:
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=reserved.operation,
                     result_payload=reserved.operation.result_payload,
                     provider_ref=reserved.operation.provider_ref,
                 )
@@ -381,6 +393,7 @@ class ToolExecutor:
                         write_plan,
                         spec.name,
                         spec.version,
+                        operation=reserved.operation,
                         reason="already_manual_review",
                     )
                 return self._write_result(
@@ -388,6 +401,7 @@ class ToolExecutor:
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=reserved.operation,
                     reason=f"existing_{reserved.operation.status}",
                 )
             await self._assert_active_lease(ctx, lease)
@@ -421,11 +435,15 @@ class ToolExecutor:
                     "error",
                     {**audit_fields, "operation_id": write_plan.operation_id},
                 )
+                unknown = await self._operation_ledger.get_operation(
+                    ctx.tenant_id, write_plan.operation_id
+                )
                 return self._write_result(
                     ToolWriteStatus.RECONCILE_REQUIRED,
                     write_plan,
                     spec.name,
                     spec.version,
+                    operation=unknown,
                     reason="write_outcome_unknown",
                 )
             updated = await self._operation_ledger.update_status(
@@ -450,6 +468,7 @@ class ToolExecutor:
                 write_plan,
                 spec.name,
                 spec.version,
+                operation=updated,
                 result_payload=updated.result_payload or outcome.result_payload,
                 provider_ref=updated.provider_ref or outcome.provider_ref,
             )
@@ -547,6 +566,7 @@ class ToolExecutor:
             write_plan,
             tool.spec.name,
             tool.spec.version,
+            operation=record,
             result_payload=record.result_payload,
             provider_ref=record.provider_ref,
         )

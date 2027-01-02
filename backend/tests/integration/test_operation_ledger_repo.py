@@ -831,6 +831,84 @@ async def test_unique_conflict_requery_wait_live_lease_same_operation_reconciles
     assert _ledger_count(ledger_db) == 1
 
 
+def _seed_second_run(url: str) -> None:
+    until = datetime.now(UTC) + timedelta(minutes=5)
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute(
+            """INSERT INTO runtime.runs(
+                   tenant_id, run_id, principal_id, status, lease_owner, lease_until, fencing_token
+               ) VALUES (%s, 'run-2', %s, 'running', 'worker-2', %s, 1)
+               ON CONFLICT (tenant_id, run_id) DO UPDATE
+                 SET status='running', lease_owner='worker-2',
+                     lease_until=EXCLUDED.lease_until, fencing_token=1""",
+            (TENANT, PRINCIPAL, until),
+        )
+        conn.execute(
+            """INSERT INTO runtime.approvals(
+                   tenant_id, approval_id, run_id, principal_id, tool_name, tool_version,
+                   target_resource, canonical_args_hash, operation_id, status, expires_at
+               ) VALUES (%s, 'appr-2', 'run-2', %s, 'biz_create_ticket', '1',
+                         'ticket:ops', %s, 'op-2', 'approved', %s)
+               ON CONFLICT (tenant_id, approval_id) DO UPDATE
+                 SET status='approved', expires_at=EXCLUDED.expires_at,
+                     operation_id='op-2', run_id='run-2'""",
+            (TENANT, PRINCIPAL, HASH, datetime.now(UTC) + timedelta(hours=1)),
+        )
+
+
+async def test_occupied_foreign_operation_id_respects_approval_status(ledger_db):
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    first = await repo.reserve_once(_request())
+    await repo.update_status(
+        tenant_id=TENANT,
+        operation_id="op-1",
+        lease_owner="worker-1",
+        fencing_token=1,
+        expected_statuses=("in_flight",),
+        next_status="succeeded",
+        provider_ref="TKT-op-1",
+        result_payload={"ticket_id": "TKT-op-1"},
+    )
+    assert first.operation.status == "in_flight"
+    _seed_second_run(ledger_db)
+    with pytest.raises(ApprovalMismatch) as before:
+        await repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    assert before.value.detail["reason"] == "operation_id_mismatch"
+    assert _approval_status(ledger_db, "appr-2") == "approved"
+    reserved = await repo.reserve_once(
+        _request(
+            run_id="run-2",
+            operation_id="op-2",
+            approval_id="appr-2",
+            lease_owner="worker-2",
+        )
+    )
+    assert reserved.decision is ReserveDecision.NEW
+    assert _approval_status(ledger_db, "appr-2") == "consumed"
+    with pytest.raises(ApprovalMismatch) as after:
+        await repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    assert after.value.detail["reason"] == "approval_not_approved"
+    assert _approval_status(ledger_db, "appr-2") == "consumed"
+    original = await repo.get_operation(TENANT, "op-2")
+    assert original is not None and original.status == "in_flight"
+    occupied = await repo.get_operation(TENANT, "op-1")
+    assert occupied is not None and occupied.status == "succeeded"
+
+
 async def test_read_only_blocks_writes(ledger_db):
     writable = PostgresOperationLedgerRepository(ledger_db)
     await writable.reserve_once(_request())

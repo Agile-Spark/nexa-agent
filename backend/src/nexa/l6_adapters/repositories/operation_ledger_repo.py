@@ -89,8 +89,12 @@ class PostgresOperationLedgerRepository:
             raise ReplayBlocked("operation ledger is read-only")
 
     @staticmethod
-    def _assert_payload(existing: OperationRecord, req: ReserveOperationRequest) -> None:
-        if any(getattr(existing, field) != getattr(req, field) for field in _PAYLOAD_FIELDS):
+    def _payload_matches(existing: OperationRecord, req: ReserveOperationRequest) -> bool:
+        return all(getattr(existing, field) == getattr(req, field) for field in _PAYLOAD_FIELDS)
+
+    @classmethod
+    def _assert_payload(cls, existing: OperationRecord, req: ReserveOperationRequest) -> None:
+        if not cls._payload_matches(existing, req):
             raise ApprovalMismatch(
                 "operation id payload conflict",
                 detail={
@@ -309,6 +313,66 @@ class PostgresOperationLedgerRepository:
             raise self._approval_mismatch("operation_id_mismatch", approval["approval_id"])
         return approval["approval_id"]
 
+    async def _remap_occupied_foreign_operation(
+        self,
+        conn: AsyncConnection[DictRow] | None,
+        existing: OperationRecord,
+        req: ReserveOperationRequest,
+        run_row: Mapping[str, Any],
+    ) -> ApprovalMismatch | None:
+        # A foreign row occupying this operation_id must not outrank the current
+        # run's approval binding. Consumed approvals stay consumed and the
+        # original operation is reconciled; unconsumed approvals reapprove.
+        if existing.run_id == req.run_id or not req.require_approval:
+            return None
+        if conn is None:
+            approval = await self._read_approval(req)
+        else:
+            approval = await self._lock_approval(conn, req)
+        if approval is None or approval["run_id"] != req.run_id:
+            return None
+        if approval["status"] != "approved":
+            return self._approval_mismatch("approval_not_approved", approval["approval_id"])
+        try:
+            self._validate_approval(approval, req, run_row)
+        except ApprovalMismatch as exc:
+            return exc
+        return None
+
+    async def _read_approval(self, req: ReserveOperationRequest) -> Mapping[str, Any] | None:
+        async with self._conn() as conn:
+            if req.approval_id:
+                row = await (
+                    await conn.execute(
+                        """SELECT * FROM runtime.approvals
+                           WHERE tenant_id=%s AND approval_id=%s""",
+                        (req.tenant_id, req.approval_id),
+                    )
+                ).fetchone()
+            else:
+                row = await (
+                    await conn.execute(
+                        """SELECT * FROM runtime.approvals
+                           WHERE tenant_id=%s AND run_id=%s AND operation_id=%s
+                           ORDER BY created_at DESC
+                           LIMIT 1""",
+                        (req.tenant_id, req.run_id, req.operation_id),
+                    )
+                ).fetchone()
+            if row is None:
+                return None
+            expiry = await (
+                await conn.execute(
+                    """SELECT (expires_at > clock_timestamp()) AS not_expired
+                       FROM runtime.approvals
+                       WHERE tenant_id=%s AND approval_id=%s""",
+                    (req.tenant_id, row["approval_id"]),
+                )
+            ).fetchone()
+            locked = dict(row)
+            locked["not_expired"] = bool(expiry["not_expired"]) if expiry is not None else False
+            return locked
+
     async def _consume_approval(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest, approval_id: str
     ) -> None:
@@ -382,6 +446,9 @@ class PostgresOperationLedgerRepository:
             await self._revalidate_lease(
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
+            remapped = await self._remap_occupied_foreign_operation(conn, existing, req, run_row)
+            if remapped is not None:
+                raise remapped
             return self._existing_result(existing, req)
         consumed_approval_id = None
         if req.require_approval:
@@ -391,6 +458,11 @@ class PostgresOperationLedgerRepository:
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
             if existing is not None:
+                remapped = await self._remap_occupied_foreign_operation(
+                    conn, existing, req, run_row
+                )
+                if remapped is not None:
+                    raise remapped
                 return self._existing_result(existing, req)
             consumed_approval_id = self._validate_approval(approval, req, run_row)
             await self._revalidate_lease(
@@ -403,6 +475,11 @@ class PostgresOperationLedgerRepository:
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
             if existing is not None:
+                remapped = await self._remap_occupied_foreign_operation(
+                    conn, existing, req, run_row
+                )
+                if remapped is not None:
+                    raise remapped
                 return self._existing_result(existing, req)
         await self._revalidate_lease(
             conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
@@ -434,6 +511,12 @@ class PostgresOperationLedgerRepository:
             existing = await self.get_operation(req.tenant_id, req.operation_id)
             await self._assert_request_lease(req)
             if existing is not None:
+                run_row = {"principal_id": req.principal_id}
+                remapped = await self._remap_occupied_foreign_operation(
+                    None, existing, req, run_row
+                )
+                if remapped is not None:
+                    raise remapped
                 return self._existing_result(existing, req)
             raise VersionConflict(
                 "logical_step already reserved",

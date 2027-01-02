@@ -265,6 +265,12 @@ async def test_reuse_and_reconcile_skip_external_write():
     assert reused.status is ToolWriteStatus.REUSED
     assert connector.send_count == 0
 
+    ledger.rows[("tenant", "op-1")] = replace(succeeded, logical_step="biz_create_ticket:other")
+    reused_from_ledger = await _execute(executor)
+    assert reused_from_ledger.logical_step == "biz_create_ticket:other"
+    loaded = await executor.committed_operation("tenant", "op-1")
+    assert loaded is not None and loaded.logical_step == "biz_create_ticket:other"
+
     ledger.rows[("tenant", "op-1")] = replace(succeeded, status="in_flight", result_payload=None)
     pending = await _execute(executor)
     assert pending.status is ToolWriteStatus.RECONCILE_REQUIRED

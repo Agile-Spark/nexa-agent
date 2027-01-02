@@ -180,6 +180,60 @@ async def test_golden_counterexample_1_reapproval_paths(migrated_temp_db, hook, 
         assert connector.send_count == 1
 
 
+async def test_occupied_foreign_operation_id_before_consume_reapproves(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(url, connector)
+    async with worker.worker_runtime.open():
+        created_a = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_a = created_a.run.run_id
+        waiting_a = await worker.run_service.advance_run(
+            TN, run_a, owner_id="worker-a", expected_state_version=0
+        )
+        queued_a = await _decide(worker, run_a, waiting_a)
+        done_a = await worker.run_service.advance_run(
+            TN, run_a, owner_id="worker-a", expected_state_version=queued_a.new_state_version
+        )
+        assert done_a.status is RunStatus.SUCCEEDED
+        occupied_id = f"op:{run_a}:biz_create_ticket:rev1"
+        assert connector.send_count == 1
+
+        created_b = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_b = created_b.run.run_id
+        waiting_b = await worker.run_service.advance_run(
+            TN, run_b, owner_id="worker-b", expected_state_version=0
+        )
+        first_approval = waiting_b.approval_id
+        queued_b = await _decide(worker, run_b, waiting_b)
+        worker.run_service.scenario_registry["business_ops"]["1"]._replan_hook = lambda plan, rev: (
+            replace(plan, operation_id=occupied_id) if rev == 1 else plan
+        )
+        reapproval = await worker.run_service.advance_run(
+            TN, run_b, owner_id="worker-b", expected_state_version=queued_b.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 1
+        assert _approval_status(url, first_approval) == "invalidated"
+        assert _latest_operation_id(url, run_b).endswith(":rev2")
+        with psycopg.connect(url) as conn:
+            ledger_b = conn.execute(
+                "SELECT count(*) FROM runtime.operation_ledger WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_b),
+            ).fetchone()[0]
+            occupied_status = conn.execute(
+                """SELECT status FROM runtime.operation_ledger
+                   WHERE tenant_id=%s AND operation_id=%s""",
+                (TN, occupied_id),
+            ).fetchone()[0]
+        assert ledger_b == 0
+        assert occupied_status == "succeeded"
+
+
 async def test_interrupt_mismatch_and_rejection_fail_without_writes(migrated_temp_db):
     url = migrated_temp_db
     _seed(url)
