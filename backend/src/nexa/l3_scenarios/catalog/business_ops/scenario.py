@@ -6,7 +6,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
-from nexa.contracts.errors import ApprovalMismatch, DomainError, ReplayBlocked
+from nexa.contracts.errors import (
+    ApprovalMismatch,
+    ControlStoreUnavailableError,
+    DomainError,
+    ReplayBlocked,
+)
 from nexa.contracts.run import (
     CandidateEvent,
     CheckpointBatchPort,
@@ -469,17 +474,11 @@ class BusinessOpsScenario:
         operation_id: str,
         written: Any = None,
     ) -> dict[str, Any]:
-        record = await self._owned_ledger_record(runtime, operation_id)
         committed = self._committed_metadata(state)
-        if record is not None:
-            metadata = {
-                "operation_id": record.operation_id,
-                "logical_step": record.logical_step,
-                "tool_name": record.tool_name,
-                "tool_version": record.tool_version,
-                "target_resource": record.target_resource,
-            }
-        elif written is not None:
+        # Prefer fields already returned by reserve_once / update_status via
+        # ToolWriteResult. Extra ledger reads after a committed write must not
+        # discard a successful result or block RECONCILING.
+        if written is not None:
             metadata = {
                 "operation_id": written.operation_id,
                 "logical_step": written.logical_step,
@@ -488,13 +487,27 @@ class BusinessOpsScenario:
                 "target_resource": written.target_resource,
             }
         else:
-            metadata = {
-                "operation_id": committed["operation_id"] or operation_id,
-                "logical_step": committed["logical_step"],
-                "tool_name": committed["tool_name"],
-                "tool_version": committed["tool_version"],
-                "target_resource": committed["target_resource"],
-            }
+            record = None
+            try:
+                record = await self._owned_ledger_record(runtime, operation_id)
+            except ControlStoreUnavailableError:
+                record = None
+            if record is not None:
+                metadata = {
+                    "operation_id": record.operation_id,
+                    "logical_step": record.logical_step,
+                    "tool_name": record.tool_name,
+                    "tool_version": record.tool_version,
+                    "target_resource": record.target_resource,
+                }
+            else:
+                metadata = {
+                    "operation_id": committed["operation_id"] or operation_id,
+                    "logical_step": committed["logical_step"],
+                    "tool_name": committed["tool_name"],
+                    "tool_version": committed["tool_version"],
+                    "target_resource": committed["target_resource"],
+                }
         return {
             **metadata,
             "reused": reused,

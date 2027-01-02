@@ -319,16 +319,20 @@ class PostgresOperationLedgerRepository:
         existing: OperationRecord,
         req: ReserveOperationRequest,
         run_row: Mapping[str, Any],
+        *,
+        approval: Mapping[str, Any] | None = None,
+        approval_loaded: bool = False,
     ) -> ApprovalMismatch | None:
         # A foreign row occupying this operation_id must not outrank the current
         # run's approval binding. Consumed approvals stay consumed and the
         # original operation is reconciled; unconsumed approvals reapprove.
         if existing.run_id == req.run_id or not req.require_approval:
             return None
-        if conn is None:
-            approval = await self._read_approval(req)
-        else:
-            approval = await self._lock_approval(conn, req)
+        if not approval_loaded:
+            if conn is None:
+                approval = await self._read_approval(req)
+            else:
+                approval = await self._lock_approval(conn, req)
         if approval is None or approval["run_id"] != req.run_id:
             return None
         if approval["status"] != "approved":
@@ -433,54 +437,46 @@ class PostgresOperationLedgerRepository:
     async def _reserve_in_tx(
         self, conn: AsyncConnection[DictRow], req: ReserveOperationRequest
     ) -> ReserveOperationResult:
-        # Lock order is always Run, then ledger, then approval. Re-check the
-        # live lease with clock_timestamp() after any wait and immediately
-        # before consuming, inserting, or returning an existing decision.
+        # Lock order is always Run, then approval (when required), then ledger.
+        # Occupied-id remap must not take the ledger row before the approval
+        # row. Re-check the live lease with clock_timestamp() after any wait
+        # and immediately before consuming, inserting, or returning a decision.
         run_row = self._raise_if_stale(
             await self._lock_run(conn, req.tenant_id, req.run_id, exclusive=False),
             req.lease_owner,
             req.fencing_token,
         )
-        existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
-        if existing is not None:
-            await self._revalidate_lease(
-                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
-            )
-            remapped = await self._remap_occupied_foreign_operation(conn, existing, req, run_row)
-            if remapped is not None:
-                raise remapped
-            return self._existing_result(existing, req)
         consumed_approval_id = None
+        approval = None
+        approval_loaded = False
         if req.require_approval:
             approval = await self._lock_approval(conn, req)
-            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+            approval_loaded = True
             run_row = await self._revalidate_lease(
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
-            if existing is not None:
-                remapped = await self._remap_occupied_foreign_operation(
-                    conn, existing, req, run_row
-                )
-                if remapped is not None:
-                    raise remapped
-                return self._existing_result(existing, req)
+        existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
+        run_row = await self._revalidate_lease(
+            conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
+        )
+        if existing is not None:
+            remapped = await self._remap_occupied_foreign_operation(
+                conn,
+                existing,
+                req,
+                run_row,
+                approval=approval,
+                approval_loaded=approval_loaded,
+            )
+            if remapped is not None:
+                raise remapped
+            return self._existing_result(existing, req)
+        if req.require_approval:
             consumed_approval_id = self._validate_approval(approval, req, run_row)
             await self._revalidate_lease(
                 conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
             )
             await self._consume_approval(conn, req, consumed_approval_id)
-        else:
-            existing = await self._locked_operation(conn, req.tenant_id, req.operation_id)
-            await self._revalidate_lease(
-                conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
-            )
-            if existing is not None:
-                remapped = await self._remap_occupied_foreign_operation(
-                    conn, existing, req, run_row
-                )
-                if remapped is not None:
-                    raise remapped
-                return self._existing_result(existing, req)
         await self._revalidate_lease(
             conn, req.tenant_id, req.run_id, req.lease_owner, req.fencing_token
         )
@@ -516,6 +512,7 @@ class PostgresOperationLedgerRepository:
                     None, existing, req, run_row
                 )
                 if remapped is not None:
+                    await self._assert_request_lease(req)
                     raise remapped
                 return self._existing_result(existing, req)
             raise VersionConflict(

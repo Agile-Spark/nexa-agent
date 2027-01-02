@@ -38,6 +38,7 @@ from nexa.contracts.errors import (
 from nexa.contracts.run import (
     ApprovalDraft,
     CandidateEvent,
+    ResumeSignal,
     RunStatus,
     ScenarioManifest,
     ScenarioOutcome,
@@ -1777,3 +1778,79 @@ model_list:
     assert (
         "knowledge" in failed.stderr.lower() or KnowledgeStoreUnavailableError.code in failed.stderr
     )
+
+
+async def test_runtime_check_failed_mismatch_replays_explicit_resume_signal(migrated_temp_db):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx,
+            scene_id="runtime_check",
+            scene_version="1",
+            input_payload={"wait_approval": True},
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, created.run.run_id, owner_id="pause-owner"
+        )
+        run_id = created.run.run_id
+        assert waiting.status is RunStatus.WAITING_APPROVAL
+        paused = await worker.run_store.get_run(TN, run_id)
+        assert paused is not None and paused.checkpoint_id is not None
+        approval_checkpoint = paused.checkpoint_id
+        queued = await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.run_signals SET interrupt_id='mismatched'
+                   WHERE tenant_id=%s AND run_id=%s AND consumed_at IS NULL""",
+                (TN, run_id),
+            )
+            signal_row = conn.execute(
+                """SELECT signal_id, kind, payload_jsonb
+                   FROM runtime.run_signals
+                   WHERE tenant_id=%s AND run_id=%s
+                   ORDER BY created_at DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="mismatch-owner", expected_state_version=queued.new_state_version
+        )
+        assert failed.status is RunStatus.FAILED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None
+        assert _failed_event(url, run_id)[0]["error_code"] == "approval_mismatch"
+
+    signal = ResumeSignal(
+        signal_row[0],
+        signal_row[1],
+        "interrupt-1",
+        dict(signal_row[2] or {}),
+    )
+    before = _table_snapshot(url)
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    async with replay.run_pool:
+        default_failed = await replay.run_service.replay_offline(TN, run_id)
+        omitted = await replay.run_service.replay_offline(TN, run_id, signal=signal)
+        explicit = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id=run.checkpoint_id, signal=signal
+        )
+        original = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id=approval_checkpoint, signal=signal
+        )
+    assert default_failed.outcome_kind == "failed"
+    assert default_failed.error_code == "approval_mismatch"
+    assert omitted.outcome_kind == "succeeded"
+    assert omitted.result_payload == {"wait_approval": True}
+    assert explicit.outcome_kind == "succeeded"
+    assert explicit.result_payload == {"wait_approval": True}
+    assert original.outcome_kind == "succeeded"
+    assert original.result_payload == {"wait_approval": True}
+    assert _table_snapshot(url) == before

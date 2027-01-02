@@ -7,6 +7,7 @@ import pytest
 from nexa.contracts.errors import (
     ApprovalMismatch,
     AuthorizationError,
+    ControlStoreUnavailableError,
     ReplayBlocked,
     ResourceNotFoundError,
     StaleLease,
@@ -878,6 +879,37 @@ async def test_audit_failure_does_not_mask_domain_errors_or_results():
     )
     reconciled = await executor2.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
     assert reconciled.decision is ReconcileDecision.SUCCEEDED
+
+
+async def test_write_paths_reuse_ledger_fields_when_get_operation_fails():
+    connector = FaultInjectableTicketConnector()
+    connector.configure_operation(
+        "op-1", "accepted_then_unknown", tenant_id="tenant", error=TimeoutError("late")
+    )
+    executor, connector, ledger, *_ = _harness(connector=connector)
+
+    async def boom(tenant_id, operation_id):
+        del tenant_id, operation_id
+        raise ControlStoreUnavailableError("operation ledger unavailable")
+
+    ledger.get_operation = boom
+    unknown = await _execute(executor)
+    assert unknown.status is ToolWriteStatus.RECONCILE_REQUIRED
+    assert unknown.reason == "write_outcome_unknown"
+    assert unknown.operation_id == "op-1"
+    assert unknown.logical_step == PLAN.logical_step
+    assert ledger.rows[("tenant", "op-1")].status == "unknown"
+    assert connector.send_count == 1
+
+    executor2, connector2, ledger2, *_ = _harness()
+    ledger2.get_operation = boom
+    executed = await _execute(executor2)
+    assert executed.status is ToolWriteStatus.EXECUTED
+    assert executed.operation_id == "op-1"
+    assert executed.logical_step == PLAN.logical_step
+    assert executed.result_payload["ticket_id"] == "TKT-op-1"
+    assert connector2.send_count == 1
+    assert ledger2.rows[("tenant", "op-1")].status == "succeeded"
 
 
 async def test_denied_audit_includes_operation_and_approval_ids():

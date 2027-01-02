@@ -831,8 +831,8 @@ async def test_unique_conflict_requery_wait_live_lease_same_operation_reconciles
     assert _ledger_count(ledger_db) == 1
 
 
-def _seed_second_run(url: str) -> None:
-    until = datetime.now(UTC) + timedelta(minutes=5)
+def _seed_second_run(url: str, *, lease_until: datetime | None = None) -> None:
+    until = lease_until or (datetime.now(UTC) + timedelta(minutes=5))
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(
             """INSERT INTO runtime.runs(
@@ -907,6 +907,102 @@ async def test_occupied_foreign_operation_id_respects_approval_status(ledger_db)
     assert original is not None and original.status == "in_flight"
     occupied = await repo.get_operation(TENANT, "op-1")
     assert occupied is not None and occupied.status == "succeeded"
+
+
+async def test_occupied_foreign_id_concurrent_reserves_do_not_deadlock(ledger_db):
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    _seed_second_run(ledger_db)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_row,
+        args=(
+            ledger_db,
+            "SELECT 1 FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s FOR UPDATE",
+            (TENANT, "appr-2"),
+            held,
+            release,
+        ),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    first = asyncio.create_task(
+        repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    )
+    await _wait_for_lock(ledger_db)
+    reserved = await repo.reserve_once(_request())
+    assert reserved.decision is ReserveDecision.NEW
+    second = asyncio.create_task(
+        repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 5
+    while asyncio.get_running_loop().time() < deadline:
+        if await asyncio.to_thread(_waiting_lock_count, ledger_db) >= 2:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("timed out waiting for both run-2 reserves to block")
+    release.set()
+    holder.join(timeout=5)
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert all(isinstance(item, ApprovalMismatch) for item in results)
+    assert {item.detail["reason"] for item in results} == {"operation_id_mismatch"}
+    assert _approval_status(ledger_db, "appr-2") == "approved"
+    occupied = await repo.get_operation(TENANT, "op-1")
+    assert occupied is not None and occupied.run_id == "run-1"
+
+
+async def test_occupied_foreign_id_lease_expiry_after_approval_wait_is_stale(ledger_db):
+    repo = PostgresOperationLedgerRepository(ledger_db)
+    await repo.reserve_once(_request())
+    lease_until = datetime.now(UTC) + timedelta(seconds=1.5)
+    _seed_second_run(ledger_db, lease_until=lease_until)
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(
+        target=_hold_row,
+        args=(
+            ledger_db,
+            "SELECT 1 FROM runtime.approvals WHERE tenant_id=%s AND approval_id=%s FOR UPDATE",
+            (TENANT, "appr-2"),
+            held,
+            release,
+        ),
+    )
+    holder.start()
+    assert held.wait(timeout=5)
+    task = asyncio.create_task(
+        repo.reserve_once(
+            _request(
+                run_id="run-2",
+                operation_id="op-1",
+                approval_id="appr-2",
+                lease_owner="worker-2",
+            )
+        )
+    )
+    await _wait_for_lock(ledger_db)
+    await _sleep_until_expired(lease_until)
+    release.set()
+    holder.join(timeout=5)
+    with pytest.raises(StaleLease):
+        await task
+    assert _approval_status(ledger_db, "appr-2") == "approved"
+    occupied = await repo.get_operation(TENANT, "op-1")
+    assert occupied is not None and occupied.run_id == "run-1"
+    assert occupied.status == "in_flight"
 
 
 async def test_read_only_blocks_writes(ledger_db):

@@ -21,6 +21,7 @@ from nexa.contracts.errors import (
 )
 from nexa.contracts.run import (
     OfflineReplayResult,
+    ResumeSignal,
     RunRecord,
     RunSnapshot,
     RunStatus,
@@ -235,6 +236,22 @@ async def test_replay_offline_failed_terminal_keeps_committed_error(replay_servi
     assert result.outcome_kind == "failed"
     assert result.error_code == "control_store_unavailable"
     replay_service.scenario_registry["scene"]["1"].advance.assert_not_called()
+    _assert_zero_writes(replay_service)
+
+
+@pytest.mark.parametrize("checkpoint_id", [None, "ckpt"])
+async def test_replay_offline_failed_terminal_honors_explicit_signal(replay_service, checkpoint_id):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    signal = ResumeSignal("sig-1", "approval", "interrupt-1", {"decision": "approved"})
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "succeeded", result_payload={"ok": 1}
+    )
+    result = await replay_service.replay_offline(
+        "tenant", "run", checkpoint_id=checkpoint_id, signal=signal
+    )
+    assert result.outcome_kind == "succeeded"
+    assert result.result_payload == {"ok": 1}
+    replay_service.scenario_registry["scene"]["1"].advance.assert_awaited()
     _assert_zero_writes(replay_service)
 
 

@@ -1040,3 +1040,110 @@ async def test_failed_terminal_replay_still_enforces_version_and_principal_gates
         assert connector.send_count == send_before
         assert connector.lookup_count == lookup_before
         assert _runtime_snapshot(url) == before
+
+
+async def _fail_get_operation_once(ledger, monkeypatch):
+    original_get = ledger.get_operation
+    calls = {"n": 0}
+
+    async def fail_once(tenant_id, op_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ControlStoreUnavailableError("operation ledger unavailable")
+        return await original_get(tenant_id, op_id)
+
+    monkeypatch.setattr(ledger, "get_operation", fail_once)
+    return calls
+
+
+async def test_timeout_after_accept_survives_post_write_get_operation_failure(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=TimeoutError("accepted then timed out"),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        original_get = worker.operation_ledger.get_operation
+        await _fail_get_operation_once(worker.operation_ledger, monkeypatch)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        assert connector.lookup_count == 0
+        assert _ledger_row(url, operation_id)[0] == "unknown"
+        assert _approval_consumed(url, waiting.approval_id)
+        monkeypatch.setattr(worker.operation_ledger, "get_operation", original_get)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+
+
+async def test_successful_write_survives_post_write_get_operation_failure(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        await _fail_get_operation_once(worker.operation_ledger, monkeypatch)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 0
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+        assert _approval_consumed(url, waiting.approval_id)

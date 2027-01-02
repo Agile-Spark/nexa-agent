@@ -672,8 +672,10 @@ class RunService:
                 error_code=code,
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
             )
-        latest_terminal = run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW) and (
-            checkpoint_id is None or checkpoint_id == run.checkpoint_id
+        latest_terminal = (
+            signal is None
+            and run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW)
+            and (checkpoint_id is None or checkpoint_id == run.checkpoint_id)
         )
         if latest_terminal:
             return await self._replay_committed_terminal(run, snapshot)

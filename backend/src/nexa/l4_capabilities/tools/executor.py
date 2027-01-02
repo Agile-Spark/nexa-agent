@@ -412,8 +412,9 @@ class ToolExecutor:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                unknown = None
                 try:
-                    await self._operation_ledger.update_status(
+                    unknown = await self._operation_ledger.update_status(
                         tenant_id=ctx.tenant_id,
                         operation_id=write_plan.operation_id,
                         lease_owner=lease.owner_id,
@@ -434,9 +435,6 @@ class ToolExecutor:
                     write_plan.target_resource,
                     "error",
                     {**audit_fields, "operation_id": write_plan.operation_id},
-                )
-                unknown = await self._operation_ledger.get_operation(
-                    ctx.tenant_id, write_plan.operation_id
                 )
                 return self._write_result(
                     ToolWriteStatus.RECONCILE_REQUIRED,
