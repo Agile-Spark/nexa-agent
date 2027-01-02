@@ -966,6 +966,27 @@ async def test_lookup_exception_publishes_manual_review_required():
     assert payload["reason"] == "lookup_error"
 
 
+async def test_reconcile_persist_failure_after_lookup_is_unconfirmed():
+    executor, connector, ledger, *_ = _harness()
+    await _execute(executor)
+    ledger.rows[("tenant", "op-1")] = replace(
+        ledger.rows[("tenant", "op-1")], status="unknown", result_payload=None
+    )
+    original = ledger.update_status
+
+    async def fail_succeeded(**kwargs):
+        if kwargs.get("next_status") == "succeeded":
+            raise ControlStoreUnavailableError("operation ledger unavailable")
+        return await original(**kwargs)
+
+    ledger.update_status = fail_succeeded
+    with pytest.raises(ControlStoreUnavailableError) as caught:
+        await executor.reconcile(_security(), "biz_create_ticket", "op-1", lease=LEASE)
+    assert caught.value.detail == {"reason": "reconcile_result_unconfirmed"}
+    assert ledger.rows[("tenant", "op-1")].status == "unknown"
+    assert connector.lookup_count == 1
+
+
 async def test_denied_audit_includes_operation_and_approval_ids():
     class StaleLedger(MemoryLedger):
         async def reserve_once(self, req):

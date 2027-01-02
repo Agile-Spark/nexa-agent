@@ -309,6 +309,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "run_status",
             "committed_error_code",
             "committed_result_payload",
+            "committed_checkpoint_id",
         },
         ScenarioOutcome: {
             "kind",
@@ -545,6 +546,7 @@ def test_core_dtos_are_frozen_dataclasses_and_have_required_fields():
             "run_status": RunStatus | None,
             "committed_error_code": str | None,
             "committed_result_payload": Mapping[str, Any] | None,
+            "committed_checkpoint_id": str | None,
         },
         ScenarioOutcome: {
             "kind": Literal[

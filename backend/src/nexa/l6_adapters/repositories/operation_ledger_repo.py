@@ -133,6 +133,22 @@ class PostgresOperationLedgerRepository:
             ).fetchone()
             return self._record_from_row(row) if row else None
 
+    async def get_approval_binding(
+        self, tenant_id: str, approval_id: str
+    ) -> tuple[str, bool] | None:
+        async with self._conn() as conn:
+            row = await (
+                await conn.execute(
+                    """SELECT status, (expires_at <= clock_timestamp()) AS expired
+                       FROM runtime.approvals
+                       WHERE tenant_id=%s AND approval_id=%s""",
+                    (tenant_id, approval_id),
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            return str(row["status"]), bool(row["expired"])
+
     async def _peek_operation(
         self, conn: AsyncConnection[DictRow], tenant_id: str, operation_id: str
     ) -> Mapping[str, Any] | None:

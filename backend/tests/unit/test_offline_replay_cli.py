@@ -278,6 +278,35 @@ async def test_replay_offline_reraises_blocked_and_store_failures(
     _assert_zero_writes(replay_service)
 
 
+@pytest.mark.parametrize(
+    ("error_code", "exc_type"),
+    [
+        (ReplayBlocked.code, ReplayBlocked),
+        (ControlStoreUnavailableError.code, ControlStoreUnavailableError),
+        (KnowledgeStoreUnavailableError.code, KnowledgeStoreUnavailableError),
+    ],
+)
+async def test_replay_offline_failed_existing_scene_reraises_replay_errors(
+    replay_service, error_code, exc_type
+):
+    replay_service.run_store.get_run.return_value = _run(status=RunStatus.FAILED)
+    replay_service.run_store.list_events_after = AsyncMock(
+        return_value=(
+            Mock(
+                event_type="run.failed",
+                payload={"error_code": "approval_mismatch"},
+                seq=1,
+            ),
+        )
+    )
+    replay_service.scenario_registry["scene"]["1"].advance.return_value = ScenarioOutcome(
+        "failed", error_code=error_code
+    )
+    with pytest.raises(exc_type):
+        await replay_service.replay_offline("tenant", "run")
+    _assert_zero_writes(replay_service)
+
+
 def test_jsonable_replay_converts_mapping_proxy():
     result = OfflineReplayResult(
         tenant_id="tenant",

@@ -559,6 +559,38 @@ def _writable_checkpoint_backend(obj: Any, seen: set[int] | None = None) -> bool
     return not _has_read_only_transaction(obj)
 
 
+def _is_explicit_read_only_ledger(obj: Any) -> bool:
+    if isinstance(obj, PostgresOperationLedgerRepository):
+        return bool(obj._read_only)
+    if getattr(obj, "_read_only", None) is True or getattr(obj, "read_only", None) is True:
+        return True
+    return False
+
+
+def _is_writable_operation_ledger(obj: Any) -> bool:
+    if isinstance(
+        obj,
+        (
+            type,
+            types.ModuleType,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    if _is_explicit_read_only_ledger(obj):
+        return False
+    module = getattr(type(obj), "__module__", "") or ""
+    if module.startswith("unittest.mock"):
+        return False
+    return all(
+        callable(getattr(obj, name, None))
+        for name in ("get_operation", "reserve_once", "update_status")
+    )
+
+
 def _is_live_write_adapter(obj: Any) -> bool:
     if isinstance(
         obj,
@@ -605,7 +637,7 @@ def _binds_live_writes(obj: Any, seen: set[int] | None = None) -> bool:
         return True
     if getattr(obj, "is_production", False) is True:
         return True
-    if isinstance(obj, PostgresOperationLedgerRepository) and not obj._read_only:
+    if _is_writable_operation_ledger(obj):
         return True
     if isinstance(obj, ModelGateway) and obj._ledger._hook is not None:
         return True

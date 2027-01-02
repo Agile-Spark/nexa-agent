@@ -1907,3 +1907,63 @@ async def test_runtime_check_failed_mismatch_replays_wait_approval_without_signa
     assert explicit.source_status is RunStatus.FAILED
     assert explicit.outcome_kind == "wait_approval"
     assert _table_snapshot(url) == before
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["replay_blocked", "control_store_unavailable", "knowledge_store_unavailable"],
+)
+async def test_runtime_check_failed_replay_reraises_scene_errors(
+    migrated_temp_db, monkeypatch, error_code
+):
+    url = migrated_temp_db
+    ctx = _seed_principal(url, OWNER, ("employee",))
+    worker = wire_worker(NexaSettings(database_url=url))
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            ctx,
+            scene_id="runtime_check",
+            scene_version="1",
+            input_payload={"wait_approval": True},
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, created.run.run_id, owner_id="pause-owner"
+        )
+        run_id = created.run.run_id
+        queued = await worker.run_service.submit_approval_decision(
+            ctx,
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id="interrupt-1",
+        )
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.run_signals SET interrupt_id='mismatched'
+                   WHERE tenant_id=%s AND run_id=%s AND consumed_at IS NULL""",
+                (TN, run_id),
+            )
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="mismatch-owner", expected_state_version=queued.new_state_version
+        )
+        assert failed.status is RunStatus.FAILED
+
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    scenario = replay.run_service.scenario_registry["runtime_check"]["1"]
+
+    async def fail_with_code(ctx, checkpoint_id, signal):
+        del ctx, checkpoint_id, signal
+        return ScenarioOutcome("failed", error_code=error_code)
+
+    monkeypatch.setattr(scenario, "advance", fail_with_code)
+    before = _table_snapshot(url)
+    expected = {
+        "replay_blocked": ReplayBlocked,
+        "control_store_unavailable": ControlStoreUnavailableError,
+        "knowledge_store_unavailable": KnowledgeStoreUnavailableError,
+    }[error_code]
+    async with replay.run_pool:
+        with pytest.raises(expected):
+            await replay.run_service.replay_offline(TN, run_id)
+    assert _table_snapshot(url) == before

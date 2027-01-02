@@ -8,6 +8,7 @@ from langgraph.types import interrupt
 
 from nexa.contracts.errors import (
     ApprovalMismatch,
+    ControlStoreUnavailableError,
     DomainError,
     ReplayBlocked,
 )
@@ -28,7 +29,10 @@ from nexa.contracts.tool import (
     WritePlan,
 )
 from nexa.l3_scenarios.langgraph_bridge import LangGraphScenarioBridge
-from nexa.l4_capabilities.tools.executor import ToolExecutor
+from nexa.l4_capabilities.tools.executor import (
+    RECONCILE_RESULT_UNCONFIRMED,
+    ToolExecutor,
+)
 
 ReplanHook = Callable[[WritePlan, int], WritePlan]
 
@@ -178,6 +182,18 @@ def _reapproval_state(
         "supersedes_status": "expired" if reason == "approval_expired" else "invalidated",
         "approval_id": None,
     }
+
+
+def _published_reconcile_error(result: Any, default: str) -> str:
+    reason = getattr(result, "reason", None)
+    stored = ToolExecutor.stored_reconcile_reason(getattr(result, "result_payload", None))
+    if stored is not None:
+        return stored
+    if reason in {None, "already_failed", "already_manual_review", "already_succeeded"}:
+        return default
+    if isinstance(reason, str) and reason:
+        return reason
+    return default
 
 
 class BusinessOpsScenario:
@@ -365,13 +381,22 @@ class BusinessOpsScenario:
         if pending and state.get("outcome_kind") not in _TERMINAL_OUTCOMES:
             if run.mode == "offline_replay":
                 return await self._replay_pending(state, runtime, pending)
-            result = await executor.reconcile(
-                run.security,
-                state["tool_name"],
-                pending,
-                lease=run.lease,
-                mode=run.mode,
-            )
+            try:
+                result = await executor.reconcile(
+                    run.security,
+                    state["tool_name"],
+                    pending,
+                    lease=run.lease,
+                    mode=run.mode,
+                )
+            except ControlStoreUnavailableError as exc:
+                if (exc.detail or {}).get("reason") == RECONCILE_RESULT_UNCONFIRMED:
+                    return {
+                        "pending_reconcile_operation_id": pending,
+                        "outcome_kind": "reconcile",
+                        "candidate_events": [{"event_type": "run.reconciling"}],
+                    }
+                raise
             if result.decision is ReconcileDecision.SUCCEEDED:
                 payload = self._success_payload(
                     state,
@@ -392,19 +417,18 @@ class BusinessOpsScenario:
                 return {
                     "pending_reconcile_operation_id": None,
                     "outcome_kind": "failed",
-                    "error_code": result.reason or "write_operation_failed",
+                    "error_code": _published_reconcile_error(result, "write_operation_failed"),
                 }
             return {
                 "pending_reconcile_operation_id": None,
                 "outcome_kind": "manual_review",
-                "error_code": result.reason or "manual_review_required",
+                "error_code": _published_reconcile_error(result, "manual_review_required"),
             }
         plan = _plan_from_state(state, run.run_id)
         if run.mode != "offline_replay" and _plan_target_inconsistent(plan):
-            # Keep L4's target/argument consistency check for direct callers, but
-            # a post-approval single-field target drift must replan and reapprove
-            # instead of committing a validation failure.
-            return _reapproval_state(state, run.run_id, reason="target_resource_mismatch")
+            recovered = await self._recover_inconsistent_target(state, run, executor, plan)
+            if recovered is not None:
+                return recovered
         try:
             written = await executor.execute(
                 run.security,
@@ -469,8 +493,41 @@ class BusinessOpsScenario:
         return {
             "pending_reconcile_operation_id": None,
             "outcome_kind": "manual_review",
-            "error_code": written.reason or "manual_review_required",
+            "error_code": _published_reconcile_error(written, "manual_review_required"),
         }
+
+    async def _recover_inconsistent_target(
+        self,
+        state: BusinessOpsState,
+        run: ScenarioRunContext,
+        executor: ToolExecutor,
+        plan: WritePlan,
+    ) -> dict[str, Any] | None:
+        # Keep L4's target/argument consistency check for direct callers. A
+        # single-field target drift must still distinguish a consumed write, an
+        # expired unused approval, and a still-valid unused approval.
+        original_id = state.get("approved_operation_id") or plan.operation_id
+        record = await executor.committed_operation(run.security.tenant_id, original_id)
+        if record is not None and record.run_id == run.run_id:
+            return {
+                "pending_reconcile_operation_id": original_id,
+                "outcome_kind": "reconcile",
+                "candidate_events": [{"event_type": "run.reconciling"}],
+                "needs_reapproval": False,
+            }
+        binding = await executor.approval_binding(run.security.tenant_id, state.get("approval_id"))
+        if binding is not None:
+            status, expired = binding
+            if status == "consumed":
+                return {
+                    "pending_reconcile_operation_id": original_id,
+                    "outcome_kind": "reconcile",
+                    "candidate_events": [{"event_type": "run.reconciling"}],
+                    "needs_reapproval": False,
+                }
+            if expired or status == "expired":
+                return _reapproval_state(state, run.run_id, reason="approval_expired")
+        return _reapproval_state(state, run.run_id, reason="target_resource_mismatch")
 
     async def _replay_pending(
         self,
@@ -632,9 +689,19 @@ class BusinessOpsScenario:
         return None
 
     def _offline_committed_terminal(
-        self, ctx: ScenarioRunContext, signal: ResumeSignal | None
+        self,
+        ctx: ScenarioRunContext,
+        signal: ResumeSignal | None,
+        checkpoint_id: str | None,
     ) -> ScenarioOutcome | None:
         if ctx.mode != "offline_replay" or signal is not None:
+            return None
+        current_checkpoint_id = ctx.committed_checkpoint_id
+        if (
+            checkpoint_id is not None
+            and current_checkpoint_id is not None
+            and checkpoint_id != current_checkpoint_id
+        ):
             return None
         if ctx.run_status is RunStatus.FAILED:
             code = ctx.committed_error_code
@@ -660,7 +727,7 @@ class BusinessOpsScenario:
     async def advance(
         self, ctx: ScenarioRunContext, checkpoint_id: str | None, signal: ResumeSignal | None
     ) -> ScenarioOutcome:
-        committed = self._offline_committed_terminal(ctx, signal)
+        committed = self._offline_committed_terminal(ctx, signal, checkpoint_id)
         if committed is not None:
             return committed
         return await self._bridge.advance(

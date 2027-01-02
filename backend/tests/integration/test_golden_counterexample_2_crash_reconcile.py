@@ -1466,3 +1466,476 @@ async def test_lookup_timeout_manual_review_uses_spec_error_code(migrated_temp_d
             ]
         assert event["error_code"] == "manual_review_required"
         assert "lookup_error" in reasons
+
+
+async def test_consumed_single_field_target_drift_reconciles_original_operation(
+    migrated_temp_db,
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        run_id, operation_id, approval_id, version = await _crash_accepted(worker, connector, url)
+        assert connector.send_count == 1
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        assert _approval_consumed(url, approval_id)
+        _expire(url, run_id)
+        worker.run_service.scenario_registry["business_ops"]["1"]._replan_hook = lambda plan, rev: (
+            replace(plan, target_resource="ticket:other") if rev == 1 else plan
+        )
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        assert connector.lookup_count == 0
+        assert _approval_consumed(url, approval_id)
+        _expire(url, run_id)
+        done = await worker.run_service.advance_run(
+            TN,
+            run_id,
+            owner_id="worker-3",
+            expected_state_version=reconciling.new_state_version,
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+        assert _approval_consumed(url, approval_id)
+
+
+async def test_reconcile_lookup_success_persist_unavailable_stays_reconciling(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        run_id, operation_id, approval_id, version = await _crash_accepted(worker, connector, url)
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        ledger = worker.operation_ledger
+        original_update = ledger.update_status
+
+        async def fail_succeeded(**kwargs):
+            if kwargs.get("next_status") == "succeeded":
+                raise ControlStoreUnavailableError("operation ledger unavailable")
+            return await original_update(**kwargs)
+
+        monkeypatch.setattr(ledger, "update_status", fail_succeeded)
+        retry = await worker.run_service.advance_run(
+            TN,
+            run_id,
+            owner_id="worker-2",
+            expected_state_version=reconciling.new_state_version,
+        )
+        assert retry.status is RunStatus.RECONCILING
+        assert connector.send_count == 1
+        assert connector.lookup_count == 1
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+        assert _approval_consumed(url, approval_id)
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.status is RunStatus.RECONCILING
+        with psycopg.connect(url) as conn:
+            failed_events = conn.execute(
+                """SELECT count(*) FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type='run.failed'""",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert failed_events == 0
+        monkeypatch.setattr(ledger, "update_status", original_update)
+        done = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=retry.new_state_version
+        )
+        assert done.status is RunStatus.SUCCEEDED
+        assert connector.send_count == 1
+        assert connector.lookup_count == 2
+        assert _ledger_row(url, operation_id)[0] == "succeeded"
+
+
+async def test_offline_replay_rejects_custom_writable_ledger_adapter(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        run_id, operation_id, _approval_id, version = await _crash_accepted(worker, connector, url)
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        assert _ledger_row(url, operation_id)[0] == "in_flight"
+
+    class CustomLedgerAdapter:
+        def __init__(self, database_url: str) -> None:
+            self._database_url = database_url
+
+        def _repo(self):
+            return PostgresOperationLedgerRepository(self._database_url, read_only=False)
+
+        async def get_operation(self, tenant_id, operation_id):
+            return await self._repo().get_operation(tenant_id, operation_id)
+
+        async def reserve_once(self, req):
+            return await self._repo().reserve_once(req)
+
+        async def update_status(self, **kwargs):
+            return await self._repo().update_status(**kwargs)
+
+    class CustomScenario:
+        scene_id = "business_ops"
+        scene_version = "1"
+        manifest = worker.run_service.scenario_registry["business_ops"]["1"].manifest
+
+        def __init__(self):
+            self.ledger = CustomLedgerAdapter(url)
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            await self.ledger.update_status(
+                tenant_id=TN,
+                operation_id=operation_id,
+                lease_owner="replay",
+                fencing_token=1,
+                expected_statuses=("in_flight",),
+                next_status="unknown",
+            )
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    before = _runtime_snapshot(url)
+    with pytest.raises(ReplayBlocked):
+        wire_offline_replay(
+            NexaSettings(database_url=url),
+            scenario_registry={"business_ops": {"1": CustomScenario()}},
+        )
+    with pytest.raises(ReplayBlocked):
+        await run_offline_replay(
+            NexaSettings(database_url=url),
+            tenant_id=TN,
+            run_id=run_id,
+            scenario_registry={"business_ops": {"1": CustomScenario()}},
+        )
+    assert _runtime_snapshot(url) == before
+    assert _ledger_row(url, operation_id)[0] == "in_flight"
+
+
+@pytest.mark.parametrize(
+    ("lookup", "supports_lookup", "lookup_error", "expected_status", "expected_code", "event_type"),
+    [
+        (None, True, True, RunStatus.MANUAL_REVIEW, "manual_review_required", "run.manual_review"),
+        (
+            "indeterminate",
+            True,
+            False,
+            RunStatus.MANUAL_REVIEW,
+            "manual_review_required",
+            "run.manual_review",
+        ),
+        (None, False, False, RunStatus.MANUAL_REVIEW, "lookup_unsupported", "run.manual_review"),
+        ("failed", True, False, RunStatus.FAILED, "write_operation_failed", "run.failed"),
+        (
+            "definitely_not_accepted",
+            True,
+            False,
+            RunStatus.FAILED,
+            "write_not_accepted",
+            "run.failed",
+        ),
+    ],
+    ids=["lookup-timeout", "indeterminate", "lookup-unsupported", "failed", "not-accepted"],
+)
+async def test_reconcile_terminal_commit_crash_keeps_canonical_error_code(
+    migrated_temp_db,
+    monkeypatch,
+    lookup,
+    supports_lookup,
+    lookup_error,
+    expected_status,
+    expected_code,
+    event_type,
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    if not supports_lookup:
+        tool = worker.tool_registry.get("biz_create_ticket")
+        worker.tool_registry._tools["biz_create_ticket"] = replace(
+            tool, spec=replace(tool.spec, supports_lookup=False)
+        )
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            lookup_override=lookup,
+            error=WorkerCrash(),
+        )
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reconciling.status is RunStatus.RECONCILING
+        if lookup_error:
+
+            async def boom(ctx, op_id):
+                del ctx, op_id
+                raise TimeoutError("lookup timed out")
+
+            monkeypatch.setattr(connector, "lookup", boom)
+
+        async def crash_before_commit(_conn, _run_id):
+            raise RuntimeError("injected before commit")
+
+        worker.run_store.before_commit_hook = crash_before_commit
+        with pytest.raises(RuntimeError, match="injected before commit"):
+            await worker.run_service.advance_run(
+                TN,
+                run_id,
+                owner_id="worker-2",
+                expected_state_version=reconciling.new_state_version,
+            )
+        worker.run_store.before_commit_hook = None
+        assert _ledger_row(url, operation_id)[0] in {"failed", "manual_review"}
+        lookup_before = connector.lookup_count
+        _expire(url, run_id)
+        done = await worker.run_service.advance_run(
+            TN,
+            run_id,
+            owner_id="worker-3",
+            expected_state_version=reconciling.new_state_version,
+        )
+        assert done.status is expected_status
+        assert connector.send_count == 1
+        assert connector.lookup_count == lookup_before
+        with psycopg.connect(url) as conn:
+            event = conn.execute(
+                """SELECT payload_jsonb FROM runtime.run_events
+                   WHERE tenant_id=%s AND run_id=%s AND event_type=%s
+                   ORDER BY seq DESC LIMIT 1""",
+                (TN, run_id, event_type),
+            ).fetchone()[0]
+        assert event["error_code"] == expected_code
+        assert event["error_code"] not in {"already_failed", "already_manual_review"}
+
+
+def _checkpoint_ids(url: str, run_id: str) -> list[str]:
+    with psycopg.connect(url) as conn:
+        return [
+            row[0]
+            for row in conn.execute(
+                """SELECT checkpoint_id FROM runtime.run_checkpoint_refs
+                   WHERE tenant_id=%s AND run_id=%s
+                   ORDER BY state_version""",
+                (TN, run_id),
+            )
+        ]
+
+
+async def _manual_review_run(worker, connector, url, monkeypatch):
+    created = await worker.run_service.create_run(
+        _ctx(), scene_id="business_ops", input_payload=ARGS
+    )
+    run_id = created.run.run_id
+    operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+    connector.configure_operation(
+        operation_id,
+        "accepted_then_unknown",
+        tenant_id=TN,
+        error=WorkerCrash(),
+    )
+    waiting = await worker.run_service.advance_run(
+        TN, run_id, owner_id="worker-1", expected_state_version=0
+    )
+    paused = await worker.run_store.get_run(TN, run_id)
+    assert paused is not None and paused.checkpoint_id is not None
+    approval_checkpoint = paused.checkpoint_id
+    queued = await worker.run_service.submit_approval_decision(
+        _ctx(),
+        run_id=run_id,
+        approval_id=waiting.approval_id,
+        decision="approved",
+        expected_state_version=waiting.new_state_version,
+        interrupt_id=next(
+            event.payload["interrupt_id"]
+            for event in waiting.events
+            if event.event_type == "approval.requested"
+        ),
+    )
+    with pytest.raises(WorkerCrash):
+        await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+        )
+    _expire(url, run_id)
+    reconciling = await worker.run_service.advance_run(
+        TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+    )
+    reconciling_run = await worker.run_store.get_run(TN, run_id)
+    assert reconciling_run is not None and reconciling_run.checkpoint_id is not None
+    reconcile_checkpoint = reconciling_run.checkpoint_id
+
+    async def boom(ctx, op_id):
+        del ctx, op_id
+        raise TimeoutError("lookup timed out")
+
+    monkeypatch.setattr(connector, "lookup", boom)
+    reviewed = await worker.run_service.advance_run(
+        TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+    )
+    assert reviewed.status is RunStatus.MANUAL_REVIEW
+    return run_id, approval_checkpoint, reconcile_checkpoint
+
+
+async def test_business_ops_manual_review_replay_honors_requested_checkpoint(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        run_id, approval_checkpoint, reconcile_checkpoint = await _manual_review_run(
+            worker, connector, url, monkeypatch
+        )
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.checkpoint_id is not None
+        current = run.checkpoint_id
+    before = _runtime_snapshot(url)
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    async with replay.run_pool:
+        omitted = await replay.run_service.replay_offline(TN, run_id)
+        explicit = await replay.run_service.replay_offline(TN, run_id, checkpoint_id=current)
+        early_approval = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id=approval_checkpoint
+        )
+        with pytest.raises(ReplayBlocked):
+            await replay.run_service.replay_offline(TN, run_id, checkpoint_id=reconcile_checkpoint)
+        missing = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id="ckpt-does-not-exist"
+        )
+    assert omitted.outcome_kind == "manual_review"
+    assert explicit.outcome_kind == "manual_review"
+    assert early_approval.outcome_kind == "wait_approval"
+    assert missing.outcome_kind == "failed"
+    assert missing.error_code == "exact_checkpoint_not_found"
+    assert _runtime_snapshot(url) == before
+
+
+async def test_business_ops_failed_replay_honors_requested_checkpoint(
+    migrated_temp_db, monkeypatch
+):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _prepare_crash(url, connector)
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        paused = await worker.run_store.get_run(TN, run_id)
+        assert paused is not None and paused.checkpoint_id is not None
+        approval_checkpoint = paused.checkpoint_id
+        queued = await worker.run_service.submit_approval_decision(
+            _ctx(),
+            run_id=run_id,
+            approval_id=waiting.approval_id,
+            decision="approved",
+            expected_state_version=waiting.new_state_version,
+            interrupt_id=next(
+                event.payload["interrupt_id"]
+                for event in waiting.events
+                if event.event_type == "approval.requested"
+            ),
+        )
+        operation_id = f"op:{run_id}:biz_create_ticket:rev1"
+        connector.configure_operation(
+            operation_id,
+            "accepted_then_unknown",
+            tenant_id=TN,
+            error=WorkerCrash(),
+        )
+        with pytest.raises(WorkerCrash):
+            await worker.run_service.advance_run(
+                TN, run_id, owner_id="worker-1", expected_state_version=queued.new_state_version
+            )
+        _expire(url, run_id)
+        reconciling = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        reconciling_run = await worker.run_store.get_run(TN, run_id)
+        assert reconciling_run is not None and reconciling_run.checkpoint_id is not None
+        reconcile_checkpoint = reconciling_run.checkpoint_id
+        ledger = worker.operation_ledger
+        original_get = ledger.get_operation
+        calls = {"n": 0}
+
+        async def fail_once(tenant_id, op_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ControlStoreUnavailableError("operation ledger unavailable")
+            return await original_get(tenant_id, op_id)
+
+        monkeypatch.setattr(ledger, "get_operation", fail_once)
+        failed = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=reconciling.new_state_version
+        )
+        assert failed.status is RunStatus.FAILED
+        run = await worker.run_store.get_run(TN, run_id)
+        assert run is not None and run.checkpoint_id is not None
+        current = run.checkpoint_id
+    before = _runtime_snapshot(url)
+    replay = wire_offline_replay(NexaSettings(database_url=url))
+    async with replay.run_pool:
+        omitted = await replay.run_service.replay_offline(TN, run_id)
+        explicit = await replay.run_service.replay_offline(TN, run_id, checkpoint_id=current)
+        early_approval = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id=approval_checkpoint
+        )
+        with pytest.raises(ReplayBlocked):
+            await replay.run_service.replay_offline(TN, run_id, checkpoint_id=reconcile_checkpoint)
+        missing = await replay.run_service.replay_offline(
+            TN, run_id, checkpoint_id="ckpt-does-not-exist"
+        )
+    assert omitted.outcome_kind == "failed"
+    assert omitted.error_code == "control_store_unavailable"
+    assert explicit.outcome_kind == "failed"
+    assert explicit.error_code == "control_store_unavailable"
+    assert early_approval.outcome_kind == "wait_approval"
+    assert missing.outcome_kind == "failed"
+    assert missing.error_code == "exact_checkpoint_not_found"
+    assert _runtime_snapshot(url) == before

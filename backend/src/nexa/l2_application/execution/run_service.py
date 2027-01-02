@@ -653,8 +653,14 @@ class RunService:
                 candidate_events=(CandidateEvent("run.failed", {"error_code": code}),),
             )
         assert scenario is not None
+        current_checkpoint = checkpoint_id is None or checkpoint_id == run.checkpoint_id
+        reuse_committed_terminal = (
+            signal is None
+            and current_checkpoint
+            and run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW)
+        )
         committed_error_code = None
-        if run.status in (RunStatus.FAILED, RunStatus.MANUAL_REVIEW):
+        if reuse_committed_terminal:
             committed_error_code = await self._latest_terminal_error_code(run)
         try:
             outcome = await scenario.advance(
@@ -664,20 +670,25 @@ class RunService:
                     snapshot,
                     run_id,
                     run.session_id,
-                    run_status=run.status,
+                    run_status=run.status if current_checkpoint else None,
                     committed_error_code=committed_error_code,
-                    committed_result_payload=run.result_payload,
+                    committed_result_payload=(run.result_payload if current_checkpoint else None),
+                    committed_checkpoint_id=run.checkpoint_id,
                 ),
                 target_checkpoint_id,
                 target_signal,
             )
         except (ReplayBlocked, ControlStoreUnavailableError, KnowledgeStoreUnavailableError):
             raise
-        committed_terminal = signal is None and run.status in (
-            RunStatus.FAILED,
-            RunStatus.MANUAL_REVIEW,
+        reused_committed_terminal = reuse_committed_terminal and (
+            (
+                run.status is RunStatus.FAILED
+                and outcome.kind == "failed"
+                and outcome.error_code == committed_error_code
+            )
+            or (run.status is RunStatus.MANUAL_REVIEW and outcome.kind == "manual_review")
         )
-        if not committed_terminal:
+        if not reused_committed_terminal:
             if outcome.kind == "failed" and outcome.error_code == ReplayBlocked.code:
                 raise ReplayBlocked("offline replay is blocked")
             if outcome.kind == "failed" and outcome.error_code == ControlStoreUnavailableError.code:

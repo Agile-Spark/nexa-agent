@@ -1035,3 +1035,63 @@ def test_offline_replay_rejects_builtin_bound_method_holding_live_write():
         settings,
         scenario_registry={"runtime_check": {"1": BoundBuiltinWrap(ReplayBlockedWritePort())}},
     )
+
+
+def test_offline_replay_rejects_custom_writable_ledger_adapter():
+    from nexa.composition.settings import NexaSettings
+    from nexa.composition.wiring import wire_offline_replay
+    from nexa.l3_scenarios.controlled import ControlledScenario
+    from nexa.l6_adapters.repositories.operation_ledger_repo import (
+        PostgresOperationLedgerRepository,
+    )
+
+    settings = NexaSettings(database_url="postgresql://nexa-offline-replay.invalid/db")
+
+    class CustomLedgerAdapter:
+        def __init__(self, database_url: str) -> None:
+            self._database_url = database_url
+
+        def _repo(self):
+            return PostgresOperationLedgerRepository(self._database_url, read_only=False)
+
+        async def get_operation(self, tenant_id, operation_id):
+            return await self._repo().get_operation(tenant_id, operation_id)
+
+        async def reserve_once(self, req):
+            return await self._repo().reserve_once(req)
+
+        async def update_status(self, **kwargs):
+            return await self._repo().update_status(**kwargs)
+
+    class ReadOnlyLedgerAdapter(CustomLedgerAdapter):
+        read_only = True
+
+        def _repo(self):
+            return PostgresOperationLedgerRepository(self._database_url, read_only=True)
+
+    class BoundLedger:
+        scene_id = "runtime_check"
+        scene_version = "1"
+        manifest = ControlledScenario.manifest
+
+        def __init__(self, ledger):
+            self.ledger = ledger
+
+        async def advance(self, ctx, checkpoint_id, signal):
+            from nexa.contracts.run import ScenarioOutcome
+
+            return ScenarioOutcome("succeeded")
+
+    with pytest.raises(ReplayBlocked, match="live write"):
+        wire_offline_replay(
+            settings,
+            scenario_registry={
+                "runtime_check": {"1": BoundLedger(CustomLedgerAdapter(settings.database_url))}
+            },
+        )
+    wire_offline_replay(
+        settings,
+        scenario_registry={
+            "runtime_check": {"1": BoundLedger(ReadOnlyLedgerAdapter(settings.database_url))}
+        },
+    )

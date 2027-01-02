@@ -671,3 +671,63 @@ async def test_explicit_expires_in_seconds_keeps_thirty_one_days(migrated_temp_d
             ).fetchone()[0]
         assert 2_678_000 <= float(second_seconds) <= 2_679_000
         assert connector.send_count == 0
+
+
+async def test_expired_single_field_target_drift_marks_approval_expired(migrated_temp_db):
+    url = migrated_temp_db
+    _seed(url)
+    connector = FaultInjectableTicketConnector()
+    worker = _start(
+        url,
+        connector,
+        lambda plan, rev: replace(plan, target_resource="ticket:other") if rev == 1 else plan,
+    )
+    async with worker.worker_runtime.open():
+        created = await worker.run_service.create_run(
+            _ctx(), scene_id="business_ops", input_payload=ARGS
+        )
+        run_id = created.run.run_id
+        waiting = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-1", expected_state_version=0
+        )
+        first_approval = waiting.approval_id
+        queued = await _decide(worker, run_id, waiting)
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                """UPDATE runtime.approvals
+                   SET expires_at=clock_timestamp()-interval '1 second'
+                   WHERE tenant_id=%s AND approval_id=%s""",
+                (TN, first_approval),
+            )
+        reapproval = await worker.run_service.advance_run(
+            TN, run_id, owner_id="worker-2", expected_state_version=queued.new_state_version
+        )
+        assert reapproval.status is RunStatus.WAITING_APPROVAL
+        assert connector.send_count == 0
+        assert _approval_status(url, first_approval) == "expired"
+        assert _latest_operation_id(url, run_id).endswith(":rev2")
+        with psycopg.connect(url) as conn:
+            events = [
+                row[0]
+                for row in conn.execute(
+                    """SELECT event_type FROM runtime.run_events
+                       WHERE tenant_id=%s AND run_id=%s
+                         AND event_type IN ('approval.expired', 'approval.invalidated')
+                       ORDER BY seq""",
+                    (TN, run_id),
+                )
+            ]
+            new_approval = conn.execute(
+                """SELECT target_resource, operation_id FROM runtime.approvals
+                   WHERE tenant_id=%s AND run_id=%s
+                   ORDER BY created_at DESC LIMIT 1""",
+                (TN, run_id),
+            ).fetchone()
+            ledger = conn.execute(
+                "SELECT count(*) FROM runtime.operation_ledger WHERE tenant_id=%s AND run_id=%s",
+                (TN, run_id),
+            ).fetchone()[0]
+        assert events == ["approval.expired"]
+        assert new_approval[0] == "ticket:ops"
+        assert new_approval[1].endswith(":rev2")
+        assert ledger == 0

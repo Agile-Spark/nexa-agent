@@ -418,6 +418,7 @@ class ScenarioRunContext:
     run_status: RunStatus | None = None
     committed_error_code: str | None = None
     committed_result_payload: Mapping[str, Any] | None = None
+    committed_checkpoint_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

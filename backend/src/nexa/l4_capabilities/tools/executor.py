@@ -42,6 +42,16 @@ logger = logging.getLogger(__name__)
 
 _WRITE_MODES = Literal["live", "resume", "offline_replay"]
 _RECONCILE_STATUSES = ("intent", "in_flight", "unknown")
+RECONCILE_REASON_KEY = "_nexa_reconcile_reason"
+RECONCILE_RESULT_UNCONFIRMED = "reconcile_result_unconfirmed"
+_CANONICAL_RECONCILE_REASONS = frozenset(
+    {
+        "manual_review_required",
+        "lookup_unsupported",
+        "write_operation_failed",
+        "write_not_accepted",
+    }
+)
 
 
 class ToolExecutor:
@@ -194,6 +204,55 @@ class ToolExecutor:
         if self._operation_ledger is None:
             return None
         return await self._operation_ledger.get_operation(tenant_id, operation_id)
+
+    async def approval_binding(
+        self, tenant_id: str, approval_id: str | None
+    ) -> tuple[str, bool] | None:
+        if not approval_id or self._operation_ledger is None:
+            return None
+        reader = getattr(self._operation_ledger, "get_approval_binding", None)
+        if not callable(reader):
+            return None
+        return await reader(tenant_id, approval_id)
+
+    @staticmethod
+    def stored_reconcile_reason(payload: Mapping[str, Any] | None) -> str | None:
+        if not isinstance(payload, Mapping):
+            return None
+        reason = payload.get(RECONCILE_REASON_KEY)
+        if isinstance(reason, str) and reason in _CANONICAL_RECONCILE_REASONS:
+            return reason
+        return None
+
+    @staticmethod
+    def payload_with_reconcile_reason(
+        payload: Mapping[str, Any] | None, reason: str
+    ) -> dict[str, Any]:
+        data = dict(payload) if payload is not None else {}
+        data[RECONCILE_REASON_KEY] = reason
+        return data
+
+    async def _persist_reconcile_status(self, **kwargs: Any) -> OperationRecord:
+        if self._operation_ledger is None:
+            raise ToolExecutionForbiddenError("Write tools are not assembled for execution.")
+        try:
+            return await self._operation_ledger.update_status(**kwargs)
+        except StaleLease:
+            raise
+        except ControlStoreUnavailableError as exc:
+            current = None
+            try:
+                current = await self._operation_ledger.get_operation(
+                    kwargs["tenant_id"], kwargs["operation_id"]
+                )
+            except Exception:
+                current = None
+            if current is not None and current.status == kwargs.get("next_status"):
+                raise
+            raise ControlStoreUnavailableError(
+                "operation ledger unavailable",
+                detail={"reason": RECONCILE_RESULT_UNCONFIRMED},
+            ) from exc
 
     @staticmethod
     def _reconcile_result(
@@ -416,6 +475,7 @@ class ToolExecutor:
                         spec.name,
                         spec.version,
                         operation=reserved.operation,
+                        result_payload=reserved.operation.result_payload,
                         reason="already_manual_review",
                     )
                 return self._write_result(
@@ -693,13 +753,14 @@ class ToolExecutor:
         }
         await self._assert_active_lease(ctx, lease)
         if not spec.supports_lookup:
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
                 fencing_token=lease.fencing_token,
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
+                result_payload=self.payload_with_reconcile_reason(None, "lookup_unsupported"),
             )
             await self._safe_audit(
                 ctx, action, resource, "ok", {**audit_fields, "reason": "lookup_unsupported"}
@@ -716,13 +777,14 @@ class ToolExecutor:
         except asyncio.CancelledError:
             raise
         except Exception:
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
                 fencing_token=lease.fencing_token,
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="manual_review",
+                result_payload=self.payload_with_reconcile_reason(None, "manual_review_required"),
             )
             await self._safe_audit(
                 ctx, action, resource, "error", {**audit_fields, "reason": "lookup_error"}
@@ -733,7 +795,7 @@ class ToolExecutor:
                 reason="manual_review_required",
             )
         if lookup.status == "succeeded":
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -754,7 +816,7 @@ class ToolExecutor:
                 if lookup.status == "definitely_not_accepted"
                 else "write_operation_failed"
             )
-            updated = await self._operation_ledger.update_status(
+            updated = await self._persist_reconcile_status(
                 tenant_id=ctx.tenant_id,
                 operation_id=operation_id,
                 lease_owner=lease.owner_id,
@@ -762,7 +824,7 @@ class ToolExecutor:
                 expected_statuses=_RECONCILE_STATUSES,
                 next_status="failed",
                 provider_ref=lookup.provider_ref,
-                result_payload=lookup.result_payload,
+                result_payload=self.payload_with_reconcile_reason(lookup.result_payload, reason),
             )
             await self._safe_audit(ctx, action, resource, "ok", {**audit_fields, "reason": reason})
             return self._reconcile_result(
@@ -770,13 +832,16 @@ class ToolExecutor:
                 updated,
                 reason=reason,
             )
-        updated = await self._operation_ledger.update_status(
+        updated = await self._persist_reconcile_status(
             tenant_id=ctx.tenant_id,
             operation_id=operation_id,
             lease_owner=lease.owner_id,
             fencing_token=lease.fencing_token,
             expected_statuses=_RECONCILE_STATUSES,
             next_status="manual_review",
+            result_payload=self.payload_with_reconcile_reason(
+                lookup.result_payload, "manual_review_required"
+            ),
         )
         await self._safe_audit(
             ctx, action, resource, "ok", {**audit_fields, "reason": "manual_review_required"}
